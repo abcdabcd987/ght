@@ -10,6 +10,99 @@ fn key(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
 }
 #[test]
+fn layout_roundtrips_keep_selected_removed_source_and_comment_coordinates() {
+    let (_dir, mut app) = loaded();
+    let index = app
+        .rows
+        .iter()
+        .position(|r| r.kind == LineKind::Removed)
+        .unwrap();
+    app.cursor = index;
+    app.side = Side::Right; // Unified ignores side.
+    let expected = app.current_anchor().unwrap().clone();
+    app.key(key('2'));
+    assert_eq!(app.current_anchor(), Some(&expected));
+    app.key(key('1'));
+    assert_eq!(app.current_anchor(), Some(&expected));
+    app.key(key('c'));
+    assert_eq!(app.draft.as_ref().unwrap().comments[0].anchor, expected);
+}
+#[test]
+fn left_context_after_unequal_change_keeps_side_and_source_line_across_layouts() {
+    let (_dir, mut app) = loaded();
+    let pr = app.pr.as_mut().unwrap();
+    pr.files[0].lines =
+        parse_patch("@@ -10,3 +20,4 @@\n before\n-old\n+new\n+extra\n after").unwrap();
+    app.rebuild_rows();
+    app.key(key('2'));
+    app.cursor = app
+        .rows
+        .iter()
+        .position(|r| r.left.as_ref().is_some_and(|c| c.text == "after"))
+        .unwrap();
+    app.side = Side::Left;
+    let expected = app.current_anchor().cloned().unwrap();
+    assert_eq!(expected.line(), 12);
+    for c in ['1', '2', '1'] {
+        app.key(key(c));
+        assert_eq!(app.current_anchor(), Some(&expected));
+    }
+}
+#[test]
+fn late_discussion_preserves_unsaved_editor_and_source_cursor() {
+    let (_dir, mut app) = loaded();
+    app.jump_diff();
+    let anchor = app.current_anchor().cloned();
+    app.key(key('r'));
+    app.paste("kept");
+    app.unsaved = true;
+    let pr = app.pr.as_ref().unwrap();
+    app.receive(
+        0,
+        Ok(Response::Discussion(crate::github::DiscussionUpdate {
+            number: 42,
+            head_sha: pr.summary.head_sha.clone(),
+            base_sha: pr.base_sha.clone(),
+            entries: vec![DiscussionEntry {
+                author: "reviewer".into(),
+                body: "arrived".into(),
+                kind: "review".into(),
+            }],
+            warnings: vec!["some feed failed".into()],
+        })),
+    );
+    assert_eq!(app.draft.as_ref().unwrap().review_body, "kept");
+    assert!(app.unsaved);
+    assert!(app.editor.is_some());
+    assert_eq!(app.current_anchor(), anchor.as_ref());
+}
+#[test]
+fn view_preferences_survive_restart_without_touching_review_data() {
+    let (dir, mut app) = loaded();
+    app.key(key('r'));
+    app.paste("review");
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    for c in ['2', 'v', 'm', 'f', ']'] {
+        app.key(key(c));
+    }
+    app.set_theme("github-light").unwrap();
+    let root = app.store.root().to_path_buf();
+    drop(app);
+    let mut reopened = App::new(
+        "example/demo".parse().unwrap(),
+        "demo".into(),
+        true,
+        DraftStore::new(root).unwrap(),
+    );
+    reopened.receive(0, Ok(Response::Loaded(demo::pull_request())));
+    assert_eq!(reopened.prefs.layout, DiffLayout::Split);
+    assert!(reopened.prefs.tree && reopened.prefs.all_files && !reopened.prefs.markdown);
+    assert_eq!(reopened.prefs.sidebar_width, 34);
+    assert_eq!(reopened.theme().id, "github-light");
+    assert_eq!(reopened.draft.unwrap().review_body, "review");
+    drop(dir);
+}
+#[test]
 fn independent_compositions_survive_navigation_and_restart() {
     let (_dir, mut app) = loaded();
     app.key(key('r'));

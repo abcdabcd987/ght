@@ -1,4 +1,5 @@
 //! Terminal-independent review documents and source coordinates.
+use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
@@ -6,6 +7,47 @@ use std::{fmt, str::FromStr};
 pub struct Repo {
     owner: String,
     name: String,
+}
+
+/// A CLI target is either a repository or a canonical GitHub PR URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub repo: Repo,
+    pub pr: Option<u64>,
+}
+impl FromStr for Target {
+    type Err = anyhow::Error;
+    fn from_str(input: &str) -> anyhow::Result<Self> {
+        if !input.contains("://") {
+            return Ok(Self {
+                repo: input.parse()?,
+                pr: None,
+            });
+        }
+        let url = url::Url::parse(input)?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str() == Some("github.com")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none(),
+            "expected https://github.com/OWNER/REPO/pull/NUMBER"
+        );
+        let parts: Vec<_> = url.path_segments().into_iter().flatten().collect();
+        ensure!(
+            parts.len() >= 4
+                && parts[2] == "pull"
+                && !parts[3].is_empty()
+                && parts[3].bytes().all(|b| b.is_ascii_digit()),
+            "expected a GitHub PR number"
+        );
+        let number: u64 = parts[3].parse()?;
+        ensure!(number > 0, "PR number must be positive");
+        Ok(Self {
+            repo: format!("{}/{}", parts[0], parts[1]).parse()?,
+            pr: Some(number),
+        })
+    }
 }
 
 impl FromStr for Repo {
@@ -203,7 +245,8 @@ impl ReviewRequest {
             let present = pr.files.iter().any(|file| {
                 file.path == anchor.path
                     && file.lines.iter().any(|line| {
-                        line_anchor(head, base, &file.path, line).as_ref() == Some(&anchor)
+                        line_anchor_on_side(head, base, &file.path, line, anchor.side).as_ref()
+                            == Some(&anchor)
                     })
             });
             anyhow::ensure!(
@@ -332,9 +375,24 @@ pub fn line_anchor(
     path: &str,
     line: &DiffLine,
 ) -> Option<LineAnchor> {
-    let (side, number) = match line.kind {
-        LineKind::Added | LineKind::Context => (Side::Right, line.new_line?),
-        LineKind::Removed => (Side::Left, line.old_line?),
+    let side = match line.kind {
+        LineKind::Added | LineKind::Context => Side::Right,
+        LineKind::Removed => Side::Left,
+        _ => return None,
+    };
+    line_anchor_on_side(head_sha, base_sha, path, line, side)
+}
+
+pub fn line_anchor_on_side(
+    head_sha: &str,
+    base_sha: &str,
+    path: &str,
+    line: &DiffLine,
+    side: Side,
+) -> Option<LineAnchor> {
+    let number = match (line.kind, side) {
+        (LineKind::Context | LineKind::Removed, Side::Left) => line.old_line?,
+        (LineKind::Context | LineKind::Added, Side::Right) => line.new_line?,
         _ => return None,
     };
     if number == 0 {

@@ -1,6 +1,10 @@
 pub mod app;
 pub mod demo;
+pub mod document;
 pub mod domain;
 pub mod drafts;
 pub mod github;
+pub mod preferences;
+pub mod sidebar;
+pub mod theme;
 pub mod ui;

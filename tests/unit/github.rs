@@ -1,5 +1,36 @@
 use super::*;
 
+struct BootstrapApi;
+impl Api for BootstrapApi {
+    fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {
+        ensure!(endpoint == "graphql", "bootstrap is one read-only query");
+        let payload = payload.unwrap();
+        ensure!(
+            payload["variables"] == json!({"owner":"owner","name":"repo","number":12}),
+            "wrong target"
+        );
+        ensure!(
+            payload["query"].as_str().unwrap().starts_with("query("),
+            "never a mutation"
+        );
+        Ok(
+            json!({"data":{"viewer":{"login":"REVIEWER"},"repository":{"pullRequest":{
+                "number":12,"title":"Ready","author":null,"headRefOid":"head","baseRefOid":"base","body":"**Description**","url":"url","changedFiles":101
+            }}}}),
+        )
+    }
+}
+#[test]
+fn bootstrap_combines_validated_account_and_header_without_fetching_feeds() {
+    let (account, header) = GitHub::with_api("Owner/Repo".parse().unwrap(), BootstrapApi)
+        .bootstrap(12)
+        .unwrap();
+    assert_eq!(account, "reviewer");
+    assert_eq!(header.pr.base_sha, "base");
+    assert_eq!(header.total_files, Some(101));
+    assert!(header.pr.files.is_empty());
+}
+
 struct ListApi {
     unavailable: bool,
 }

@@ -8,7 +8,14 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ght::{app::*, domain::Repo, drafts::DraftStore, github::GitHub, ui};
+use ght::{
+    app::*,
+    domain::{Repo, Target},
+    drafts::DraftStore,
+    github::{Api, GitHub, PrHeader},
+    preferences::DiffLayout,
+    theme, ui,
+};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
     io::{self, IsTerminal},
@@ -19,7 +26,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Parser)]
@@ -28,8 +35,8 @@ use std::{
     about = "Read and review GitHub pull requests in your terminal"
 )]
 struct Args {
-    /// GitHub.com OWNER/REPO (not needed for --demo).
-    repository: Option<Repo>,
+    /// OWNER/REPO or https://github.com/OWNER/REPO/pull/NUMBER[/anything].
+    repository: Option<Target>,
     #[arg(long)]
     pr: Option<u64>,
     /// Offline sample PR; real local drafts, no network or publication.
@@ -42,8 +49,19 @@ struct Args {
     #[arg(long)]
     check: bool,
     /// Archive (never discard) the current --pr draft. Inspect GitHub first if a send is uncertain.
-    #[arg(long, requires = "pr", conflicts_with = "check")]
+    #[arg(long, conflicts_with = "check")]
     archive_draft: bool,
+    /// Print all 65 bundled Hunk theme IDs; no authentication required.
+    #[arg(long)]
+    list_themes: bool,
+    /// Select and remember a bundled true-color theme.
+    #[arg(long)]
+    theme: Option<String>,
+    #[arg(long, value_enum)]
+    layout: Option<DiffLayout>,
+    /// Print elapsed description/diff/discussion times after terminal exit.
+    #[arg(long)]
+    timings: bool,
 }
 
 /// RAII cleanup also runs during panic unwinding (the default Rust strategy).
@@ -93,24 +111,44 @@ impl Drop for Job {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.list_themes {
+        for theme in theme::catalog() {
+            println!("{}\t{}", theme.id, theme.appearance);
+        }
+        return Ok(());
+    }
+    if let Some(id) = &args.theme {
+        theme::resolve(&theme::catalog(), id)?;
+    }
+    let (repo, pr_number) = resolve_target(&args)?;
+    let started = Instant::now();
+    let mut timings = Vec::new();
     let host = if args.demo {
         "github.com".into()
     } else {
         validated_host(std::env::var("GH_HOST").ok().as_deref())?
     };
-    ensure!(args.pr != Some(0), "PR number must be positive");
-    let repo = if args.demo {
-        "example/demo".parse()?
+    validate_url_transport(&args, &host)?;
+    let (account, mut seed) = if args.demo {
+        ("demo".into(), None)
     } else {
-        args.repository.context("supply OWNER/REPO or --demo")?
-    };
-    let account = if args.demo {
-        "demo".into()
-    } else {
-        eprintln!("Checking your GitHub CLI account on {host}…");
-        GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)))
-            .account()
-            .with_context(|| format!("authenticate with `gh auth login --hostname {host}`"))?
+        let github = GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)));
+        eprintln!("Reading GitHub on {host}…");
+        if let Some(number) = pr_number.filter(|_| !args.archive_draft) {
+            let (account, header) = github.bootstrap(number)?;
+            timings.push(format!(
+                "description + account: {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            ));
+            (account, Some(header))
+        } else {
+            (
+                github.account().with_context(|| {
+                    format!("authenticate with `gh auth login --hostname {host}`")
+                })?,
+                None,
+            )
+        }
     };
     let root = match args.state_dir {
         Some(path) => path,
@@ -125,7 +163,12 @@ fn main() -> Result<()> {
     if args.archive_draft {
         println!(
             "Draft and journal preserved at {}",
-            store.archive(&repo, args.pr.unwrap())?.display()
+            store
+                .archive(
+                    &repo,
+                    pr_number.context("archive requires a PR URL or --pr")?
+                )?
+                .display()
         );
         println!(
             "Next launch starts a fresh draft. An archived uncertain send may already exist on GitHub."
@@ -133,13 +176,44 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mut app = App::new(repo.clone(), account, args.demo, store);
+    if let Some(id) = &args.theme {
+        app.set_theme(id)?;
+    }
+    if let Some(layout) = args.layout {
+        app.prefs.layout = layout;
+        app.save_preferences()?;
+    }
+    if let Some(header) = &seed {
+        app.receive(0, Ok(Response::Header(header.pr.clone())));
+    }
     let first = if args.demo {
         Effect::Load(42)
     } else {
-        args.pr.map(Effect::Load).unwrap_or(Effect::List)
+        pr_number.map(Effect::Load).unwrap_or(Effect::List)
     };
     if args.check {
-        let result = perform(&app, &first, &host, Arc::new(AtomicBool::new(false)))?;
+        let result = if let Some(header) = seed.take() {
+            let github = GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)));
+            let mut pr = github.load_diff(header)?;
+            timings.push(format!(
+                "validated diff: {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            ));
+            let update = github.load_discussion(
+                pr.summary.number,
+                pr.summary.head_sha.clone(),
+                pr.base_sha.clone(),
+            );
+            pr.discussion = update.entries;
+            pr.warnings.extend(update.warnings);
+            timings.push(format!(
+                "discussion complete: {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            ));
+            Response::Loaded(pr)
+        } else {
+            perform(&app, &first, &host, Arc::new(AtomicBool::new(false)))?
+        };
         match result {
             Response::List(prs) => {
                 println!("Read {} open PRs (first 100) from {}", prs.len(), repo)
@@ -153,7 +227,12 @@ fn main() -> Result<()> {
                 pr.files.iter().map(|f| f.lines.len()).sum::<usize>(),
                 pr.warnings.len()
             ),
-            Response::Submitted(_) => unreachable!("check never writes"),
+            _ => unreachable!("check never writes or returns intermediate events"),
+        }
+        if args.timings {
+            for timing in timings {
+                eprintln!("{timing}");
+            }
         }
         return Ok(());
     }
@@ -181,10 +260,17 @@ fn main() -> Result<()> {
                     let github = GitHub::new(repo.clone(), host.clone(), cancel.clone());
                     let account = app.account.clone();
                     let tx = tx.clone();
+                    let seed = seed.take();
                     let handle = thread::spawn(move || {
+                        if let Effect::Load(n) = effect {
+                            read_pr(&github, n, seed, |result| {
+                                let _ = tx.send((generation, result));
+                            });
+                            return;
+                        }
                         let result = match effect {
                             Effect::List => github.list_pull_requests().map(Response::List),
-                            Effect::Load(n) => github.load_pull_request(n).map(Response::Loaded),
+                            Effect::Load(_) => unreachable!(),
                             Effect::Submit(request) => github
                                 .submit_review(&request, &account)
                                 .map(Response::Submitted),
@@ -199,6 +285,18 @@ fn main() -> Result<()> {
                 }
             }
             while let Ok((generation, response)) = rx.try_recv() {
+                if args.timings && generation == app.generation {
+                    let phase = match &response {
+                        Ok(Response::Header(_)) => "description",
+                        Ok(Response::Loaded(_)) => "validated diff",
+                        Ok(Response::Discussion(_)) => "discussion complete",
+                        _ => "request completed",
+                    };
+                    timings.push(format!(
+                        "{phase}: {:.1} ms since launch",
+                        started.elapsed().as_secs_f64() * 1000.
+                    ));
+                }
                 app.receive(generation, response);
             }
             let mut geometry = ui::Geometry::default();
@@ -223,7 +321,70 @@ fn main() -> Result<()> {
         job.stop();
     }
     terminal.show_cursor()?;
+    drop(_guard);
+    if args.timings {
+        for timing in timings {
+            eprintln!("{timing}");
+        }
+    }
     outcome
+}
+fn resolve_target(args: &Args) -> Result<(Repo, Option<u64>)> {
+    ensure!(args.pr != Some(0), "PR number must be positive");
+    if args.demo {
+        return Ok(("example/demo".parse()?, Some(42)));
+    }
+    let target = args
+        .repository
+        .as_ref()
+        .context("supply OWNER/REPO, a PR URL, or --demo")?;
+    ensure!(
+        target.pr.is_none() || args.pr.is_none() || target.pr == args.pr,
+        "URL PR number conflicts with --pr"
+    );
+    let number = target.pr.or(args.pr);
+    ensure!(
+        !args.archive_draft || number.is_some(),
+        "archive requires a PR URL or --pr"
+    );
+    Ok((target.repo.clone(), number))
+}
+fn validate_url_transport(args: &Args, host: &str) -> Result<()> {
+    // This managed proxy is a GitHub.com transport, not another GitHub instance.
+    // Do not silently reinterpret a github.com URL as an Enterprise repository.
+    ensure!(
+        args.demo
+            || args.repository.as_ref().is_none_or(|t| t.pr.is_none())
+            || matches!(host, "github.com" | "git-agent-proxy.perplexity.ai"),
+        "GitHub.com PR URLs cannot be redirected by this GH_HOST; unset GH_HOST (Enterprise URLs are unsupported)"
+    );
+    Ok(())
+}
+/// The production staged read path, also exercised with a blocking functional API.
+fn read_pr<T: Api>(
+    github: &GitHub<T>,
+    number: u64,
+    seed: Option<PrHeader>,
+    mut deliver: impl FnMut(Result<Response, String>),
+) {
+    let result = (|| -> Result<()> {
+        let header = match seed {
+            Some(header) => header,
+            None => github.read_header(number)?,
+        };
+        deliver(Ok(Response::Header(header.pr.clone())));
+        let pr = github.load_diff(header)?;
+        let head = pr.summary.head_sha.clone();
+        let base = pr.base_sha.clone();
+        deliver(Ok(Response::Loaded(pr)));
+        deliver(Ok(Response::Discussion(
+            github.load_discussion(number, head, base),
+        )));
+        Ok(())
+    })();
+    if let Err(e) = result {
+        deliver(Err(format!("{e:#}")));
+    }
 }
 
 fn perform(app: &App, effect: &Effect, host: &str, cancel: Arc<AtomicBool>) -> Result<Response> {

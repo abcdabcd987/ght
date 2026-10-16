@@ -30,7 +30,7 @@ pub fn pull_request() -> PullRequest {
     PullRequest {
         summary:PrSummary { number:42,title:"Expire cached entries before returning them".into(),
             author:"octocat".into(),head_sha:"0123456789abcdef0123456789abcdef01234567".into(),
-            body:"Keep expired data out of the read path.\n\nThis change checks the clock before returning an entry, with a focused behavioral test. Storage and eviction policy are unchanged.\n\nTry it: press d to jump to the diff, c to write an inline comment, and r for your overall review. Nothing in demo mode can be published.".into(),
+            body:"## Expiration on the read path\n\nCheck the clock **before returning an entry**. Storage and eviction policy are unchanged.\n\n| Case | Result |\n| --- | --- |\n| Fresh entry | Return the cached value |\n| Expired entry | Return `None` |\n| Exact boundary | Needs review |\n\nTry `2` for side-by-side, `v` for all files, `m` for raw Markdown, and `t` for themes.\n\nPress `d` for the diff, `c` for an inline comment, or `r` for your overall review. Nothing in demo mode can be published.".into(),
             url:"https://github.com/example/demo/pull/42".into() },
         base_sha:"base".into(),files,
         discussion:vec![DiscussionEntry {author:"reviewer".into(),kind:"conversation".into(),

@@ -60,6 +60,10 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     process, master, slave, before = launch(root)
     try:
         output = wait_for(master, b"Loaded")
+        # Exercise persistent view controls through the real terminal decoder.
+        for key in [b"2", b"v", b"f", b"]", b"m", b"t", b"j", b"\r"]:
+            os.write(master, key)
+            output += drain(master)
         for key in [b"d", b"c", b"\x1b[200~Boundary test\nUnicode: \xe4\xb8\x96\xe7\x95\x8c\x1b[201~", b"\x13",
                     b"r", b"\x1b[200~Overall review\x1b[201~", b"\x1b"]:
             os.write(master, key)
@@ -90,6 +94,11 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     assert saved["comments"][0]["body"] == "Boundary test\nUnicode: 世界", saved
     assert saved["comments"][0]["staged"]
     assert saved["submission"] == "Idle", "demo attempted a write"
+    preferences = json.loads(next(pathlib.Path(root).rglob("view.json")).read_text())
+    assert preferences["layout"] == "Split"
+    assert preferences["all_files"] and preferences["tree"] and not preferences["markdown"]
+    assert preferences["sidebar_width"] == 34
+    assert preferences["theme"] != "github-dark-default"
 
     process, master, slave, before = launch(root)
     try:
@@ -108,4 +117,4 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
             process.wait()
         os.close(master)
         os.close(slave)
-print("PTY PASS: inline staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")
+print("PTY PASS: split/all-files/tree/resize/raw/theme controls, inline staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")

@@ -1,8 +1,10 @@
 //! Ratatui paints only visible document rows. Source mapping lives in App.
 use crate::{
     app::*,
-    domain::{LineKind, safe_text},
+    domain::{LineKind, Side, safe_text},
     drafts::SubmissionState,
+    preferences::DiffLayout,
+    theme::{Theme, rgb},
 };
 use ratatui::{
     Frame,
@@ -12,33 +14,38 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-const BG: Color = Color::Rgb(18, 22, 29);
-const FG: Color = Color::Rgb(218, 225, 234);
-const MUTED: Color = Color::Rgb(141, 155, 173);
-const ACCENT: Color = Color::Rgb(103, 210, 193);
-const SELECT: Color = Color::Rgb(39, 55, 70);
-
 #[derive(Default, Clone, Copy)]
 pub struct Geometry {
     pub sidebar: Rect,
     pub content: Rect,
     pub content_start: usize,
     pub sidebar_start: usize,
+    pub divider: u16,
+    pub max_sidebar_width: u16,
 }
 
-fn block(title: &str, focused: bool) -> Block<'_> {
+fn block<'a>(title: &'a str, focused: bool, theme: &Theme) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
         .title(title)
+        .title_style(Style::default().fg(rgb(if focused { theme.accent } else { theme.muted })))
         .border_style(Style::default().fg(if focused {
-            ACCENT
+            rgb(theme.accent)
         } else {
-            Color::Rgb(62, 76, 94)
+            rgb(theme.border)
         }))
 }
 pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     let size = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(BG).fg(FG)), size);
+    let theme = app.theme().clone();
+    let (bg, fg, muted, accent, select) = (
+        rgb(theme.bg),
+        rgb(theme.fg),
+        rgb(theme.muted),
+        rgb(theme.accent),
+        rgb(theme.selection),
+    );
+    frame.render_widget(Block::default().style(Style::default().bg(bg).fg(fg)), size);
     let layout = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
@@ -46,10 +53,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     ])
     .split(size);
     frame.render_widget(Paragraph::new(vec![
-        Line::from(vec![Span::styled(" ght ",Style::default().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::raw(format!("  {}  ·  @{}{}",app.repo,app.account,if app.demo{"  DEMO"}else{""}))]),
+        Line::from(vec![Span::styled(" ght ",Style::default().fg(bg).bg(accent).add_modifier(Modifier::BOLD)),
+            Span::raw(format!("  {}  ·  @{}{} · {} · {:?} · {} · {}",app.repo,app.account,if app.demo{"  DEMO"}else{""},
+                theme.id,app.prefs.layout,if app.prefs.all_files{"all files"}else{"per file"},if app.prefs.markdown{"Markdown"}else{"raw"}))]),
         Line::from(Span::styled(if app.page==Page::List {" Enter open   j/k navigate   Ctrl+r refresh   ? help   q quit"}
-            else {" Tab focus   d diff   c comment   r review   D drafts   s submit   A approve   ? help"},Style::default().fg(MUTED))),
+            else {" Tab focus · d diff · c comment · r review · s submit · 1/2 layout · v all/file · m raw/render · t themes · ?"},Style::default().fg(muted))),
     ]),layout[0]);
     let draft_state = if app.unsaved {
         "UNSAVED"
@@ -69,10 +77,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         .as_ref()
         .map_or(0, |d| d.comments.iter().filter(|c| c.staged).count());
     frame.render_widget(Paragraph::new(vec![
-        Line::from(Span::styled(safe_text(&app.status),Style::default().fg(if app.unsaved{Color::LightRed}else{ACCENT}))),
-        Line::from(Span::styled(format!("{draft_state} · {staged} staged · {}",app.state_path()),Style::default().fg(MUTED))),
+        Line::from(Span::styled(safe_text(&app.status),Style::default().fg(if app.unsaved{rgb(theme.removed)}else{accent}))),
+        Line::from(Span::styled(format!("{draft_state} · {staged} staged · {}",app.view_error.as_ref().map_or_else(||app.state_path(),|e|format!("View preferences: {e}"))),Style::default().fg(muted))),
         Line::from(Span::styled(if app.busy {"Working… existing content remains usable; q quits."}
-            else {"↑↓/j k move · PgUp/PgDn page · h/l horizontal · / search current page · Esc back · q quit"},Style::default().fg(MUTED))),
+            else {"↑↓/j k move · h/l scroll · ←/→ split side · f tree/flat · [/] sidebar width · / search · Esc back · q quit"},Style::default().fg(muted))),
     ]),layout[2]);
     let mut geometry = Geometry::default();
     app.input_suspended = size.width < 55 || size.height < 12;
@@ -82,7 +90,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         return geometry;
     }
     if app.page == Page::List {
-        let pane = block(" Open pull requests · first 100 ", true);
+        let pane = block(" Open pull requests · first 100 ", true, &theme);
         let inner = pane.inner(layout[1]);
         geometry.content = inner;
         frame.render_widget(pane, layout[1]);
@@ -104,7 +112,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             let mut state = ListState::default().with_selected(Some(app.selected_pr));
             frame.render_stateful_widget(
                 List::new(items)
-                    .highlight_style(Style::default().bg(SELECT))
+                    .highlight_style(Style::default().bg(select))
                     .highlight_symbol("› "),
                 inner,
                 &mut state,
@@ -113,25 +121,36 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         }
     } else {
         let columns = Layout::horizontal([
-            Constraint::Length((size.width / 4).clamp(20, 34)),
+            Constraint::Length(
+                app.prefs
+                    .sidebar_width
+                    .clamp(16, size.width.saturating_sub(30)),
+            ),
             Constraint::Min(20),
         ])
         .split(layout[1]);
         let drafts = app.focus == Focus::Drafts;
         let side_block = block(
             if drafts {
-                " Drafts · Enter edit · Space stage "
+                " Drafts · Enter edit · Space ± "
             } else {
-                " Files · Tab focus "
+                if app.prefs.tree {
+                    " Files · tree · f flat "
+                } else {
+                    " Files · flat · f tree "
+                }
             },
             app.focus != Focus::Content,
+            &theme,
         );
+        geometry.divider = columns[0].right().saturating_sub(1);
+        geometry.max_sidebar_width = size.width.saturating_sub(30).min(200);
         geometry.sidebar = side_block.inner(columns[0]);
         frame.render_widget(side_block, columns[0]);
         let (items, selected) = if drafts {
             let mut items = vec![ListItem::new(vec![
                 Line::raw("Review message"),
-                Line::styled("overall summary", Style::default().fg(MUTED)),
+                Line::styled("overall summary", Style::default().fg(muted)),
             ])];
             if let Some(draft) = &app.draft {
                 for c in &draft.comments {
@@ -145,7 +164,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                         )),
                         Line::from(Span::styled(
                             safe_text(c.body.lines().next().unwrap_or("(empty)")),
-                            Style::default().fg(MUTED),
+                            Style::default().fg(muted),
                         )),
                     ]));
                 }
@@ -153,34 +172,33 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             (items, app.selected_draft)
         } else {
             (
-                app.pr.as_ref().map_or_else(Vec::new, |pr| {
-                    pr.files
-                        .iter()
-                        .map(|f| {
-                            ListItem::new(format!(
-                                "{} {}",
-                                f.status.chars().next().unwrap_or('?').to_ascii_uppercase(),
-                                safe_text(&f.path)
-                            ))
-                        })
-                        .collect()
-                }),
-                app.file,
+                app.sidebar_entries
+                    .iter()
+                    .map(|e| ListItem::new(safe_text(&e.label)))
+                    .collect(),
+                app.sidebar_cursor,
             )
         };
         let mut state = ListState::default().with_selected(Some(selected));
         frame.render_stateful_widget(
             List::new(items)
-                .highlight_style(Style::default().bg(SELECT))
+                .highlight_style(Style::default().bg(select))
                 .highlight_symbol("› "),
             geometry.sidebar,
             &mut state,
         );
         geometry.sidebar_start = state.offset();
-        let content_block = block(
-            " PR page · d jump to changes · / search ",
-            app.focus == Focus::Content,
+        let content_title = app.current_anchor().map_or_else(
+            || " PR page · d jump to changes · / search ".to_string(),
+            |anchor| {
+                format!(
+                    " PR page · source {:?}:{} · / search ",
+                    anchor.side(),
+                    anchor.line()
+                )
+            },
         );
+        let content_block = block(&content_title, app.focus == Focus::Content, &theme);
         geometry.content = content_block.inner(columns[1]);
         app.set_prose_width(geometry.content.width as usize);
         frame.render_widget(content_block, columns[1]);
@@ -190,33 +208,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             .saturating_sub(height / 2)
             .min(app.rows.len().saturating_sub(height));
         geometry.content_start = start;
-        let lines: Vec<_> = app
-            .rows
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(height)
-            .map(|(index, row)| {
-                let color = match row.kind {
-                    LineKind::Added => Color::Rgb(143, 216, 161),
-                    LineKind::Removed => Color::Rgb(241, 153, 153),
-                    LineKind::Hunk => Color::Rgb(137, 177, 232),
-                    _ => FG,
-                };
-                let style = Style::default().fg(color).bg(
-                    if index == app.cursor && app.focus == Focus::Content {
-                        SELECT
-                    } else {
-                        BG
-                    },
-                );
-                Line::styled(row.text.clone(), style)
-            })
-            .collect();
-        frame.render_widget(
-            Paragraph::new(lines).scroll((0, app.horizontal)),
-            geometry.content,
-        );
+        for (index, row) in app.rows.iter().enumerate().skip(start).take(height) {
+            let rect = Rect::new(
+                geometry.content.x,
+                geometry.content.y + (index - start) as u16,
+                geometry.content.width,
+                1,
+            );
+            paint_row(
+                frame,
+                row,
+                rect,
+                index == app.cursor && app.focus == Focus::Content,
+                app,
+                &theme,
+            );
+        }
     }
     if let Some(query) = &app.search {
         frame.render_widget(Clear, layout[2]);
@@ -224,7 +231,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             Paragraph::new(format!(
                 "/ {query}\nSearch current loaded PR page/file only · Enter search · Esc cancel"
             ))
-            .style(Style::default().fg(ACCENT).bg(BG)),
+            .style(Style::default().fg(accent).bg(bg)),
             layout[2],
         );
     }
@@ -237,11 +244,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 " Inline comment · Esc save draft · Ctrl+s stage · Ctrl+x export "
             }
         };
-        editor.text.set_block(block(title, true));
-        editor.text.set_style(Style::default().fg(FG).bg(BG));
+        editor.text.set_block(block(title, true, &theme));
+        editor.text.set_style(Style::default().fg(fg).bg(bg));
         editor
             .text
-            .set_cursor_line_style(Style::default().bg(SELECT));
+            .set_cursor_line_style(Style::default().bg(select));
         frame.render_widget(&editor.text, area);
     }
     if let Some(dialog) = &mut app.review_dialog {
@@ -280,22 +287,145 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             .collect();
         frame.render_widget(
             Paragraph::new(visible)
-                .style(Style::default().fg(FG).bg(BG))
+                .style(Style::default().fg(fg).bg(bg))
                 .block(block(
                     " Review preview · y publish · Esc cancel · a/c/r decision · ↑↓ scroll ",
                     true,
+                    &theme,
                 )),
             area,
+        );
+    }
+    if let Some(picker) = &app.theme_picker {
+        let area = centered(layout[1], 90, 95);
+        frame.render_widget(Clear, area);
+        let items: Vec<_> = app
+            .themes
+            .iter()
+            .map(|t| ListItem::new(format!("{}  ({})", t.id, t.appearance)))
+            .collect();
+        let mut state = ListState::default().with_selected(Some(picker.selected));
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(block(
+                    " Themes · j/k preview · Enter save · Esc cancel ",
+                    true,
+                    &theme,
+                ))
+                .style(Style::default().fg(fg).bg(bg))
+                .highlight_style(Style::default().bg(select))
+                .highlight_symbol("› "),
+            area,
+            &mut state,
         );
     }
     if app.help {
         let area = centered(layout[1], 90, 95);
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(
-            "READ\nEnter opens PR · Esc back · Ctrl+r refresh · q quit\nj/k or arrows move · PgUp/PgDn page · g/G top/bottom\nTab cycles files → content → drafts · d jumps to diff\nh/l scroll horizontally · / search current page · n/N matches\nClick a file/source line; mouse wheel scrolls the pane.\n\nREVIEW\nr overall message · c comment on selected source line\nEditors: Enter newline · Esc save/back · Ctrl+s save & stage inline\nD drafts · Enter/e edit · Space stage/unstage selected comment\ns preview a comment review · A preview approval · a/c/r decision\nOnly y inside preview publishes. Demo never publishes.\nx export drafts · Ctrl+x export while editing\n\nSCOPE\nUnified per-file API patches; missing patches explicitly unavailable.\nNo thread replies, CI logs, Git clone, syntax highlighting, or browser yet.\nAny key closes help.")
-            .wrap(Wrap{trim:false}).style(Style::default().fg(FG).bg(BG)).block(block(" Help ",true)),area);
+            "READ\nEnter opens PR · Esc back · Ctrl+r refresh · q quit\nj/k or ↑↓ move · PgUp/PgDn page · g/G top/bottom\nTab cycles files → content → drafts · d jumps to selected file\nh/l horizontal · / search document · n/N matches\n\nVIEW\n1 unified · 2 side-by-side · ←/→ choose source side\nv per-file/all-files · m Markdown/raw · t theme picker\nf tree/flat · Enter/Space fold folder · [/] sidebar width\nDrag sidebar divider; click source cell or wheel-scroll.\n\nREVIEW\nr overall message · c comment on selected source cell\nEditors: Enter newline · Esc save/back · Ctrl+s save & stage inline\nD drafts · Enter/e edit · Space stage/unstage selected comment\ns preview comment review · A approval · a/c/r decision\nOnly y inside preview publishes. Demo never publishes.\nx export drafts · Ctrl+x export while editing\n\nNo thread replies, CI logs, clone, syntax highlighting, or browser yet.\nAny key closes help.")
+            .wrap(Wrap{trim:false}).style(Style::default().fg(fg).bg(bg)).block(block(" Help ",true,&theme)),area);
     }
     geometry
+}
+fn row_colors(kind: LineKind, theme: &Theme) -> (Color, Color) {
+    match kind {
+        LineKind::Added => (rgb(theme.added), rgb(theme.added_bg)),
+        LineKind::Removed => (rgb(theme.removed), rgb(theme.removed_bg)),
+        LineKind::Hunk => (rgb(theme.accent), rgb(theme.bg)),
+        _ => (rgb(theme.fg), rgb(theme.bg)),
+    }
+}
+fn paint_row(
+    frame: &mut Frame,
+    row: &crate::document::DocRow,
+    area: Rect,
+    selected: bool,
+    app: &App,
+    theme: &Theme,
+) {
+    let (fg, normal_bg) = row_colors(row.kind, theme);
+    let split_cells =
+        app.prefs.layout == DiffLayout::Split && (row.left.is_some() || row.right.is_some());
+    let bg = if selected {
+        rgb(theme.selection)
+    } else if split_cells {
+        rgb(theme.bg)
+    } else {
+        normal_bg
+    };
+    // Paint the full row first, including blank cells and a split divider.
+    frame.render_widget(Block::default().style(Style::default().fg(fg).bg(bg)), area);
+    if split_cells {
+        let left_width = area.width.saturating_sub(1) / 2;
+        let right_x = area.x + left_width + 1;
+        frame.render_widget(
+            Paragraph::new("│").style(Style::default().fg(rgb(theme.border)).bg(bg)),
+            Rect::new(area.x + left_width, area.y, 1, 1),
+        );
+        for (cell, side, rect) in [
+            (
+                &row.left,
+                Side::Left,
+                Rect::new(area.x, area.y, left_width, 1),
+            ),
+            (
+                &row.right,
+                Side::Right,
+                Rect::new(right_x, area.y, area.right().saturating_sub(right_x), 1),
+            ),
+        ] {
+            let Some(cell) = cell else {
+                continue;
+            };
+            let (fg, normal_bg) = row_colors(cell.kind, theme);
+            let style = Style::default()
+                .fg(fg)
+                .bg(if selected { bg } else { normal_bg });
+            frame.render_widget(Block::default().style(style), rect);
+            let sign = if selected && app.side == side {
+                '›'
+            } else {
+                match cell.kind {
+                    LineKind::Added => '+',
+                    LineKind::Removed => '-',
+                    _ => ' ',
+                }
+            };
+            let gutter = rect.width.min(8);
+            frame.render_widget(
+                Paragraph::new(format!("{:>5}{sign} ", cell.anchor.line())).style(style),
+                Rect::new(rect.x, rect.y, gutter, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(cell.text.clone())
+                    .style(style)
+                    .scroll((0, app.horizontal)),
+                Rect::new(
+                    rect.x + gutter,
+                    rect.y,
+                    rect.width.saturating_sub(gutter),
+                    1,
+                ),
+            );
+        }
+    } else {
+        let mut line = row
+            .rich
+            .clone()
+            .unwrap_or_else(|| Line::raw(row.text.clone()));
+        if selected {
+            for span in &mut line.spans {
+                span.style = span.style.bg(bg);
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(line)
+                .style(Style::default().fg(fg).bg(bg))
+                .scroll((0, app.horizontal)),
+            area,
+        );
+    }
 }
 fn centered(area: Rect, width_percent: u16, height_percent: u16) -> Rect {
     let width = area.width * width_percent / 100;
@@ -320,13 +450,45 @@ pub fn mouse(
         || app.review_dialog.is_some()
         || app.help
         || app.search.is_some()
-        || !matches!(
-            mouse.kind,
-            MouseEventKind::ScrollDown
-                | MouseEventKind::ScrollUp
-                | MouseEventKind::Down(MouseButton::Left)
-        )
+        || app.theme_picker.is_some()
     {
+        return None;
+    }
+    if app.resizing_sidebar {
+        match mouse.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                app.set_sidebar_width(
+                    mouse
+                        .column
+                        .saturating_add(1)
+                        .clamp(16, geometry.max_sidebar_width.max(16)),
+                );
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                app.resizing_sidebar = false;
+                if let Err(e) = app.save_preferences() {
+                    app.status = format!("Could not save view preferences: {e}");
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+    if app.page == Page::Review
+        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && mouse.column.abs_diff(geometry.divider) <= 1
+        && mouse.row >= geometry.sidebar.y
+        && mouse.row < geometry.sidebar.bottom()
+    {
+        app.resizing_sidebar = true;
+        return None;
+    }
+    if !matches!(
+        mouse.kind,
+        MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::Down(MouseButton::Left)
+    ) {
         return None;
     }
     let contains = |r: Rect| {
@@ -363,17 +525,30 @@ pub fn mouse(
                     app.selected_draft = (geometry.sidebar_start + row / 2)
                         .min(app.draft.as_ref().map_or(0, |d| d.comments.len()));
                 } else {
-                    app.file = (geometry.sidebar_start + row).min(
-                        app.pr
-                            .as_ref()
-                            .map_or(0, |p| p.files.len().saturating_sub(1)),
-                    );
-                    app.rebuild_rows();
-                    app.jump_diff();
+                    let index = geometry.sidebar_start + row;
+                    if index < app.sidebar_entries.len() {
+                        app.select_sidebar(index);
+                        app.toggle_directory();
+                    }
                 }
             } else {
-                app.cursor = (geometry.content_start + (mouse.row - geometry.content.y) as usize)
-                    .min(app.rows.len().saturating_sub(1));
+                let divider = geometry.content.x + geometry.content.width.saturating_sub(1) / 2;
+                let side = if app.prefs.layout == DiffLayout::Split {
+                    if mouse.column == divider {
+                        return None;
+                    }
+                    Some(if mouse.column < divider {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    })
+                } else {
+                    None
+                };
+                app.select_content(
+                    geometry.content_start + (mouse.row - geometry.content.y) as usize,
+                    side,
+                );
             }
         }
         _ => {}

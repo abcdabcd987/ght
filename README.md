@@ -1,7 +1,7 @@
 # ght
 
 A small Rust terminal client for reading and reviewing GitHub pull requests.
-This is the **first prototype**, not the whole [product specification](docs/000-index.md).
+This is an **iterating prototype**, not the whole [product specification](docs/000-index.md).
 
 ## Try it
 
@@ -20,6 +20,11 @@ ght --demo
 gh auth login --hostname github.com
 ght OWNER/REPO
 ght OWNER/REPO --pr 123
+ght https://github.com/OWNER/REPO/pull/123/changes
+# Suffixes, query parameters, and fragments after the number are ignored.
+
+ght --list-themes
+ght --demo --theme catppuccin-mocha --layout split
 ```
 
 The repository is private: cloning requires your existing authorized Git setup.
@@ -30,15 +35,21 @@ For a read-only diagnostic without a terminal:
 
 ```sh
 ght --demo --check
-ght OWNER/REPO --pr 123 --check
+ght OWNER/REPO --pr 123 --check --timings
 ```
 
 ## What works
 
-- Open PR list (first 100), direct PR number, metadata and description.
+- Open PR list (first 100), direct PR number or HTTPS GitHub PR URL.
+- Progressive reading: description first, revision-validated diff next, discussion
+  last. Direct PR startup combines account and metadata into one GraphQL read.
+  Header-only views are read-only until the validated diff arrives.
+- Rendered Markdown descriptions/discussion, including tables, and a raw toggle.
 - Conversation comments, reviews, and inline comments, grouped by category.
-- File navigation, colored unified patches, left/right source line numbers,
-  horizontal scrolling, and search within the selected PR page/file.
+- Unified or side-by-side patches, source line numbers, full-width line cursor,
+  horizontal scrolling, and selected-file or continuous all-files reading.
+- Tree/flat file sidebar with collapsible folders and keyboard/drag resizing.
+- All 65 bundled Hunk theme palettes in true color, with preview and persistence.
 - Keyboard navigation, mouse file/source selection, and wheel scrolling.
 - Multiline overall-review and independent inline-comment drafts; autosave,
   explicit staging, and restart recovery.
@@ -57,7 +68,15 @@ ght OWNER/REPO --pr 123 --check
 | `PgUp` / `PgDn`, `g` / `G` | Page; first/last |
 | `d` | Jump to selected file's diff |
 | `h` / `l` | Horizontal scroll; code is not soft-wrapped |
-| `/`, `n` / `N` | Search selected PR page/file; next/previous match |
+| `1` / `2` | Unified / side-by-side diff |
+| `←` / `→` in split content | Choose left/right source cell; blank cells cannot be commented on |
+| `v` | Selected-file / continuous all-files document |
+| `m` | Rendered / raw Markdown |
+| `f` | Tree / flat file sidebar |
+| `Enter` / `Space` on folder | Collapse / expand |
+| `[` / `]`; drag divider | Shrink / grow sidebar |
+| `t` | Theme picker: `j`/`k` preview, `Enter` save, `Esc` cancel |
+| `/`, `n` / `N` | Search the displayed document (all files when enabled); next/previous match |
 | `c` | Compose/edit a comment on the selected source line |
 | `r` | Compose overall review message |
 | `D` | Show/focus drafts; `Space` stages/unstages an inline draft |
@@ -75,6 +94,29 @@ Enter inside an editor inserts a newline. Review text is not a conversation
 reply. Thread reply publication is not implemented. The preview can be scrolled
 with arrows/PageUp/PageDown; it shows exactly which staged comments are included.
 Below 55×12, editing/publication pause; `q` saves/quits and `x` exports.
+View preferences live in `<host>/<account>/view.json`, separate from review drafts.
+A corrupt/unknown preference file is preserved; views still work in memory but
+preference saves are blocked until you repair or move that file while ght is closed.
+Split replacement rows pair removed/added lines by order, not by semantic similarity.
+Switching layouts preserves the selected source anchor, including left-side context.
+
+### Themes
+
+`--list-themes` lists the 65 named palettes; `--theme NAME` selects and remembers one.
+These are Hunk's bundled Shiki-derived UI/diff palettes, including dark and light
+variants, not a syntax-highlighting engine. Hunk's dynamic terminal-palette probing,
+automatic light/dark switching, and custom theme extensions are not implemented.
+
+Palette provenance: [modem-dev/hunk at 3958042](https://github.com/modem-dev/hunk/tree/3958042c691a51f26d3e52c86c3da515952f098e).
+The generated data is in `assets/hunk-themes.json`; its upstream MIT notice is in
+[`licenses/hunk-MIT.txt`](licenses/hunk-MIT.txt). Reproduction uses the pinned
+checkout and TypeScript **5.9.3**:
+
+```sh
+npm install --prefix /tmp/ght-theme-tools --ignore-scripts typescript@5.9.3
+TYPESCRIPT_PATH=/tmp/ght-theme-tools/node_modules/typescript \
+  node scripts/import-hunk-themes.cjs /path/to/pinned-hunk
+```
 
 ## Your drafts and safety
 
@@ -87,6 +129,9 @@ The host defaults to `github.com`. Your existing `GH_HOST` is honored for
 authenticated CLI proxies and is bound once to both API requests and the local
 state namespace; different hosts never share draft files. Hostnames only (no
 URL, path, or custom port). A proxy smoke does not qualify GitHub Enterprise.
+PR URLs are GitHub.com-only: they reject other `GH_HOST` destinations, except
+the managed `git-agent-proxy.perplexity.ai` GitHub.com transport, rather than
+silently addressing another instance's same repository/PR number.
 
 One process owns a state root at a time. Atomic replacement and flushes protect
 ordinary saves; Unix account directories are mode 0700 and draft files 0600.
@@ -129,18 +174,22 @@ Keep archives until you have verified the outcome.
 
 - Terminal only, GitHub.com via authenticated `gh`; Enterprise is unqualified.
 - API-only reads: no background clone, general cache, full-file completion,
-  split diff, or million-line performance claim.
+  or million-line performance claim. The all-files projection is held in memory.
 - File endpoint bounded at 3,000; discussion categories bounded at 300 entries.
   Missing/incomplete patches are labeled and cannot be commented on. A warning
   is not evidence that every API omission has been detected.
 - Discussion is grouped rather than chronological and not inserted into source
   hunks. No commits timeline, CI status/logs, issues, or conversation replies yet.
 - Diff colors are not language syntax highlighting. No source-aware clipboard,
-  images, theme/configuration UI, remote reviewed marks, or per-PR resume store.
-- Search is current loaded page/file, not all files or a repository-wide index.
+  images, remote reviewed marks, or per-PR resume store.
+- Search is the displayed loaded document, not a repository-wide index.
 - A command has a 45-second timeout and a 64 MiB output limit. Unix process-group
   cancellation also terminates pipe-holding CLI descendants. No blind write
-  retries. PR loading still waits for its bounded metadata/discussion fetches.
+  retries. Description/diff reading does not wait for discussion feeds; diff
+  editing still waits for file pagination and base/head revalidation.
+- `--timings` reports phase readiness since launch (after terminal exit, or during
+  the headless check's completion). Exact latency depends on GitHub/gh/network.
+  No matched subsecond benchmark against Hunk is claimed.
 - Tested on Linux; macOS/Windows/SSH/tmux are not yet qualified.
 - Review wire contracts are tested without live GitHub writes. No unrelated
   PR receives test comments or approvals.
@@ -165,3 +214,5 @@ monkeypatch, or global application state is used.
 See [the engineering plan](docs/design/000-engineering-plan.md) and
 [prototype qualification](docs/design/008-prototype-qualification.md) for scope,
 review corrections, measurements, and remaining validation limits.
+The [reading iteration](docs/design/009-reading-iteration.md) records subsequent
+layout, loading, Markdown, theme, and interaction qualification.

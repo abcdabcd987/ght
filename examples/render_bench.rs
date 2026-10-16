@@ -3,6 +3,7 @@ use ght::{
     app::{App, Response},
     demo,
     drafts::DraftStore,
+    preferences::DiffLayout,
     ui,
 };
 use ratatui::{Terminal, backend::TestBackend};
@@ -16,24 +17,29 @@ fn main() -> anyhow::Result<()> {
         DraftStore::new(dir.path().into())?,
     );
     app.receive(0, Ok(Response::Loaded(demo::pull_request())));
-    app.jump_diff();
     let mut terminal = Terminal::new(TestBackend::new(120, 36))?;
-    terminal.draw(|f| {
-        ui::draw(f, &mut app);
-    })?;
-    let mut micros = Vec::new();
-    for i in 0..1000 {
-        let start = Instant::now();
-        app.move_by(if i % 2 == 0 { 1 } else { -1 });
+    for layout in [DiffLayout::Unified, DiffLayout::Split] {
+        app.prefs.layout = layout;
+        app.prefs.all_files = true;
+        app.rebuild_rows();
+        app.jump_diff();
         terminal.draw(|f| {
             ui::draw(f, &mut app);
         })?;
-        micros.push(start.elapsed().as_secs_f64() * 1e6);
+        let mut micros = Vec::new();
+        for i in 0..1000 {
+            let start = Instant::now();
+            app.move_by(if i % 2 == 0 { 1 } else { -1 });
+            terminal.draw(|f| {
+                ui::draw(f, &mut app);
+            })?;
+            micros.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        micros.sort_by(f64::total_cmp);
+        println!(
+            "120x36 TestBackend, {layout:?} continuous demo 2 files/22 source rows, 1000 move+draw frames: p50={:.1}us p95={:.1}us p99={:.1}us",
+            micros[500], micros[950], micros[990]
+        );
     }
-    micros.sort_by(f64::total_cmp);
-    println!(
-        "120x36 TestBackend, demo 2 files/22 diff rows, 1000 move+draw frames: p50={:.1}us p95={:.1}us p99={:.1}us",
-        micros[500], micros[950], micros[990]
-    );
     Ok(())
 }

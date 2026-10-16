@@ -1,5 +1,13 @@
 //! Owned workflow state. Network effects are returned to the native driver.
-use crate::{demo, domain::*, drafts::*};
+use crate::{
+    demo,
+    document::{self, DocRow},
+    domain::*,
+    drafts::*,
+    preferences::{DiffLayout, Preferences},
+    sidebar,
+    theme::{self, Theme},
+};
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
@@ -25,10 +33,9 @@ pub struct Editor {
     pub target: EditTarget,
     pub text: TextArea<'static>,
 }
-pub struct DocRow {
-    pub text: String,
-    pub kind: LineKind,
-    pub anchor: Option<LineAnchor>,
+pub struct ThemePicker {
+    pub initial: usize,
+    pub selected: usize,
 }
 pub enum Effect {
     List,
@@ -37,7 +44,9 @@ pub enum Effect {
 }
 pub enum Response {
     List(Vec<PrSummary>),
+    Header(PullRequest),
     Loaded(PullRequest),
+    Discussion(crate::github::DiscussionUpdate),
     Submitted(Submission),
 }
 pub struct ReviewDialog {
@@ -72,6 +81,17 @@ pub struct App {
     pub draft_error: Option<String>,
     pub quit: bool,
     pub input_suspended: bool,
+    pub prefs: Preferences,
+    pub themes: Vec<Theme>,
+    pub theme_index: usize,
+    pub theme_picker: Option<ThemePicker>,
+    pub view_error: Option<String>,
+    pub side: Side,
+    pub sidebar_entries: Vec<sidebar::Entry>,
+    pub sidebar_cursor: usize,
+    pub collapsed: std::collections::BTreeSet<String>,
+    pub resizing_sidebar: bool,
+    pub diff_pending: bool,
     retry_load: Option<u64>,
     prose_width: usize,
     store: DraftStore,
@@ -79,6 +99,19 @@ pub struct App {
 
 impl App {
     pub fn new(repo: Repo, account: String, demo: bool, store: DraftStore) -> Self {
+        let (mut prefs, mut view_error) = match Preferences::load(store.root()) {
+            Ok(p) => (p, None),
+            Err(e) => (Preferences::default(), Some(e.to_string())),
+        };
+        let themes = theme::catalog();
+        let theme_index = match theme::resolve(&themes, &prefs.theme) {
+            Ok(i) => i,
+            Err(e) => {
+                view_error = Some(e.to_string());
+                prefs.theme = "github-dark-default".into();
+                theme::resolve(&themes, &prefs.theme).unwrap()
+            }
+        };
         Self {
             repo,
             account,
@@ -109,6 +142,17 @@ impl App {
             input_suspended: false,
             retry_load: None,
             prose_width: 88,
+            prefs,
+            themes,
+            theme_index,
+            view_error,
+            theme_picker: None,
+            side: Side::Right,
+            sidebar_entries: Vec::new(),
+            sidebar_cursor: 0,
+            collapsed: Default::default(),
+            resizing_sidebar: false,
+            diff_pending: false,
         }
     }
     pub fn state_path(&self) -> String {
@@ -124,7 +168,7 @@ impl App {
         }
         self.status = match effect {
             Effect::List => "Loading open PRs… q quits".into(),
-            Effect::Load(n) => format!("Loading PR #{n} and discussion… q quits"),
+            Effect::Load(n) => format!("Loading PR #{n}… discussion follows the diff · q quits"),
             Effect::Submit(_) => {
                 "Sending review… intent saved; do not retry an uncertain outcome".into()
             }
@@ -145,6 +189,43 @@ impl App {
         self.busy = false;
         match response {
             Err(e) => self.status = format!("Error: {e} · Ctrl+r retry · x export drafts"),
+            Ok(Response::Header(pr)) => {
+                // A refresh never swaps a validated diff for an incomplete header.
+                if self
+                    .pr
+                    .as_ref()
+                    .is_none_or(|old| old.summary.number != pr.summary.number)
+                    && !self.unsaved
+                    && self.editor.is_none()
+                {
+                    self.receive(generation, Ok(Response::Loaded(pr)));
+                    self.diff_pending = true;
+                    self.status =
+                        "Description ready · fetching and validating diff… q quits".into();
+                }
+                if self
+                    .pr
+                    .as_ref()
+                    .is_some_and(|old| old.summary.number == self.retry_load.unwrap_or(0))
+                {
+                    self.page = Page::Review;
+                }
+                self.busy = true;
+            }
+            Ok(Response::Discussion(update)) => {
+                if let Some(pr) = &mut self.pr
+                    && pr.summary.number == update.number
+                    && pr.summary.head_sha == update.head_sha
+                    && pr.base_sha == update.base_sha
+                {
+                    pr.discussion = update.entries;
+                    pr.warnings.extend(update.warnings);
+                    self.rebuild_rows();
+                    if !self.unsaved && self.editor.is_none() && self.draft_error.is_none() {
+                        self.status = "Diff and available discussion loaded · ? controls".into();
+                    }
+                }
+            }
             Ok(Response::List(prs)) => {
                 self.prs = prs;
                 self.selected_pr = self.selected_pr.min(self.prs.len().saturating_sub(1));
@@ -167,6 +248,8 @@ impl App {
                 if !same {
                     self.file = 0;
                     self.cursor = 0;
+                    self.sidebar_cursor = 0;
+                    self.collapsed.clear();
                 }
                 self.file = self.file.min(pr.files.len().saturating_sub(1));
                 let number = pr.summary.number;
@@ -189,6 +272,8 @@ impl App {
                     }
                 }
                 self.unsaved = false;
+                self.diff_pending = false;
+                self.rebuild_sidebar();
                 self.rebuild_rows();
                 self.status = if let Some(e) = &self.draft_error {
                     format!("Drafts blocked: {e}")
@@ -268,6 +353,10 @@ impl App {
         self.save()
     }
     fn open_editor(&mut self, target: EditTarget) -> Result<()> {
+        ensure!(
+            !self.diff_pending,
+            "Wait for the validated diff before editing a review"
+        );
         let draft = self
             .draft
             .as_ref()
@@ -293,9 +382,8 @@ impl App {
     fn new_comment(&mut self) -> Result<()> {
         ensure!(self.focus == Focus::Content, "focus the diff first (Tab)");
         let anchor = self
-            .rows
-            .get(self.cursor)
-            .and_then(|r| r.anchor.clone())
+            .current_anchor()
+            .cloned()
             .context("select a source line in the diff; d jumps there")?;
         let draft = self.draft.as_mut().context("draft store unavailable")?;
         ensure!(
@@ -317,67 +405,120 @@ impl App {
         self.open_editor(EditTarget::Inline(id))
     }
     pub fn rebuild_rows(&mut self) {
-        self.rows.clear();
-        let Some(pr) = &self.pr else {
-            return;
-        };
-        let mut push_prose = |text: &str| {
-            for line in text.lines() {
-                for wrapped in textwrap::wrap(&safe_text(line), self.prose_width) {
-                    self.rows.push(DocRow {
-                        text: wrapped.into_owned(),
-                        kind: LineKind::Meta,
-                        anchor: None,
-                    });
-                }
-            }
-        };
-        push_prose(&format!(
-            "#{}  {}\nby @{} · head {}\n{}\n\nDESCRIPTION\n{}\n",
-            pr.summary.number,
-            pr.summary.title,
-            pr.summary.author,
-            &pr.summary.head_sha[..pr.summary.head_sha.len().min(12)],
-            pr.summary.url,
-            pr.summary.body
-        ));
-        for warning in &pr.warnings {
-            push_prose(&format!("NOTICE: {warning}"));
-        }
-        push_prose("\nDISCUSSION (conversation, reviews, inline; not chronological)");
-        for entry in &pr.discussion {
-            push_prose(&format!(
-                "\n@{} · {}\n{}",
-                entry.author, entry.kind, entry.body
-            ));
-        }
-        push_prose("\nCHANGES · selected file · unified patch");
-        if let Some(file) = pr.files.get(self.file) {
-            push_prose(&format!(
-                "{} · {} · +{} -{}",
-                file.path, file.status, file.additions, file.deletions
-            ));
-            if file.lines.is_empty() {
-                push_prose(
-                    "Patch unavailable or incomplete. Open GitHub for full content; inline commenting disabled.",
-                );
-            }
-            for line in &file.lines {
-                let old = line.old_line.map(|v| v.to_string()).unwrap_or_default();
-                let new = line.new_line.map(|v| v.to_string()).unwrap_or_default();
-                self.rows.push(DocRow {
-                    text: format!(
-                        "{old:>5} {new:>5} │ {}",
-                        safe_text(&line.text).replace('\t', "    ")
-                    ),
-                    kind: line.kind,
-                    anchor: line_anchor(&pr.summary.head_sha, &pr.base_sha, &file.path, line),
-                });
-            }
-        } else {
-            push_prose("No changed files available.");
-        }
+        let anchor = self.current_anchor().cloned();
+        self.rows = self
+            .pr
+            .as_ref()
+            .map(|pr| document::build(pr, self.file, &self.prefs, self.prose_width, self.theme()))
+            .unwrap_or_default();
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+        if let Some(anchor) = anchor
+            && let Some(i) = self.rows.iter().position(|r| r.contains_anchor(&anchor))
+        {
+            self.cursor = i;
+        }
+    }
+    pub fn current_anchor(&self) -> Option<&LineAnchor> {
+        self.rows
+            .get(self.cursor)?
+            .selected_anchor(self.prefs.layout, self.side)
+    }
+    fn restore_anchor(&mut self, anchor: Option<LineAnchor>) {
+        if let Some(anchor) = anchor
+            && let Some(index) = self
+                .rows
+                .iter()
+                .position(|row| row.contains_anchor(&anchor))
+        {
+            self.cursor = index;
+            self.side = anchor.side();
+        }
+    }
+    pub fn theme(&self) -> &Theme {
+        &self.themes[self.theme_index]
+    }
+    pub fn save_preferences(&mut self) -> Result<()> {
+        ensure!(
+            self.view_error.is_none(),
+            "view.json preserved after error; repair it before saving preferences"
+        );
+        self.prefs.save(self.store.root())
+    }
+    pub fn set_theme(&mut self, id: &str) -> Result<()> {
+        self.theme_index = theme::resolve(&self.themes, id)?;
+        self.prefs.theme = self.theme().id.clone();
+        self.rebuild_rows();
+        self.save_preferences()
+    }
+    pub fn rebuild_sidebar(&mut self) {
+        let directory = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .and_then(|e| e.directory.clone());
+        self.sidebar_entries = self.pr.as_ref().map_or_else(Vec::new, |pr| {
+            sidebar::entries(&pr.files, self.prefs.tree, &self.collapsed)
+        });
+        self.sidebar_cursor = self
+            .sidebar_entries
+            .iter()
+            .position(|e| directory.is_some() && e.directory == directory)
+            .or_else(|| {
+                self.sidebar_entries
+                    .iter()
+                    .position(|e| e.file == Some(self.file))
+            })
+            .unwrap_or(
+                self.sidebar_cursor
+                    .min(self.sidebar_entries.len().saturating_sub(1)),
+            );
+    }
+    pub fn select_sidebar(&mut self, index: usize) {
+        self.sidebar_cursor = index.min(self.sidebar_entries.len().saturating_sub(1));
+        if let Some(file) = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .and_then(|e| e.file)
+        {
+            self.file = file;
+            if !self.prefs.all_files {
+                self.rebuild_rows();
+            }
+            self.jump_diff();
+            self.focus = Focus::Files;
+        }
+    }
+    pub fn toggle_directory(&mut self) {
+        if let Some(path) = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .and_then(|e| e.directory.clone())
+        {
+            if !self.collapsed.remove(&path) {
+                self.collapsed.insert(path);
+            }
+            self.rebuild_sidebar();
+        }
+    }
+    pub fn set_sidebar_width(&mut self, width: u16) {
+        self.prefs.sidebar_width = width.clamp(16, 200);
+    }
+    pub fn select_content(&mut self, index: usize, side: Option<Side>) {
+        self.cursor = index.min(self.rows.len().saturating_sub(1));
+        if let Some(side) = side {
+            self.side = side;
+        }
+        if self.prefs.all_files
+            && let Some(file) = self.rows.get(self.cursor).and_then(|r| r.file)
+        {
+            self.file = file;
+            if let Some(i) = self
+                .sidebar_entries
+                .iter()
+                .position(|e| e.file == Some(file))
+            {
+                self.sidebar_cursor = i;
+            }
+        }
     }
     /// Resize prose, retaining the selected source anchor rather than screen row.
     pub fn set_prose_width(&mut self, width: usize) {
@@ -385,17 +526,8 @@ impl App {
         if self.prose_width == width {
             return;
         }
-        let anchor = self.rows.get(self.cursor).and_then(|r| r.anchor.clone());
         self.prose_width = width;
         self.rebuild_rows();
-        if let Some(anchor) = anchor
-            && let Some(index) = self
-                .rows
-                .iter()
-                .position(|r| r.anchor.as_ref() == Some(&anchor))
-        {
-            self.cursor = index;
-        }
     }
     pub fn move_by(&mut self, amount: isize) {
         fn bounded(value: usize, amount: isize, len: usize) -> usize {
@@ -406,16 +538,15 @@ impl App {
         match self.page {
             Page::List => self.selected_pr = bounded(self.selected_pr, amount, self.prs.len()),
             Page::Review => match self.focus {
-                Focus::Content => self.cursor = bounded(self.cursor, amount, self.rows.len()),
+                Focus::Content => {
+                    self.select_content(bounded(self.cursor, amount, self.rows.len()), None)
+                }
                 Focus::Files => {
-                    self.file = bounded(
-                        self.file,
+                    self.select_sidebar(bounded(
+                        self.sidebar_cursor,
                         amount,
-                        self.pr.as_ref().map_or(0, |p| p.files.len()),
-                    );
-                    self.rebuild_rows();
-                    self.jump_diff();
-                    self.focus = Focus::Files;
+                        self.sidebar_entries.len(),
+                    ));
                 }
                 Focus::Drafts => {
                     self.selected_draft = bounded(
@@ -431,8 +562,16 @@ impl App {
         self.cursor = self
             .rows
             .iter()
-            .position(|r| r.anchor.is_some())
+            .position(|r| r.file == Some(self.file) && r.anchor.is_some())
+            .or_else(|| self.rows.iter().position(|r| r.file == Some(self.file)))
             .unwrap_or(0);
+        if let Some(row) = self.rows.get(self.cursor) {
+            self.side = if row.right.is_some() {
+                Side::Right
+            } else {
+                Side::Left
+            };
+        }
         self.focus = Focus::Content;
     }
     fn find(&mut self, backwards: bool) {
@@ -451,7 +590,7 @@ impl App {
                 .to_lowercase()
                 .contains(&self.last_search.to_lowercase())
             {
-                self.cursor = index;
+                self.select_content(index, None);
                 self.focus = Focus::Content;
                 self.status =
                     "Match in current loaded PR page/file only · n/N next/previous".into();
@@ -532,6 +671,34 @@ impl App {
         }
         if self.help {
             self.help = false;
+            return Ok(None);
+        }
+        if let Some(picker) = &mut self.theme_picker {
+            match key.code {
+                KeyCode::Esc => {
+                    self.theme_index = picker.initial;
+                    self.theme_picker = None;
+                    self.rebuild_rows();
+                }
+                KeyCode::Enter => {
+                    self.theme_index = picker.selected;
+                    self.prefs.theme = self.theme().id.clone();
+                    self.theme_picker = None;
+                    self.rebuild_rows();
+                    self.save_preferences()?;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    picker.selected = (picker.selected + 1) % self.themes.len();
+                    self.theme_index = picker.selected;
+                    self.rebuild_rows();
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    picker.selected = (picker.selected + self.themes.len() - 1) % self.themes.len();
+                    self.theme_index = picker.selected;
+                    self.rebuild_rows();
+                }
+                _ => {}
+            }
             return Ok(None);
         }
         if let Some(query) = &mut self.search {
@@ -625,6 +792,12 @@ impl App {
         }
         match key.code {
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('t') => {
+                self.theme_picker = Some(ThemePicker {
+                    initial: self.theme_index,
+                    selected: self.theme_index,
+                })
+            }
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::PageDown => self.move_by(15),
@@ -652,6 +825,56 @@ impl App {
             }
             KeyCode::Char('D') => self.focus = Focus::Drafts,
             KeyCode::Char('d') => self.jump_diff(),
+            KeyCode::Char('1' | '2') => {
+                let anchor = self.current_anchor().cloned();
+                self.prefs.layout = if key.code == KeyCode::Char('1') {
+                    DiffLayout::Unified
+                } else {
+                    DiffLayout::Split
+                };
+                self.rebuild_rows();
+                self.restore_anchor(anchor);
+                self.save_preferences()?;
+            }
+            KeyCode::Char('v') => {
+                self.prefs.all_files = !self.prefs.all_files;
+                self.rebuild_rows();
+                self.save_preferences()?;
+            }
+            KeyCode::Char('m') => {
+                self.prefs.markdown = !self.prefs.markdown;
+                self.rebuild_rows();
+                self.save_preferences()?;
+            }
+            KeyCode::Char('f') => {
+                self.prefs.tree = !self.prefs.tree;
+                self.rebuild_sidebar();
+                self.rebuild_rows();
+                self.save_preferences()?;
+            }
+            KeyCode::Char('[' | ']') => {
+                self.set_sidebar_width(self.prefs.sidebar_width.saturating_add_signed(
+                    if key.code == KeyCode::Char('[') {
+                        -4
+                    } else {
+                        4
+                    },
+                ));
+                self.save_preferences()?;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if self.focus == Focus::Files => {
+                self.toggle_directory()
+            }
+            KeyCode::Left | KeyCode::Right if self.focus == Focus::Files && self.prefs.tree => {
+                self.toggle_directory()
+            }
+            KeyCode::Left | KeyCode::Right if self.prefs.layout == DiffLayout::Split => {
+                self.side = if key.code == KeyCode::Left {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+            }
             KeyCode::Left | KeyCode::Char('h') => {
                 self.horizontal = self.horizontal.saturating_sub(4)
             }
@@ -698,6 +921,10 @@ impl App {
                 self.save()?;
             }
             KeyCode::Char('s') => {
+                ensure!(
+                    !self.diff_pending,
+                    "Wait for the validated diff before previewing a review"
+                );
                 ensure!(!self.unsaved, "save/export first");
                 let request = self
                     .draft
@@ -708,6 +935,10 @@ impl App {
                 self.review_dialog = Some(ReviewDialog { request, scroll: 0 });
             }
             KeyCode::Char('A') => {
+                ensure!(
+                    !self.diff_pending,
+                    "Wait for the validated diff before previewing a review"
+                );
                 let request = self
                     .draft
                     .as_ref()

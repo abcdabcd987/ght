@@ -1,0 +1,63 @@
+//! View preferences have their own file and never share the review journal.
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, path::Path};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum DiffLayout {
+    #[default]
+    Unified,
+    Split,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub version: u8,
+    pub layout: DiffLayout,
+    pub all_files: bool,
+    pub markdown: bool,
+    pub tree: bool,
+    pub sidebar_width: u16,
+    pub theme: String,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            layout: DiffLayout::Unified,
+            all_files: false,
+            markdown: true,
+            tree: false,
+            sidebar_width: 30,
+            theme: "github-dark-default".into(),
+        }
+    }
+}
+impl Preferences {
+    pub fn load(root: &Path) -> Result<Self> {
+        match fs::read(root.join("view.json")) {
+            Ok(bytes) => {
+                let mut value: Self =
+                    serde_json::from_slice(&bytes).context("view.json is unreadable; preserved")?;
+                ensure!(value.version == 1, "unknown view.json version; preserved");
+                value.sidebar_width = value.sidebar_width.clamp(16, 200);
+                Ok(value)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer_pretty(&mut file, self)?;
+        file.write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        file.persist(root.join("view.json"))?;
+        #[cfg(unix)]
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[path = "../tests/unit/preferences.rs"]
+mod tests;

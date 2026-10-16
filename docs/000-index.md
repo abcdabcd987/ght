@@ -4,6 +4,8 @@ Start with [the first prototype](spec/000-first-prototype.md), [the implementati
 
 For the delivered slice, see [prototype qualification](design/008-prototype-qualification.md)
 and the [README](../README.md) for installation, keys, and recovery.
+The subsequent [reading iteration](design/009-reading-iteration.md) adds progressive
+loading, PR URLs, split/continuous diffs, Markdown, themes, and sidebar controls.
 
 The numbered files below split the existing Project Files documents into repository-owned topics. They preserve earlier requirements, proposals, evidence links, and unanswered questions. Historical research is not fresh verification or approval of a dependency graph. The current milestone documents take precedence over old delivery sequencing and the research-only restriction.
 

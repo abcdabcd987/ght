@@ -58,6 +58,18 @@ pub struct GitHub<T = GhApi> {
     repo: Repo,
     api: T,
 }
+#[derive(Clone)]
+pub struct PrHeader {
+    pub pr: PullRequest,
+    pub total_files: Option<u64>,
+}
+pub struct DiscussionUpdate {
+    pub number: u64,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub entries: Vec<DiscussionEntry>,
+    pub warnings: Vec<String>,
+}
 impl GitHub<GhApi> {
     pub fn new(repo: Repo, host: String, cancel: Arc<AtomicBool>) -> Self {
         Self {
@@ -78,17 +90,73 @@ impl<T: Api> GitHub<T> {
     }
     pub fn account(&self) -> Result<String> {
         let value = self.api("user", None)?;
-        let login = value["login"]
-            .as_str()
-            .context("GitHub response has no account login")?;
+        account_login(&value["login"])
+    }
+    /// Direct-PR startup combines identity and description in one read-only query.
+    pub fn bootstrap(&self, number: u64) -> Result<(String, PrHeader)> {
+        let value=self.api("graphql",Some(json!({
+            "query":"query($owner:String!,$name:String!,$number:Int!) { viewer { login } repository(owner:$owner,name:$name) { pullRequest(number:$number) { number title author { login } headRefOid baseRefOid body url changedFiles } } }",
+            "variables":{"owner":self.repo.owner(),"name":self.repo.name(),"number":number}
+        })))?;
         ensure!(
-            !login.is_empty()
-                && login
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "invalid GitHub account login"
+            value.get("errors").is_none(),
+            "GitHub could not read PR: {}",
+            value["errors"]
         );
-        Ok(login.to_ascii_lowercase())
+        let account = account_login(&value["data"]["viewer"]["login"])?;
+        let remote = &value["data"]["repository"]["pullRequest"];
+        let listed: ListPr =
+            serde_json::from_value(remote.clone()).context("PR unavailable or not authorized")?;
+        let base_sha = remote["baseRefOid"]
+            .as_str()
+            .context("missing PR base")?
+            .to_string();
+        ensure!(
+            !base_sha.is_empty() && !listed.head_ref_oid.is_empty(),
+            "missing PR comparison"
+        );
+        let summary = PrSummary {
+            number: listed.number,
+            title: listed.title,
+            author: listed.author.map_or_else(|| "deleted".into(), |a| a.login),
+            head_sha: listed.head_ref_oid,
+            body: listed.body,
+            url: listed.url,
+        };
+        Ok((
+            account,
+            PrHeader {
+                pr: PullRequest {
+                    summary,
+                    base_sha,
+                    files: Vec::new(),
+                    discussion: Vec::new(),
+                    warnings: Vec::new(),
+                },
+                total_files: remote["changedFiles"].as_u64(),
+            },
+        ))
+    }
+    pub fn read_header(&self, number: u64) -> Result<PrHeader> {
+        let remote: RemotePr =
+            serde_json::from_value(self.api(&self.endpoint(&format!("pulls/{number}")), None)?)?;
+        let total_files = remote.changed_files;
+        let base_sha = remote.base.as_ref().context("missing PR base")?.sha.clone();
+        let summary = remote.summary();
+        ensure!(
+            !base_sha.is_empty() && !summary.head_sha.is_empty(),
+            "missing PR comparison"
+        );
+        Ok(PrHeader {
+            pr: PullRequest {
+                summary,
+                base_sha,
+                files: Vec::new(),
+                discussion: Vec::new(),
+                warnings: Vec::new(),
+            },
+            total_files,
+        })
     }
     pub fn list_pull_requests(&self) -> Result<Vec<PrSummary>> {
         // Explicit bounded first page; UI labels this limit.
@@ -133,15 +201,20 @@ impl<T: Api> GitHub<T> {
         Ok((all, false))
     }
     pub fn load_pull_request(&self, number: u64) -> Result<PullRequest> {
+        let mut pr = self.load_diff(self.read_header(number)?)?;
+        let discussion =
+            self.load_discussion(number, pr.summary.head_sha.clone(), pr.base_sha.clone());
+        pr.discussion = discussion.entries;
+        pr.warnings.extend(discussion.warnings);
+        Ok(pr)
+    }
+    pub fn load_diff(&self, header: PrHeader) -> Result<PullRequest> {
+        let PrHeader {
+            mut pr,
+            total_files,
+        } = header;
+        let number = pr.summary.number;
         let endpoint = self.endpoint(&format!("pulls/{number}"));
-        let remote: RemotePr = serde_json::from_value(self.api(&endpoint, None)?)?;
-        let total_files = remote.changed_files;
-        let base_sha = remote
-            .base
-            .as_ref()
-            .map(|b| b.sha.clone())
-            .unwrap_or_default();
-        let summary = remote.summary();
         let mut warnings = Vec::new();
         let (values, complete) = self.pages(&format!("{endpoint}/files"), 30)?;
         if !complete || total_files.is_some_and(|n| n != values.len() as u64) {
@@ -154,6 +227,23 @@ impl<T: Api> GitHub<T> {
             .into_iter()
             .map(|v| parse_file(v, &mut warnings))
             .collect::<Result<Vec<_>>>()?;
+        let (head, base) = self.revisions(number)?;
+        ensure!(
+            head == pr.summary.head_sha && base == pr.base_sha,
+            "PR comparison changed while loading; refresh to read consistent revisions"
+        );
+        pr.files = files;
+        pr.warnings.extend(warnings);
+        Ok(pr)
+    }
+    pub fn load_discussion(
+        &self,
+        number: u64,
+        head_sha: String,
+        base_sha: String,
+    ) -> DiscussionUpdate {
+        let endpoint = self.endpoint(&format!("pulls/{number}"));
+        let mut warnings = Vec::new();
         let mut discussion = Vec::new();
         // Secondary discussion failures do not erase the useful diff.
         for (route, kind) in [
@@ -193,18 +283,13 @@ impl<T: Api> GitHub<T> {
                 Err(e) => warnings.push(format!("{kind} discussion unavailable: {e}")),
             }
         }
-        let (head, base) = self.revisions(number)?;
-        ensure!(
-            head == summary.head_sha && base == base_sha,
-            "PR comparison changed while loading; refresh to read consistent revisions"
-        );
-        Ok(PullRequest {
-            summary,
+        DiscussionUpdate {
+            number,
+            head_sha,
             base_sha,
-            files,
-            discussion,
+            entries: discussion,
             warnings,
-        })
+        }
     }
     pub fn revisions(&self, number: u64) -> Result<(String, String)> {
         let value = self.api(&self.endpoint(&format!("pulls/{number}")), None)?;
@@ -248,6 +333,19 @@ impl<T: Api> GitHub<T> {
                 .into(),
         })
     }
+}
+fn account_login(value: &Value) -> Result<String> {
+    let login = value
+        .as_str()
+        .context("GitHub response has no account login")?;
+    ensure!(
+        !login.is_empty()
+            && login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid GitHub account login"
+    );
+    Ok(login.to_ascii_lowercase())
 }
 
 fn review_payload(request: &ReviewRequest) -> Value {

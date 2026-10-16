@@ -1,4 +1,26 @@
 use super::*;
+
+#[test]
+fn pr_urls_ignore_suffix_query_and_fragment_but_validate_identity() {
+    for suffix in ["", "/", "/changes", "/files/anything?diff=split#L12"] {
+        let target: Target = format!("https://github.com/PPL-AI/Air/pull/15442{suffix}")
+            .parse()
+            .unwrap();
+        assert_eq!(target.repo.to_string(), "ppl-ai/air");
+        assert_eq!(target.pr, Some(15442));
+    }
+    for bad in [
+        "https://evil.test/a/b/pull/1",
+        "http://github.com/a/b/pull/1",
+        "https://me@github.com/a/b/pull/1",
+        "https://github.com/a/b/pull/0",
+        "https://github.com/a/b/pull/1x",
+        "https://github.com/a/b/issues/1",
+        "https://github.com/a/b/pull/18446744073709551616",
+    ] {
+        assert!(bad.parse::<Target>().is_err(), "{bad}");
+    }
+}
 #[test]
 fn repository_rejects_paths_and_arguments() {
     for bad in ["", "x", "x/y/z", "../x", "-x/y", "x/..", "x/y\n", "x/ a"] {

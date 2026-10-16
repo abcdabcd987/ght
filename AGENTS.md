@@ -57,5 +57,6 @@
 - Save drafts independently; never silently replace corrupt or unknown state.
 - Persist send intent before publishing; preserve drafts after failure or
   uncertainty, and never automatically retry an uncertain write.
-- Use `apply_patch` for manual code edits. Keep generated outputs and local
-  credentials out of Git.
+- Use `apply_patch` for manual code edits. Keep build outputs and local credentials
+  out of Git. Deliberately vendored runtime data (such as bundled theme palettes)
+  must include pinned provenance, its license, and a reproducible import.
