@@ -1065,6 +1065,52 @@ fn late_syntax_colors_real_cells_without_touching_active_review_or_source_select
     assert!(colors.len() >= 3, "rendered syntax colors: {colors:?}");
 }
 #[test]
+fn recolor_preserves_unequal_split_cells_left_context_geometry_and_landmarks() {
+    let (_dir, mut app) = fixture();
+    press(&mut app, '2');
+    press(&mut app, 'v');
+    app.side = Side::Left;
+    app.cursor = app
+        .rows
+        .iter()
+        .position(|r| r.kind == LineKind::Context)
+        .unwrap();
+    app.content_view.top = app.cursor.saturating_sub(1);
+    let anchor = app.current_anchor().cloned();
+    let top = app.content_view.top;
+    let shape = |app: &App| {
+        app.rows
+            .iter()
+            .map(|r| {
+                (
+                    r.text.clone(),
+                    r.file,
+                    r.band,
+                    r.width(app.prefs.layout),
+                    r.left.as_ref().map(|c| (c.text.clone(), c.anchor.clone())),
+                    r.right.as_ref().map(|c| (c.text.clone(), c.anchor.clone())),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = shape(&app);
+    finish_syntax(&mut app);
+    assert_eq!(shape(&app), before);
+    assert_eq!(app.current_anchor(), anchor.as_ref());
+    assert_eq!(app.content_view.top, top);
+    assert!(
+        app.rows
+            .iter()
+            .any(|r| r.left.is_none() && r.right.is_some())
+    );
+    for row in &app.rows {
+        for cell in row.left.iter().chain(row.right.iter()) {
+            assert_eq!(cell.rich.to_string(), cell.text);
+            assert!(cell.text.is_empty() || !cell.rich.spans.is_empty());
+        }
+    }
+}
+#[test]
 fn accepted_same_identity_snapshot_replaces_both_text_and_syntax() {
     let (_dir, mut app) = fixture();
     finish_syntax(&mut app);

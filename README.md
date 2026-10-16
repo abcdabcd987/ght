@@ -227,7 +227,11 @@ Keep archives until you have verified the outcome.
 - API-only reads: no background clone, general cache, full-file completion,
   or million-line performance claim. The all-files projection is held in memory.
 - File endpoint bounded at 3,000; discussion categories bounded at 300 entries.
-  Missing/incomplete patches are labeled and cannot be commented on. A warning
+  Missing/incomplete patches get a compact coverage summary, `!` sidebar markers
+  and file-local explanations; `i` lists details. They cannot be commented on.
+  Renames with explicit zero textual-change counts show rename metadata, not
+  a missing-patch error; this does not establish byte-identical file contents.
+  Parsed patch counts must match GitHub's added/deleted counts. A warning
   is not evidence that every API omission has been detected.
 - Discussion is grouped rather than chronological and not inserted into source
   hunks. No commits timeline, CI status/logs, issues, or conversation replies yet.
@@ -255,6 +259,23 @@ python3 tests/pty_smoke.py target/release/ght
 cargo run --release --example render_bench
 cargo run --release --example syntax_bench
 ```
+
+Replay the public [FlashInfer #6584](https://github.com/flashinfer-ai/flashinfer/pull/6584)
+stress case through the real parser, application, syntax worker and renderer:
+
+```sh
+bash scripts/capture-stress-pr.sh /tmp/ght-6584
+cargo run --release --example stress_pr -- /tmp/ght-6584/header.json /tmp/ght-6584/pages.json
+# Optional native inspection; temporary drafts, no network/publication:
+cargo run --release --example stress_pr -- /tmp/ght-6584/header.json /tmp/ght-6584/pages.json --view
+```
+
+The capture is unauthenticated and read-only. Replay timings exclude network
+acquisition and exercise only the patches GitHub returns, not omitted content.
+For the qualified snapshot, all 518 filenames load but 19 changed-file patches
+are absent (97,026 changed lines); 8 additional files expose only zero-text-edit
+rename metadata. See [exact evidence and limits](docs/design/012-large-pr-coverage.md).
+Color completion updates existing cells rather than rebuilding the document.
 
 Rust test bodies live in separate files: `tests/unit/` for private component
 contracts, `tests/review_contract.rs` for composition. Real filesystem and

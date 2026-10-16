@@ -508,8 +508,8 @@ impl App {
     }
     pub fn poll_syntax(&mut self) -> bool {
         let changed = self.syntax.poll();
-        if changed {
-            self.rebuild_rows();
+        if changed && let Some(pr) = &self.pr {
+            document::recolor(&mut self.rows, pr, &self.syntax);
         }
         changed
     }

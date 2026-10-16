@@ -90,7 +90,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         .draft
         .as_ref()
         .map_or(0, |d| d.comments.iter().filter(|c| c.staged).count());
-    let safety = format!("{draft_state} · {staged} staged");
+    let unavailable = app.pr.as_ref().map_or(0, |pr| pr.unavailable_files());
+    let safety = format!(
+        "{draft_state} · {staged} staged{}",
+        if unavailable > 0 {
+            format!(" · {unavailable} unavailable")
+        } else {
+            String::new()
+        }
+    );
     let hints = if app.page == Page::List {
         "Enter open · ↑↓ select · Ctrl+r retry · Ctrl+p menu"
     } else {
@@ -389,7 +397,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     if let Some(mut scroll) = app.diagnostics {
         let area = centered(layout[1], 96, 96);
         frame.render_widget(Clear, area);
-        let body = format!(
+        let mut body = format!(
             "{}\n\nProfile: {}\nAccount: @{}\nTheme: {}\nComparison: {}\n{}\n\nEsc returns.",
             safe_text(&app.status),
             safe_text(&app.state_path()),
@@ -404,6 +412,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 .or(app.syntax_status())
                 .unwrap_or("No view/syntax errors.")
         );
+        if let Some(pr) = &app.pr {
+            if let Some(summary) = pr.coverage_summary() {
+                body.push_str(&format!("\n\n{summary}\n"));
+            }
+            for file in pr.files.iter().filter(|f| f.coverage.is_unavailable()) {
+                body.push_str(&format!(
+                    "\n! {}: {}\n",
+                    safe_text(&file.path),
+                    safe_text(&file.coverage.explanation())
+                ));
+            }
+            for warning in &pr.warnings {
+                body.push_str(&format!("\nNotice: {}\n", safe_text(warning)));
+            }
+        }
         let lines = textwrap::wrap(&body, area.width.saturating_sub(2).max(1) as usize)
             .into_iter()
             .map(|l| Line::raw(l.into_owned()))
@@ -732,6 +755,12 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                 Rect::new(x, y, path_width as u16, 1),
             );
             if let Some(file) = file {
+                if file.coverage.is_unavailable() {
+                    frame.render_widget(
+                        Paragraph::new("!").style(base.fg(rgb(theme.removed))),
+                        Rect::new(area.x + 1, y, 1, 1),
+                    );
+                }
                 let status = crate::sidebar::status(&file.status);
                 let color = match status {
                     "A" => theme.added,

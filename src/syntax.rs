@@ -94,6 +94,9 @@ impl Default for Syntax {
     }
 }
 impl Syntax {
+    pub fn cached(&self, path: &str) -> Option<&[HighlightedLine]> {
+        self.files.get(path).map(Vec::as_slice)
+    }
     pub fn clear(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.files.clear();

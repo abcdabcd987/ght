@@ -29,6 +29,8 @@ fn main() -> anyhow::Result<()> {
         let mut pr = demo::pull_request();
         pr.files = vec![ChangedFile {
             path: "src/example.rs".into(),
+            previous_path: None,
+            coverage: ght::domain::PatchCoverage::Complete,
             status: "added".into(),
             additions: count,
             deletions: 0,

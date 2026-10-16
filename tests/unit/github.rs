@@ -177,20 +177,89 @@ fn cancellation_reaps_the_owned_process_group() {
 }
 #[test]
 fn missing_and_malformed_patches_are_explicit() {
-    let mut warnings = Vec::new();
-    let f = parse_file(
-        json!({"filename":"image.png","status":"added"}),
-        &mut warnings,
-    )
-    .unwrap();
+    let f =
+        parse_file(json!({"filename":"image.png","status":"added","additions":0,"deletions":0}))
+            .unwrap();
     assert!(f.lines.is_empty());
-    assert_eq!(warnings.len(), 1);
-    parse_file(
-        json!({"filename":"a","patch":"@@ -1 +1 @@\n+truncated"}),
-        &mut warnings,
+    assert_eq!(f.coverage, PatchCoverage::Missing);
+    let f = parse_file(
+        json!({"filename":"a","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n+truncated"}),
     )
     .unwrap();
-    assert_eq!(warnings.len(), 2);
+    assert!(matches!(f.coverage, PatchCoverage::Invalid { .. }));
+    assert!(f.lines.is_empty());
+}
+#[test]
+fn rename_metadata_requires_explicit_zero_counts_and_never_implies_identical_bytes() {
+    let value = json!({"filename":"new.cu","previous_filename":"old.cu","status":"renamed","additions":0,"deletions":0});
+    let f = parse_file(value.clone()).unwrap();
+    assert_eq!(f.coverage, PatchCoverage::RenameMetadata);
+    assert_eq!(f.previous_path.as_deref(), Some("old.cu"));
+    assert!(f.lines.is_empty());
+    assert!(f.coverage.explanation().contains("not compared"));
+    for field in ["additions", "deletions"] {
+        for bad in [Value::Null, json!("0"), json!(-1)] {
+            let mut v = value.clone();
+            v[field] = bad;
+            assert!(parse_file(v).is_err());
+        }
+        let mut v = value.clone();
+        v[field] = json!(1);
+        assert_eq!(parse_file(v).unwrap().coverage, PatchCoverage::Missing);
+    }
+}
+#[test]
+fn whole_hunk_truncation_and_missing_counts_do_not_create_comment_anchors() {
+    let v = json!({"filename":"partial.rs","status":"modified","additions":2,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+new"});
+    let f = parse_file(v.clone()).unwrap();
+    assert!(matches!(f.coverage, PatchCoverage::Invalid { .. }));
+    assert!(f.lines.is_empty());
+    let mut missing = v;
+    missing["additions"] = Value::Null;
+    assert!(parse_file(missing).is_err());
+}
+#[test]
+fn edited_rename_anchors_use_current_path_not_previous_filename() {
+    let f = parse_file(json!({"filename":"new.rs","previous_filename":"old.rs","status":"renamed","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+new"})).unwrap();
+    assert_eq!(f.coverage, PatchCoverage::Complete);
+    for (index, side) in [(1, Side::Left), (2, Side::Right)] {
+        let anchor = line_anchor_on_side("head", "base", &f.path, &f.lines[index], side).unwrap();
+        assert_eq!(anchor.path(), "new.rs");
+        assert_eq!(anchor.comment("review".into()).path, "new.rs");
+    }
+}
+#[test]
+fn retained_staged_anchor_is_rejected_when_same_revision_patch_becomes_incomplete() {
+    let mut pr = crate::demo::pull_request();
+    let mut value = json!({"filename":"source.rs","status":"modified","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+new"});
+    let file = parse_file(value.clone()).unwrap();
+    let anchor = line_anchor(
+        &pr.summary.head_sha,
+        &pr.base_sha,
+        &file.path,
+        &file.lines[2],
+    )
+    .unwrap();
+    pr.files = vec![file];
+    let checked = |pr: &PullRequest| {
+        ReviewRequest::checked(
+            pr,
+            &pr.summary.head_sha,
+            &pr.base_sha,
+            "review".into(),
+            ReviewDecision::Comment,
+            vec![(anchor.clone(), "retained draft".into())],
+        )
+    };
+    assert!(checked(&pr).is_ok());
+    value["additions"] = json!(2); // valid first hunk, omitted subsequent changes
+    pr.files = vec![parse_file(value).unwrap()];
+    assert!(
+        checked(&pr)
+            .unwrap_err()
+            .to_string()
+            .contains("not in the loaded patch")
+    );
 }
 #[test]
 fn null_bodies_and_deleted_accounts_are_readable() {

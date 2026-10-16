@@ -219,12 +219,13 @@ fn main() -> Result<()> {
                 println!("Read {} open PRs (first 100) from {}", prs.len(), repo)
             }
             Response::Loaded(pr) => println!(
-                "Read {} #{}: {} files, {} discussion entries, {} diff rows, {} coverage warnings",
+                "Read {} #{}: {} files, {} discussion entries, {} diff rows, {} unavailable patches, {} PR notices",
                 repo,
                 pr.summary.number,
                 pr.files.len(),
                 pr.discussion.len(),
                 pr.files.iter().map(|f| f.lines.len()).sum::<usize>(),
+                pr.unavailable_files(),
                 pr.warnings.len()
             ),
             _ => unreachable!("check never writes or returns intermediate events"),

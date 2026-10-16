@@ -16,6 +16,8 @@ pub struct Cell {
     pub kind: LineKind,
     pub anchor: LineAnchor,
     pub rich: std::sync::Arc<Line<'static>>,
+    /// Index in the immutable accepted file snapshot, not a screen coordinate.
+    source_index: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Band {
@@ -201,12 +203,14 @@ fn cell(
     pr: &PullRequest,
     path: &str,
     line: &DiffLine,
+    source_index: usize,
     side: Side,
     rich: Option<&std::sync::Arc<Line<'static>>>,
 ) -> Option<Cell> {
     let anchor = line_anchor_on_side(&pr.summary.head_sha, &pr.base_sha, path, line, side)?;
     let text = safe_text(line.text.get(1..).unwrap_or("")).replace('\t', "    ");
     Some(Cell {
+        source_index,
         rich: rich
             .cloned()
             .unwrap_or_else(|| std::sync::Arc::new(Line::raw(text.clone()))),
@@ -215,7 +219,13 @@ fn cell(
         anchor,
     })
 }
-fn diff_row(pr: &PullRequest, index: usize, line: &DiffLine, styled: &HighlightedLine) -> DocRow {
+fn diff_row(
+    pr: &PullRequest,
+    index: usize,
+    source_index: usize,
+    styled: &HighlightedLine,
+) -> DocRow {
+    let line = &pr.files[index].lines[source_index];
     let path = &pr.files[index].path;
     let old = line.old_line.map(|n| n.to_string()).unwrap_or_default();
     let new = line.new_line.map(|n| n.to_string()).unwrap_or_default();
@@ -226,8 +236,22 @@ fn diff_row(pr: &PullRequest, index: usize, line: &DiffLine, styled: &Highlighte
         ),
         kind: line.kind,
         anchor: line_anchor(&pr.summary.head_sha, &pr.base_sha, path, line),
-        left: cell(pr, path, line, Side::Left, styled.left.as_ref()),
-        right: cell(pr, path, line, Side::Right, styled.right.as_ref()),
+        left: cell(
+            pr,
+            path,
+            line,
+            source_index,
+            Side::Left,
+            styled.left.as_ref(),
+        ),
+        right: cell(
+            pr,
+            path,
+            line,
+            source_index,
+            Side::Right,
+            styled.right.as_ref(),
+        ),
         rich: None,
         file: Some(index),
         band: if line.kind == LineKind::Hunk {
@@ -313,6 +337,13 @@ pub fn build(
         ),
         None,
     ));
+    if let Some(summary) = pr.coverage_summary() {
+        prose(
+            &mut rows,
+            &format!("{summary} ! marks unavailable patches; i details."),
+            width,
+        );
+    }
     let indices = if prefs.all_files {
         if prefs.tree {
             crate::sidebar::entries(&pr.files, true, &Default::default())
@@ -332,14 +363,30 @@ pub fn build(
         let file_start = rows.len();
         let mut header = DocRow::divider(
             format!(
-                "{}  [{}]",
+                "{}  [{}]{}",
                 safe_text(&file.path),
-                crate::sidebar::status(&file.status)
+                crate::sidebar::status(&file.status),
+                if file.coverage.is_unavailable() {
+                    " · ! patch unavailable"
+                } else {
+                    ""
+                }
             ),
             Some(index),
         );
         header.statistics = Some((file.additions, file.deletions));
         rows.push(header);
+        if let Some(previous) = &file.previous_path {
+            let start = rows.len();
+            prose(
+                &mut rows,
+                &format!("Renamed from: {}", safe_text(previous)),
+                width,
+            );
+            for row in &mut rows[start..] {
+                row.file = Some(index);
+            }
+        }
         let digits = file
             .lines
             .iter()
@@ -353,11 +400,11 @@ pub fn build(
         let mut previous = (0, 0);
         let styled = syntax.file(file, theme);
         if file.lines.is_empty() {
-            prose(
-                &mut rows,
-                "Patch unavailable or incomplete; inline commenting disabled.",
-                width,
-            );
+            let start = rows.len();
+            prose(&mut rows, &file.coverage.explanation(), width);
+            for row in &mut rows[start..] {
+                row.file = Some(index);
+            }
         }
         let mut i = 0;
         while i < file.lines.len() {
@@ -369,7 +416,7 @@ pub fn build(
                     row.file = Some(index);
                     rows.push(row);
                 }
-                let mut row = diff_row(pr, index, line, &styled[i]);
+                let mut row = diff_row(pr, index, i, &styled[i]);
                 row.text = safe_text(&line.text);
                 rows.push(row);
                 i += 1;
@@ -393,12 +440,13 @@ pub fn build(
                 }
                 for n in 0..left.len().max(right.len()) {
                     let source = *right.get(n).or(left.get(n)).unwrap();
-                    let mut row = diff_row(pr, index, &file.lines[source], &styled[source]);
+                    let mut row = diff_row(pr, index, source, &styled[source]);
                     row.left = left.get(n).and_then(|&i| {
                         cell(
                             pr,
                             &file.path,
                             &file.lines[i],
+                            i,
                             Side::Left,
                             styled[i].left.as_ref(),
                         )
@@ -408,6 +456,7 @@ pub fn build(
                             pr,
                             &file.path,
                             &file.lines[i],
+                            i,
                             Side::Right,
                             styled[i].right.as_ref(),
                         )
@@ -420,7 +469,7 @@ pub fn build(
                     rows.push(row);
                 }
             } else {
-                rows.push(diff_row(pr, index, line, &styled[i]));
+                rows.push(diff_row(pr, index, i, &styled[i]));
                 i += 1;
             }
         }
@@ -448,6 +497,30 @@ pub fn build(
         }
     }
     rows
+}
+/// Color completion changes only presentation. Keep source, layout, prose,
+/// selection and viewport intact instead of rebuilding the whole document.
+pub fn recolor(rows: &mut [DocRow], pr: &PullRequest, syntax: &Syntax) {
+    for row in rows {
+        let Some(file) = row.file.and_then(|i| pr.files.get(i)) else {
+            continue;
+        };
+        let Some(styled) = syntax.cached(&file.path) else {
+            continue;
+        };
+        for cell in row.left.iter_mut().chain(row.right.iter_mut()) {
+            let Some(line) = styled.get(cell.source_index) else {
+                continue;
+            };
+            let rich = match cell.anchor.side() {
+                Side::Left => &line.left,
+                Side::Right => &line.right,
+            };
+            if let Some(rich) = rich {
+                cell.rich = rich.clone();
+            }
+        }
+    }
 }
 #[cfg(test)]
 #[path = "../tests/unit/document.rs"]

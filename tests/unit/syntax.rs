@@ -6,6 +6,8 @@ use crate::{
 fn fixture(path: &str, patch: &str) -> ChangedFile {
     ChangedFile {
         path: path.into(),
+        previous_path: None,
+        coverage: crate::domain::PatchCoverage::Complete,
         status: "modified".into(),
         additions: 0,
         deletions: 0,

@@ -19,11 +19,13 @@ pub fn pull_request() -> PullRequest {
             let lines = parse_patch(patch).expect("valid demo patch");
             ChangedFile {
                 path: path.into(),
+                previous_path: None,
                 status: status.into(),
                 additions: lines.iter().filter(|l| l.kind == LineKind::Added).count() as u64,
                 deletions: lines.iter().filter(|l| l.kind == LineKind::Removed).count() as u64,
                 patch: Some(patch.into()),
                 lines,
+                coverage: PatchCoverage::Complete,
             }
         })
         .collect();

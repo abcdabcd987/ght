@@ -109,8 +109,37 @@ pub struct PullRequest {
     pub base_sha: String,
     pub files: Vec<ChangedFile>,
     pub discussion: Vec<DiscussionEntry>,
-    /// Explicit partial-coverage and unavailable-content notices.
+    /// PR-wide notices (file coverage belongs to each ChangedFile).
     pub warnings: Vec<String>,
+}
+impl PullRequest {
+    pub fn unavailable_files(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.coverage.is_unavailable())
+            .count()
+    }
+    pub fn coverage_summary(&self) -> Option<String> {
+        let unavailable = self.unavailable_files();
+        let renames = self
+            .files
+            .iter()
+            .filter(|f| f.coverage == PatchCoverage::RenameMetadata)
+            .count();
+        if unavailable == 0 && renames == 0 {
+            return None;
+        }
+        let (added, removed) = self
+            .files
+            .iter()
+            .filter(|f| f.coverage.is_unavailable())
+            .fold((0u64, 0u64), |(a, d), f| {
+                (a.saturating_add(f.additions), d.saturating_add(f.deletions))
+            });
+        Some(format!(
+            "Coverage: {unavailable} files unavailable (+{added} / -{removed} reported); {renames} renames report no textual edits."
+        ))
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PrContext {
@@ -162,11 +191,34 @@ impl PrState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangedFile {
     pub path: String,
+    pub previous_path: Option<String>,
     pub status: String,
     pub additions: u64,
     pub deletions: u64,
     pub patch: Option<String>,
     pub lines: Vec<DiffLine>,
+    pub coverage: PatchCoverage,
+}
+/// An absent patch is not evidence of binary or identical content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PatchCoverage {
+    Complete,
+    RenameMetadata,
+    Missing,
+    Invalid { reason: String },
+}
+impl PatchCoverage {
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Missing | Self::Invalid { .. })
+    }
+    pub fn explanation(&self) -> String {
+        match self {
+            Self::Complete => "No textual changes in the returned patch.".into(),
+            Self::RenameMetadata => "Rename metadata only; GitHub reports no textual line changes. File contents were not compared. No inline comment anchors.".into(),
+            Self::Missing => "Patch unavailable: GitHub did not return it (the API does not identify why). Changes are not shown; inline commenting disabled.".into(),
+            Self::Invalid { reason } => format!("Patch unavailable: {reason}. Changes are not shown; inline commenting disabled."),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
