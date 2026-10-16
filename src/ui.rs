@@ -60,6 +60,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         frame.render_widget(Paragraph::new("Terminal too small. Resize to at least 55 × 12. Editing/publication paused. q saves/quits; x exports drafts.").wrap(Wrap{trim:false}),size);
         return Geometry::default();
     }
+    // Keep chrome and right-aligned counts off the terminal's physical edge.
+    let size = Rect {
+        width: size.width.saturating_sub(1),
+        ..size
+    };
     let layout = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
@@ -132,12 +137,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         })),
         Rect::new(size.width - safety_width, layout[2].y + 1, safety_width, 1),
     );
-    app.input_suspended = size.width < 55 || size.height < 12;
-    if app.input_suspended {
-        frame.render_widget(Paragraph::new("Terminal too small. Resize to at least 55 × 12. Editing/publication paused. q saves/quits; x exports drafts.")
-            .wrap(Wrap{trim:false}),layout[1]);
-        return geometry;
-    }
     if app.page == Page::List {
         let pane = block(" Open pull requests · first 100 ", true, &theme);
         let inner = pane.inner(layout[1]);

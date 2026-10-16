@@ -79,3 +79,10 @@ cells; oversized-file emphasis was deliberately partial.
 
 No live reviews were posted. Live API loading latency, whole-repository scale,
 hard regex deadlines, and exact Shiki token-style parity remain unqualified.
+
+Final screenshot follow-up: a one-column physical right inset prevents edge
+clipping in headers, file counts and the footer. Its regression covers
+55/90/120/213 columns, including minimum-size diagnostics. The final suite is
+89 tests (82 library, 3 CLI, 4 integration), independently re-reviewed; fmt,
+Clippy, release, PTY and whitespace gates pass. Updated demo render p95:
+unified 313.0 µs, split 327.1 µs. Both native screenshots were recaptured.

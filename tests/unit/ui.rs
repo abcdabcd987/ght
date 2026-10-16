@@ -758,6 +758,26 @@ fn chrome_keeps_pr_identity_stats_and_operational_errors_over_preferences_warnin
     assert!(text.contains("corrupt preferences"));
 }
 #[test]
+fn right_edge_padding_keeps_chrome_stats_and_footer_inside_terminal() {
+    let (_dir, mut app) = fixture();
+    for width in [55, 90, 120, 213] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &mut app);
+            })
+            .unwrap();
+        assert!(!app.input_suspended);
+        for y in 0..30 {
+            assert_eq!(
+                terminal.backend().buffer()[(width - 1, y)].symbol(),
+                " ",
+                "width={width},row={y}"
+            );
+        }
+    }
+}
+#[test]
 fn file_jumps_reveal_sidebar_selection_beyond_viewport_and_open_collapsed_ancestors() {
     let (_dir, mut app) = fixture();
     let mut pr = demo::pull_request();
