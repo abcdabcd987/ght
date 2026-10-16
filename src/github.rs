@@ -95,7 +95,7 @@ impl<T: Api> GitHub<T> {
     /// Direct-PR startup combines identity and description in one read-only query.
     pub fn bootstrap(&self, number: u64) -> Result<(String, PrHeader)> {
         let value=self.api("graphql",Some(json!({
-            "query":"query($owner:String!,$name:String!,$number:Int!) { viewer { login } repository(owner:$owner,name:$name) { pullRequest(number:$number) { number title author { login } headRefOid baseRefOid body url changedFiles } } }",
+            "query":"query($owner:String!,$name:String!,$number:Int!) { viewer { login } repository(owner:$owner,name:$name) { pullRequest(number:$number) { number title author { login } headRefOid baseRefOid headRefName baseRefName state isDraft additions deletions body url changedFiles } } }",
             "variables":{"owner":self.repo.owner(),"name":self.repo.name(),"number":number}
         })))?;
         ensure!(
@@ -128,6 +128,18 @@ impl<T: Api> GitHub<T> {
             PrHeader {
                 pr: PullRequest {
                     summary,
+                    context: PrContext {
+                        state: PrState::from_remote(
+                            remote["state"].as_str(),
+                            remote["isDraft"].as_bool().unwrap_or(false),
+                            false,
+                        ),
+                        base_branch: remote["baseRefName"].as_str().map(str::to_string),
+                        head_branch: remote["headRefName"].as_str().map(str::to_string),
+                        changed_files: remote["changedFiles"].as_u64(),
+                        additions: remote["additions"].as_u64(),
+                        deletions: remote["deletions"].as_u64(),
+                    },
                     base_sha,
                     files: Vec::new(),
                     discussion: Vec::new(),
@@ -142,6 +154,18 @@ impl<T: Api> GitHub<T> {
             serde_json::from_value(self.api(&self.endpoint(&format!("pulls/{number}")), None)?)?;
         let total_files = remote.changed_files;
         let base_sha = remote.base.as_ref().context("missing PR base")?.sha.clone();
+        let context = PrContext {
+            state: PrState::from_remote(
+                remote.state.as_deref(),
+                remote.draft.unwrap_or(false),
+                remote.merged.unwrap_or(false),
+            ),
+            base_branch: remote.base.as_ref().and_then(|r| r.branch.clone()),
+            head_branch: remote.head.branch.clone(),
+            changed_files: remote.changed_files,
+            additions: remote.additions,
+            deletions: remote.deletions,
+        };
         let summary = remote.summary();
         ensure!(
             !base_sha.is_empty() && !summary.head_sha.is_empty(),
@@ -150,6 +174,7 @@ impl<T: Api> GitHub<T> {
         Ok(PrHeader {
             pr: PullRequest {
                 summary,
+                context,
                 base_sha,
                 files: Vec::new(),
                 discussion: Vec::new(),
@@ -374,6 +399,8 @@ struct ListPr {
 #[derive(Deserialize)]
 struct Revision {
     sha: String,
+    #[serde(rename = "ref")]
+    branch: Option<String>,
 }
 #[derive(Deserialize)]
 struct RemotePr {
@@ -385,6 +412,11 @@ struct RemotePr {
     head: Revision,
     base: Option<Revision>,
     changed_files: Option<u64>,
+    state: Option<String>,
+    draft: Option<bool>,
+    merged: Option<bool>,
+    additions: Option<u64>,
+    deletions: Option<u64>,
 }
 impl RemotePr {
     fn summary(self) -> PrSummary {

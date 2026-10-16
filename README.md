@@ -48,10 +48,16 @@ ght OWNER/REPO --pr 123 --check --timings
 - Conversation comments, reviews, and inline comments, grouped by category.
 - Unified or side-by-side patches, source line numbers, full-width line cursor,
   syntax highlighting, and selected-file or continuous all-files reading.
-- Full-width separators between description, changed files, and discussion.
+- Persistent PR state/title/branch comparison and aggregate totals; compact menus
+  and contextual shortcuts, without hiding draft-safety status.
+- Full-width file headers with aligned counts, gray hunk/omitted-context bands,
+  and shaded missing split cells (distinct from real empty source lines).
+- Within-line changed-fragment emphasis in paired replacements, upright source
+  text, and stronger syntax-role separation.
 - Independent horizontal scrolling in files and diff, visible overflow arrows,
   Unicode-aware clipping, and fixed source gutters.
-- Tree/flat file sidebar with collapsible folders and keyboard/drag resizing.
+- Tree/flat file sidebar with status letters, aligned counts, collapsible folders
+  and keyboard/drag resizing. Fresh profiles start wider; saved widths are retained.
 - All 65 bundled Hunk theme palettes in true color, with preview and persistence.
 - Keyboard navigation, mouse file/source selection, and wheel scrolling.
 - Multiline overall-review and independent inline-comment drafts; autosave,
@@ -65,8 +71,12 @@ ght OWNER/REPO --pr 123 --check --timings
 
 | Key | Action |
 |---|---|
+| `Ctrl+p` or click a menu label | File / View / Navigate / Review / Help; arrows select, Enter runs the existing action, Esc closes |
+| `i` | Diagnostics, full profile/recovery details; arrows/PageUp/PageDown scroll, Esc returns |
 | `Enter` | Open selected PR; edit selected draft |
 | `j` / `k`, arrows | Move in focused pane |
+| Vertical wheel | Scroll the pane under the pointer without changing its selected source/file/draft |
+| `z` | Reveal/recenter the selected source once |
 | `Tab` / `Shift+Tab` | Switch directly between files and diff; from drafts, return to diff |
 | `PgUp` / `PgDn`, `g` / `G` | Page; first/last |
 | `d` | Jump to selected file's diff |
@@ -108,6 +118,12 @@ Switching layouts preserves the selected source anchor, including left-side cont
 `‹` / `›` at a clipped row's edges show that more text is available horizontally.
 Files and diff keep independent offsets; moving sideways never changes comment
 coordinates. Unmodified arrows still choose source sides in split diff.
+Keyboard selection only moves the viewport when reaching an edge. Clicking a
+visible line does not recenter it. Wheel scrolling may leave the selected source
+offscreen; `c` then refuses to create a hidden-source comment until `z` reveals it
+or you select another visible line. Explicit file jumps center once. Diff source
+and hunk/file/gap landmarks survive reflow and late coloring; prose-only viewport
+positions remain row-based when text rewraps.
 
 ### Syntax highlighting
 
@@ -117,6 +133,11 @@ background: the diff is immediately readable and commentable in plain text,
 then gains colors without moving your cursor or replacing drafts. Styles are
 cached across scrolling, resizing and layout changes. Obsolete snapshot/theme
 results are discarded.
+`similar` computes grapheme-level changed fragments on the same worker, pairing
+removed/added lines in order within each changed run. A pair above 8 KiB, or
+replacement work beyond 512 KiB per file, retains ordinary row coloring. Each
+pair uses the library's 2 ms approximate-diff deadline; this is not a hard
+worker/thread shutdown guarantee. These limits never remove source text.
 
 Only patch context is available, not whole files. Old/new sides are parsed
 separately; parsing resets at hunk gaps. Unknown syntaxes and parsing errors stay
@@ -131,6 +152,9 @@ These are Hunk's bundled Shiki-derived UI/diff palettes, including dark and ligh
 variants. Syntax token colors use matching two-face families where available and
 a dark/light fallback otherwise, with contrast adjustment for diff and selection
 backgrounds; this is not identical to Hunk's Shiki token styling.
+Reading chrome uses neutral selection/gap surfaces, a readable blue focus cue,
+and Hunk-derived changed-fragment backgrounds. GitHub themes add explicit
+keyword/function/parameter/string roles; comments/docstrings are upright.
 Hunk's dynamic terminal-palette probing,
 automatic light/dark switching, and custom theme extensions are not implemented.
 

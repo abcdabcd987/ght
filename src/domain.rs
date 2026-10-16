@@ -104,11 +104,59 @@ pub struct PrSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PullRequest {
     pub summary: PrSummary,
+    #[serde(default)]
+    pub context: PrContext,
     pub base_sha: String,
     pub files: Vec<ChangedFile>,
     pub discussion: Vec<DiscussionEntry>,
     /// Explicit partial-coverage and unavailable-content notices.
     pub warnings: Vec<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PrContext {
+    pub state: PrState,
+    pub base_branch: Option<String>,
+    pub head_branch: Option<String>,
+    pub changed_files: Option<u64>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrState {
+    Open,
+    Draft,
+    Closed,
+    Merged,
+    #[default]
+    Unknown,
+}
+impl PrState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "OPEN",
+            Self::Draft => "DRAFT",
+            Self::Closed => "CLOSED",
+            Self::Merged => "MERGED",
+            Self::Unknown => "PR",
+        }
+    }
+    pub fn from_remote(state: Option<&str>, draft: bool, merged: bool) -> Self {
+        if merged || state.is_some_and(|s| s.eq_ignore_ascii_case("merged")) {
+            Self::Merged
+        } else {
+            match state {
+                Some(s) if s.eq_ignore_ascii_case("open") => {
+                    if draft {
+                        Self::Draft
+                    } else {
+                        Self::Open
+                    }
+                }
+                Some(s) if s.eq_ignore_ascii_case("closed") => Self::Closed,
+                _ => Self::Unknown,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

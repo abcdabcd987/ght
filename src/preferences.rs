@@ -28,7 +28,7 @@ impl Default for Preferences {
             all_files: false,
             markdown: true,
             tree: false,
-            sidebar_width: 30,
+            sidebar_width: 38,
             theme: "github-dark-default".into(),
         }
     }

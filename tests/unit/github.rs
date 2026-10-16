@@ -15,7 +15,8 @@ impl Api for BootstrapApi {
         );
         Ok(
             json!({"data":{"viewer":{"login":"REVIEWER"},"repository":{"pullRequest":{
-                "number":12,"title":"Ready","author":null,"headRefOid":"head","baseRefOid":"base","body":"**Description**","url":"url","changedFiles":101
+                "number":12,"title":"Ready","author":null,"headRefOid":"head","baseRefOid":"base","body":"**Description**","url":"url","changedFiles":101,
+                "state":"OPEN","isDraft":true,"baseRefName":"main","headRefName":"feature","additions":123,"deletions":45
             }}}}),
         )
     }
@@ -28,6 +29,10 @@ fn bootstrap_combines_validated_account_and_header_without_fetching_feeds() {
     assert_eq!(account, "reviewer");
     assert_eq!(header.pr.base_sha, "base");
     assert_eq!(header.total_files, Some(101));
+    assert_eq!(header.pr.context.state, PrState::Draft);
+    assert_eq!(header.pr.context.base_branch.as_deref(), Some("main"));
+    assert_eq!(header.pr.context.head_branch.as_deref(), Some("feature"));
+    assert_eq!(header.pr.context.additions, Some(123));
     assert!(header.pr.files.is_empty());
 }
 

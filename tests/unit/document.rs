@@ -15,6 +15,31 @@ fn palette() -> Theme {
         .unwrap()
 }
 #[test]
+fn hunk_gaps_account_for_insertions_and_never_make_comment_anchors() {
+    let mut pr = crate::demo::pull_request();
+    let patch = "@@ -10,0 +11,2 @@\n+first\n+second\n@@ -20 +22 @@\n context\n";
+    pr.files[0].lines = parse_patch(patch).unwrap();
+    pr.files[0].patch = Some(patch.into());
+    let rows = build(&pr, 0, &Preferences::default(), 80, &palette());
+    let gaps = rows
+        .iter()
+        .filter(|r| matches!(r.band, Some(Band::Gap { .. })))
+        .collect::<Vec<_>>();
+    assert_eq!(gaps.len(), 2);
+    assert!(gaps[0].text.contains("10 unchanged"));
+    assert!(gaps[1].text.contains("9 unchanged"));
+    for row in rows.iter().filter(|r| r.band.is_some()) {
+        assert!(row.selected_anchor(DiffLayout::Split, Side::Left).is_none());
+        assert!(
+            row.selected_anchor(DiffLayout::Unified, Side::Right)
+                .is_none()
+        );
+    }
+    let context = rows.iter().find(|r| r.kind == LineKind::Context).unwrap();
+    assert_eq!(context.left.as_ref().unwrap().anchor.line(), 20);
+    assert_eq!(context.right.as_ref().unwrap().anchor.line(), 22);
+}
+#[test]
 fn split_pairs_edits_but_never_invents_a_source_anchor_for_empty_cells() {
     let pr = crate::demo::pull_request();
     let p = Preferences {

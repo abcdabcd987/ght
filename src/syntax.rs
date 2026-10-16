@@ -16,7 +16,11 @@ use std::{
     },
     thread::JoinHandle,
 };
-use syntect::{easy::HighlightLines, highlighting::FontStyle, parsing::SyntaxSet};
+use syntect::{
+    easy::HighlightLines,
+    highlighting::{FontStyle, Highlighter, StyleModifier, ThemeItem},
+    parsing::{Scope, SyntaxSet},
+};
 use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName as Name};
 
 #[derive(Default, Clone)]
@@ -209,17 +213,18 @@ impl Parser {
                         .and_then(|ext| self.syntaxes.find_syntax_by_extension(ext))
                 })
                 .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
-            let theme = self.themes.get(syntax_theme(palette));
-            let mut left = Some(HighlightLines::new(definition, theme));
-            let mut right = Some(HighlightLines::new(definition, theme));
+            let theme = reading_theme(self.themes.get(syntax_theme(palette)), palette);
+            let mut left = Some(HighlightLines::new(definition, &theme));
+            let mut right = Some(HighlightLines::new(definition, &theme));
             let mut bytes = 0usize;
-            file.lines
+            let mut lines: Vec<_> = file
+                .lines
                 .iter()
                 .take_while(|_| generation.load(Ordering::Relaxed) == expected)
                 .map(|line| {
                     if line.kind == LineKind::Hunk {
-                        left = Some(HighlightLines::new(definition, theme));
-                        right = Some(HighlightLines::new(definition, theme));
+                        left = Some(HighlightLines::new(definition, &theme));
+                        right = Some(HighlightLines::new(definition, &theme));
                         return HighlightedLine::default();
                     }
                     if !matches!(
@@ -257,7 +262,9 @@ impl Parser {
                     }
                     out
                 })
-                .collect()
+                .collect();
+            emphasize_replacements(file, &mut lines, palette, generation, expected);
+            lines
         })
     }
 }
@@ -273,9 +280,170 @@ fn syntax_theme(theme: &Theme) -> Name {
         "solarized-light" => Name::SolarizedLight,
         id if id.starts_with("gruvbox-dark") => Name::GruvboxDark,
         id if id.starts_with("gruvbox-light") => Name::GruvboxLight,
-        _ if theme.appearance == "light" => Name::InspiredGithub,
+        _ if theme.appearance == "light" => Name::Github,
         _ => Name::Base16OceanDark,
     }
+}
+fn reading_theme(
+    base: &syntect::highlighting::Theme,
+    palette: &Theme,
+) -> syntect::highlighting::Theme {
+    let mut theme = base.clone();
+    let scope_style = |scope: &str, color: [u8; 3]| ThemeItem {
+        scope: scope.parse().expect("static TextMate selector"),
+        style: StyleModifier {
+            foreground: Some(syntect::highlighting::Color {
+                r: color[0],
+                g: color[1],
+                b: color[2],
+                a: 255,
+            }),
+            font_style: Some(FontStyle::empty()),
+            ..Default::default()
+        },
+    };
+    if palette.id.starts_with("github-") {
+        let light = palette.appearance == "light";
+        for (scope, day, night) in [
+            ("keyword, storage", [207, 34, 46], [255, 123, 114]),
+            (
+                "entity.name.function, support.function, variable.function",
+                [130, 80, 223],
+                [210, 168, 255],
+            ),
+            ("variable.parameter", [149, 56, 0], [255, 166, 87]),
+            ("string", [10, 48, 105], [165, 214, 255]),
+            ("comment", [87, 96, 106], [139, 148, 158]),
+        ] {
+            theme
+                .scopes
+                .push(scope_style(scope, if light { day } else { night }));
+        }
+    }
+    let string = Highlighter::new(&theme)
+        .style_for_stack(&[Scope::new("string.quoted").unwrap()])
+        .foreground;
+    theme.scopes.push(scope_style(
+        "comment.block.documentation, string.quoted.docstring",
+        [string.r, string.g, string.b],
+    ));
+    theme
+}
+/// Pair replacements in the same changed run; no heuristic source-line remapping.
+/// Work stays on the syntax worker and falls back to ordinary row tint on huge input.
+fn emphasize_replacements(
+    file: &ChangedFile,
+    lines: &mut [HighlightedLine],
+    palette: &Theme,
+    generation: &AtomicU64,
+    expected: u64,
+) {
+    let mut i = 0;
+    let mut budget = 512 * 1024usize;
+    while i < file.lines.len() && generation.load(Ordering::Relaxed) == expected {
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        while i < file.lines.len()
+            && matches!(file.lines[i].kind, LineKind::Removed | LineKind::Added)
+        {
+            if file.lines[i].kind == LineKind::Removed {
+                old.push(i)
+            } else {
+                new.push(i)
+            }
+            i += 1;
+        }
+        if old.is_empty() && new.is_empty() {
+            i += 1;
+            continue;
+        }
+        for (a, b) in old.into_iter().zip(new) {
+            if generation.load(Ordering::Relaxed) != expected {
+                return;
+            }
+            let (Some(left), Some(right)) = (
+                lines.get(a).and_then(|l| l.left.as_ref()),
+                lines.get(b).and_then(|l| l.right.as_ref()),
+            ) else {
+                return;
+            };
+            let old = left.to_string();
+            let new = right.to_string();
+            let bytes = old.len().saturating_add(new.len());
+            if bytes > 8192 || bytes > budget {
+                continue;
+            }
+            budget -= bytes;
+            let diff = similar::TextDiff::configure()
+                .timeout(std::time::Duration::from_millis(2))
+                .diff_graphemes(&old, &new);
+            let (mut old_offset, mut new_offset) = (0, 0);
+            let (mut removed, mut added) = (Vec::new(), Vec::new());
+            for change in diff.iter_all_changes() {
+                let len = change.value().len();
+                match change.tag() {
+                    similar::ChangeTag::Equal => {
+                        old_offset += len;
+                        new_offset += len;
+                    }
+                    similar::ChangeTag::Delete => {
+                        removed.push(old_offset..old_offset + len);
+                        old_offset += len;
+                    }
+                    similar::ChangeTag::Insert => {
+                        added.push(new_offset..new_offset + len);
+                        new_offset += len;
+                    }
+                }
+            }
+            let left = emphasize(left, &removed, rgb(palette.removed_emphasis));
+            let right = emphasize(right, &added, rgb(palette.added_emphasis));
+            lines[a].left = Some(Arc::new(left));
+            lines[b].right = Some(Arc::new(right));
+        }
+    }
+}
+fn emphasize(
+    line: &Line<'_>,
+    ranges: &[std::ops::Range<usize>],
+    background: Color,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    let mut range_index = 0;
+    for span in &line.spans {
+        let end = offset + span.content.len();
+        let mut start = offset;
+        while range_index < ranges.len() && ranges[range_index].end <= start {
+            range_index += 1;
+        }
+        while start < end {
+            let range = ranges.get(range_index);
+            let highlighted = range.is_some_and(|r| r.start <= start && start < r.end);
+            let until = range.map_or(end, |r| {
+                if highlighted {
+                    end.min(r.end)
+                } else {
+                    end.min(r.start)
+                }
+            });
+            let style = line.style.patch(span.style);
+            spans.push(Span::styled(
+                span.content[start - offset..until - offset].to_string(),
+                if highlighted {
+                    style.bg(background)
+                } else {
+                    style
+                },
+            ));
+            start = until;
+            if range.is_some_and(|r| r.end <= start) {
+                range_index += 1;
+            }
+        }
+        offset = end;
+    }
+    Line::from(spans)
 }
 fn highlight(
     text: &str,
@@ -304,14 +472,8 @@ fn highlight(
                 let mut out = Style::default().fg(*colors
                     .entry(color)
                     .or_insert_with(|| readable_color(color, palette)));
-                for (flag, modifier) in [
-                    (FontStyle::BOLD, Modifier::BOLD),
-                    (FontStyle::ITALIC, Modifier::ITALIC),
-                    (FontStyle::UNDERLINE, Modifier::UNDERLINED),
-                ] {
-                    if style.font_style.contains(flag) {
-                        out = out.add_modifier(modifier);
-                    }
+                if style.font_style.contains(FontStyle::UNDERLINE) {
+                    out = out.add_modifier(Modifier::UNDERLINED);
                 }
                 Some(Span::styled(content.to_string(), out))
             })
@@ -347,6 +509,8 @@ fn readable_color(color: [u8; 3], palette: &Theme) -> Color {
             palette.added_bg,
             palette.removed_bg,
             palette.selection,
+            palette.added_emphasis,
+            palette.removed_emphasis,
         ]
         .iter()
         .all(|bg| contrast(candidate, *bg) >= 4.5)

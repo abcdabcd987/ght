@@ -18,11 +18,7 @@ pub fn entries(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) 
             .iter()
             .enumerate()
             .map(|(i, f)| Entry {
-                label: format!(
-                    "{} {}",
-                    f.status.chars().next().unwrap_or('?').to_ascii_uppercase(),
-                    f.path
-                ),
+                label: f.path.clone(),
                 file: Some(i),
                 directory: None,
             })
@@ -83,3 +79,13 @@ pub fn entries(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) 
 #[cfg(test)]
 #[path = "../tests/unit/sidebar.rs"]
 mod tests;
+pub fn status(status: &str) -> &'static str {
+    match status {
+        "added" => "A",
+        "removed" => "D",
+        "renamed" => "R",
+        "modified" | "changed" => "M",
+        "copied" => "C",
+        _ => "?",
+    }
+}

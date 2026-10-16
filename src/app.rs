@@ -66,6 +66,10 @@ pub struct App {
     pub file: usize,
     pub rows: Vec<DocRow>,
     pub cursor: usize,
+    pub content_view: crate::viewport::Scroll,
+    pub sidebar_view: crate::viewport::Scroll,
+    pub draft_view: crate::viewport::Scroll,
+    pub list_view: crate::viewport::Scroll,
     pub horizontal: usize,
     pub sidebar_horizontal: usize,
     pub horizontal_limit: usize,
@@ -80,6 +84,8 @@ pub struct App {
     pub search: Option<String>,
     pub last_search: String,
     pub help: bool,
+    pub diagnostics: Option<usize>,
+    pub menu: Option<crate::menu::Menu>,
     pub status: String,
     pub busy: bool,
     pub generation: u64,
@@ -131,6 +137,10 @@ impl App {
             file: 0,
             rows: Vec::new(),
             cursor: 0,
+            content_view: Default::default(),
+            sidebar_view: Default::default(),
+            draft_view: Default::default(),
+            list_view: Default::default(),
             horizontal: 0,
             sidebar_horizontal: 0,
             horizontal_limit: 0,
@@ -145,6 +155,8 @@ impl App {
             search: None,
             last_search: String::new(),
             help: false,
+            diagnostics: None,
+            menu: None,
             status: "Ready".into(),
             busy: false,
             generation: 0,
@@ -262,6 +274,8 @@ impl App {
                     self.cursor = 0;
                     self.sidebar_cursor = 0;
                     self.collapsed.clear();
+                    self.content_view.top = 0;
+                    self.sidebar_view.top = 0;
                 }
                 self.file = self.file.min(pr.files.len().saturating_sub(1));
                 let number = pr.summary.number;
@@ -297,7 +311,7 @@ impl App {
                 {
                     "PR comparison changed. Old drafts retained; submission blocked. x exports; see README to archive safely.".into()
                 } else {
-                    "Loaded · d diff · c inline comment · r review · s submit".into()
+                    "Loaded · d changes · r review · s preview".into()
                 };
             }
             Ok(Response::Submitted(receipt)) => {
@@ -394,6 +408,10 @@ impl App {
     }
     fn new_comment(&mut self) -> Result<()> {
         ensure!(self.focus == Focus::Content, "focus the diff first (Tab)");
+        ensure!(
+            self.content_view.contains(self.cursor),
+            "Selected source is off-screen; z reveals it before commenting"
+        );
         let anchor = self
             .current_anchor()
             .cloned()
@@ -419,6 +437,21 @@ impl App {
     }
     pub fn rebuild_rows(&mut self) {
         let anchor = self.current_anchor().cloned();
+        let top_band = self
+            .rows
+            .get(self.content_view.top)
+            .filter(|r| r.band.is_some())
+            .map(|r| (r.band, r.file, r.text.clone()));
+        let top_anchor = self
+            .rows
+            .get(self.content_view.top)
+            .and_then(|row| {
+                row.anchor
+                    .as_ref()
+                    .or_else(|| row.left.as_ref().map(|c| &c.anchor))
+                    .or_else(|| row.right.as_ref().map(|c| &c.anchor))
+            })
+            .cloned();
         self.rows = self
             .pr
             .as_ref()
@@ -448,6 +481,20 @@ impl App {
             .max()
             .unwrap_or(0);
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+        if let Some(top) = top_anchor
+            && let Some(i) = self.rows.iter().position(|r| r.contains_anchor(&top))
+        {
+            self.content_view.top = i;
+        } else if let Some((band, file, text)) = top_band
+            && let Some(i) = self
+                .rows
+                .iter()
+                .position(|r| r.band == band && r.file == file && r.text == text)
+        {
+            self.content_view.top = i;
+        }
+        self.content_view
+            .resize(self.content_view.height, self.rows.len());
         if let Some(anchor) = anchor
             && let Some(i) = self.rows.iter().position(|r| r.contains_anchor(&anchor))
         {
@@ -476,6 +523,24 @@ impl App {
             (&mut self.sidebar_horizontal, self.sidebar_horizontal_limit)
         };
         *offset = offset.saturating_add_signed(amount).min(limit);
+    }
+    pub fn scroll_vertical(&mut self, amount: isize) {
+        if self.page == Page::List {
+            self.list_view.scroll(amount, self.prs.len());
+        } else if self.focus == Focus::Content {
+            self.content_view.scroll(amount, self.rows.len());
+        } else {
+            let len = if self.focus == Focus::Drafts {
+                1 + self.draft.as_ref().map_or(0, |d| d.comments.len())
+            } else {
+                self.sidebar_entries.len()
+            };
+            if self.focus == Focus::Drafts {
+                self.draft_view.scroll(amount, len)
+            } else {
+                self.sidebar_view.scroll(amount, len)
+            };
+        }
     }
     fn jump_file(&mut self, amount: isize) {
         let files: Vec<_> = self
@@ -516,6 +581,8 @@ impl App {
             .iter()
             .position(|e| e.file == Some(self.file))
             .unwrap_or(0);
+        self.sidebar_view
+            .reveal(self.sidebar_cursor, self.sidebar_entries.len());
         self.jump_diff();
     }
     fn restore_anchor(&mut self, anchor: Option<LineAnchor>) {
@@ -569,6 +636,8 @@ impl App {
     }
     pub fn select_sidebar(&mut self, index: usize) {
         self.sidebar_cursor = index.min(self.sidebar_entries.len().saturating_sub(1));
+        self.sidebar_view
+            .reveal(self.sidebar_cursor, self.sidebar_entries.len());
         if let Some(file) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
@@ -599,6 +668,7 @@ impl App {
     }
     pub fn select_content(&mut self, index: usize, side: Option<Side>) {
         self.cursor = index.min(self.rows.len().saturating_sub(1));
+        self.content_view.reveal(self.cursor, self.rows.len());
         if let Some(side) = side {
             self.side = side;
         }
@@ -631,7 +701,10 @@ impl App {
                 .min(len.saturating_sub(1))
         }
         match self.page {
-            Page::List => self.selected_pr = bounded(self.selected_pr, amount, self.prs.len()),
+            Page::List => {
+                self.selected_pr = bounded(self.selected_pr, amount, self.prs.len());
+                self.list_view.reveal(self.selected_pr, self.prs.len());
+            }
             Page::Review => match self.focus {
                 Focus::Content => {
                     self.select_content(bounded(self.cursor, amount, self.rows.len()), None)
@@ -648,7 +721,11 @@ impl App {
                         self.selected_draft,
                         amount,
                         self.draft.as_ref().map_or(1, |d| 1 + d.comments.len()),
-                    )
+                    );
+                    self.draft_view.reveal(
+                        self.selected_draft,
+                        self.draft.as_ref().map_or(1, |d| 1 + d.comments.len()),
+                    );
                 }
             },
         }
@@ -668,6 +745,7 @@ impl App {
             };
         }
         self.focus = Focus::Content;
+        self.content_view.center(self.cursor, self.rows.len());
     }
     fn find(&mut self, backwards: bool) {
         if self.last_search.is_empty() {
@@ -761,6 +839,16 @@ impl App {
             } else {
                 self.editor.as_mut().unwrap().text.input(key);
                 self.sync_editor(false)?;
+            }
+            return Ok(None);
+        }
+        if let Some(scroll) = &mut self.diagnostics {
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                _ => self.diagnostics = None,
             }
             return Ok(None);
         }
@@ -870,6 +958,37 @@ impl App {
         if self.busy && self.review_dialog.is_some() {
             return Ok(None);
         }
+        if let Some(menu) = &mut self.menu {
+            match key.code {
+                KeyCode::Esc => self.menu = None,
+                KeyCode::Left => {
+                    menu.category = (menu.category + 4) % 5;
+                    menu.item = 0;
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    menu.category = (menu.category + 1) % 5;
+                    menu.item = 0;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    menu.item = (menu.item + 1) % crate::menu::items(menu.category).len()
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    menu.item = (menu.item + crate::menu::items(menu.category).len() - 1)
+                        % crate::menu::items(menu.category).len()
+                }
+                KeyCode::Enter => {
+                    let action = crate::menu::items(menu.category)[menu.item].key();
+                    self.menu = None;
+                    return self.handle_key(action);
+                }
+                _ => {}
+            }
+            return Ok(None);
+        }
+        if ctrl && key.code == KeyCode::Char('p') {
+            self.menu = Some(Default::default());
+            return Ok(None);
+        }
         if ctrl && key.code == KeyCode::Char('r') {
             ensure!(
                 !self.unsaved,
@@ -887,6 +1006,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('i') => self.diagnostics = Some(0),
             KeyCode::Char('t') => {
                 self.theme_picker = Some(ThemePicker {
                     initial: self.theme_index,
@@ -921,8 +1041,13 @@ impl App {
             KeyCode::Char('D') => {
                 self.focus = Focus::Drafts;
                 self.sidebar_horizontal = 0;
+                self.draft_view.reveal(
+                    self.selected_draft,
+                    self.draft.as_ref().map_or(1, |d| 1 + d.comments.len()),
+                );
             }
             KeyCode::Char('d') => self.jump_diff(),
+            KeyCode::Char('z') => self.content_view.center(self.cursor, self.rows.len()),
             KeyCode::Char('J') => self.jump_file(1),
             KeyCode::Char('K') => self.jump_file(-1),
             KeyCode::Char('0') => self.scroll_horizontal(-isize::MAX),

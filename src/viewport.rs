@@ -6,6 +6,41 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// A viewport is not a selected row. Rendering never recenters it implicitly.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scroll {
+    pub top: usize,
+    pub height: usize,
+}
+impl Scroll {
+    pub fn contains(&self, row: usize) -> bool {
+        self.height == 0 || (row >= self.top && row < self.top.saturating_add(self.height))
+    }
+    pub fn resize(&mut self, height: usize, len: usize) {
+        self.height = height;
+        self.top = self.top.min(len.saturating_sub(height));
+    }
+    pub fn reveal(&mut self, row: usize, len: usize) {
+        if row < self.top {
+            self.top = row;
+        } else if row >= self.top.saturating_add(self.height.max(1)) {
+            self.top = row + 1 - self.height.max(1);
+        }
+        self.top = self.top.min(len.saturating_sub(self.height));
+    }
+    pub fn center(&mut self, row: usize, len: usize) {
+        self.top = row
+            .saturating_sub(self.height / 2)
+            .min(len.saturating_sub(self.height));
+    }
+    pub fn scroll(&mut self, amount: isize, len: usize) {
+        self.top = self
+            .top
+            .saturating_add_signed(amount)
+            .min(len.saturating_sub(self.height));
+    }
+}
+
 pub fn window(line: &Line<'_>, offset: usize, width: usize, edge: Style) -> Line<'static> {
     if width == 0 {
         return Line::default();

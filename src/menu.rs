@@ -1,0 +1,76 @@
+//! Menus are another input adapter, not another workflow implementation.
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Menu {
+    pub category: usize,
+    pub item: usize,
+}
+pub const CATEGORIES: [&str; 5] = ["File", "View", "Navigate", "Review", "Help"];
+pub struct Item {
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub code: KeyCode,
+    pub modifiers: KeyModifiers,
+}
+const fn item(label: &'static str, shortcut: &'static str, code: KeyCode) -> Item {
+    Item {
+        label,
+        shortcut,
+        code,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+impl Item {
+    pub fn key(&self) -> KeyEvent {
+        KeyEvent::new(self.code, self.modifiers)
+    }
+}
+pub fn items(category: usize) -> &'static [Item] {
+    use KeyCode::*;
+    const ITEMS: [&[Item]; 5] = [
+        &[
+            Item {
+                label: "Refresh",
+                shortcut: "Ctrl+r",
+                code: Char('r'),
+                modifiers: KeyModifiers::CONTROL,
+            },
+            item("Export private drafts", "x", Char('x')),
+            item("Diagnostics", "i", Char('i')),
+            item("Back to PR list", "Esc", Esc),
+            item("Quit", "q", Char('q')),
+        ],
+        &[
+            item("Unified diff", "1", Char('1')),
+            item("Side-by-side diff", "2", Char('2')),
+            item("All files / per file", "v", Char('v')),
+            item("Tree / flat sidebar", "f", Char('f')),
+            item("Rendered / raw Markdown", "m", Char('m')),
+            item("Themes", "t", Char('t')),
+            item("Wider sidebar", "]", Char(']')),
+            item("Narrower sidebar", "[", Char('[')),
+        ],
+        &[
+            item("Files / diff focus", "Tab", Tab),
+            item("Selected file changes", "d", Char('d')),
+            item("Next file", "J", Char('J')),
+            item("Previous file", "K", Char('K')),
+            item("Search this document", "/", Char('/')),
+            item("Next match", "n", Char('n')),
+            item("Reveal selected source", "z", Char('z')),
+            item("Reset horizontal scroll", "0", Char('0')),
+        ],
+        &[
+            item("Comment on source", "c", Char('c')),
+            item("Overall review message", "r", Char('r')),
+            item("Saved drafts", "D", Char('D')),
+            item("Preview review", "s", Char('s')),
+            item("Preview approval", "A", Char('A')),
+        ],
+        &[
+            item("Keyboard help", "?", Char('?')),
+            item("Diagnostics", "i", Char('i')),
+        ],
+    ];
+    ITEMS[category.min(4)]
+}

@@ -4,6 +4,7 @@ pub mod document;
 pub mod domain;
 pub mod drafts;
 pub mod github;
+pub mod menu;
 pub mod preferences;
 pub mod sidebar;
 pub mod syntax;

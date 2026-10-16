@@ -18,6 +18,10 @@ pub struct Theme {
     pub removed: [u8; 3],
     pub added_bg: [u8; 3],
     pub removed_bg: [u8; 3],
+    pub gap: [u8; 3],
+    pub added_emphasis: [u8; 3],
+    pub removed_emphasis: [u8; 3],
+    pub focus: [u8; 3],
 }
 pub fn rgb(c: [u8; 3]) -> Color {
     Color::Rgb(c[0], c[1], c[2])

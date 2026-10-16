@@ -97,7 +97,7 @@ fn view_preferences_survive_restart_without_touching_review_data() {
     reopened.receive(0, Ok(Response::Loaded(demo::pull_request())));
     assert_eq!(reopened.prefs.layout, DiffLayout::Split);
     assert!(reopened.prefs.tree && reopened.prefs.all_files && !reopened.prefs.markdown);
-    assert_eq!(reopened.prefs.sidebar_width, 34);
+    assert_eq!(reopened.prefs.sidebar_width, 42);
     assert_eq!(reopened.theme().id, "github-light");
     assert_eq!(reopened.draft.unwrap().review_body, "review");
     drop(dir);

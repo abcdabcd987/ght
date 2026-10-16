@@ -23,18 +23,26 @@ pub struct Geometry {
     pub sidebar_start: usize,
     pub divider: u16,
     pub max_sidebar_width: u16,
+    pub menus: [Rect; 5],
+    pub menu_popup: Rect,
+    pub menu_start: usize,
 }
 
 fn block<'a>(title: &'a str, focused: bool, theme: &Theme) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
         .title(title)
-        .title_style(Style::default().fg(rgb(if focused { theme.accent } else { theme.muted })))
-        .border_style(Style::default().fg(if focused {
-            rgb(theme.accent)
+        .title_style(Style::default().fg(rgb(if focused { theme.focus } else { theme.muted })))
+        .border_style(Style::default().fg(rgb(theme.border)))
+}
+fn pane<'a>(title: &'a str, focused: bool, theme: &Theme, sidebar: bool) -> Block<'a> {
+    block(title, focused, theme)
+        .borders(if sidebar {
+            Borders::TOP | Borders::RIGHT
         } else {
-            rgb(theme.border)
-        }))
+            Borders::TOP
+        })
+        .style(Style::default().bg(rgb(if sidebar { theme.panel } else { theme.bg })))
 }
 pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     let size = frame.area();
@@ -43,23 +51,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         rgb(theme.bg),
         rgb(theme.fg),
         rgb(theme.muted),
-        rgb(theme.accent),
+        rgb(theme.focus),
         rgb(theme.selection),
     );
     frame.render_widget(Block::default().style(Style::default().bg(bg).fg(fg)), size);
+    app.input_suspended = size.width < 55 || size.height < 12;
+    if app.input_suspended {
+        frame.render_widget(Paragraph::new("Terminal too small. Resize to at least 55 × 12. Editing/publication paused. q saves/quits; x exports drafts.").wrap(Wrap{trim:false}),size);
+        return Geometry::default();
+    }
     let layout = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(1),
         Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(2),
     ])
     .split(size);
-    frame.render_widget(Paragraph::new(vec![
-        Line::from(vec![Span::styled(" ght ",Style::default().fg(bg).bg(accent).add_modifier(Modifier::BOLD)),
-            Span::raw(format!("  {}  ·  @{}{} · {} · {:?} · {} · {}",app.repo,app.account,if app.demo{"  DEMO"}else{""},
-                theme.id,app.prefs.layout,if app.prefs.all_files{"all files"}else{"per file"},if app.prefs.markdown{"Markdown"}else{"raw"}))]),
-        Line::from(Span::styled(if app.page==Page::List {" Enter open   j/k navigate   Ctrl+r refresh   ? help   q quit"}
-            else {" Tab files↔diff · J/K next/prev file · c comment · r review · D drafts · 1/2 layout · v all/file · t themes · ?"},Style::default().fg(muted))),
-    ]),layout[0]);
+    let mut geometry = Geometry::default();
+    draw_header(frame, app, layout[0], &mut geometry, &theme);
     let draft_state = if app.unsaved {
         "UNSAVED"
     } else if app.draft_error.is_some() {
@@ -77,13 +85,53 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         .draft
         .as_ref()
         .map_or(0, |d| d.comments.iter().filter(|c| c.staged).count());
-    frame.render_widget(Paragraph::new(vec![
-        Line::from(Span::styled(safe_text(&app.status),Style::default().fg(if app.unsaved{rgb(theme.removed)}else{accent}))),
-        Line::from(Span::styled(format!("{draft_state} · {staged} staged · {}",app.view_error.as_ref().map_or_else(||app.state_path(),|e|format!("View preferences: {e}"))),Style::default().fg(muted))),
-        Line::from(Span::styled(if app.busy {"Working… existing content remains usable; q quits."}
-            else {app.syntax_status().unwrap_or("h/l or Alt+←/→ scroll pane · 0 reset · ←/→ split side · f tree · [/] width · m Markdown · / search · q quit")},Style::default().fg(muted))),
-    ]),layout[2]);
-    let mut geometry = Geometry::default();
+    let safety = format!("{draft_state} · {staged} staged");
+    let hints = if app.page == Page::List {
+        "Enter open · ↑↓ select · Ctrl+r retry · Ctrl+p menu"
+    } else {
+        match app.focus {
+            Focus::Content => "Tab files · c comment · J/K file · z reveal · ? help",
+            Focus::Files => "Tab diff · Enter fold · h/l scroll · [/] resize · ? help",
+            Focus::Drafts => "Tab diff · Enter edit · Space stage · s preview · ? help",
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{}{}",
+            safe_text(&app.status),
+            if app.view_error.is_some() {
+                " · View preferences warning (i)"
+            } else {
+                ""
+            }
+        ))
+        .style(
+            Style::default().fg(if app.unsaved || app.draft_error.is_some() {
+                rgb(theme.removed)
+            } else {
+                muted
+            }),
+        ),
+        Rect::new(layout[2].x, layout[2].y, layout[2].width, 1),
+    );
+    let safety_width = Line::raw(&safety).width().min(size.width as usize) as u16;
+    frame.render_widget(
+        Paragraph::new(hints).style(Style::default().fg(muted)),
+        Rect::new(
+            0,
+            layout[2].y + 1,
+            size.width.saturating_sub(safety_width + 2),
+            1,
+        ),
+    );
+    frame.render_widget(
+        Paragraph::new(safety).style(Style::default().fg(if draft_state == "saved locally" {
+            muted
+        } else {
+            rgb(theme.removed)
+        })),
+        Rect::new(size.width - safety_width, layout[2].y + 1, safety_width, 1),
+    );
     app.input_suspended = size.width < 55 || size.height < 12;
     if app.input_suspended {
         frame.render_widget(Paragraph::new("Terminal too small. Resize to at least 55 × 12. Editing/publication paused. q saves/quits; x exports drafts.")
@@ -110,7 +158,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                     ))
                 })
                 .collect();
-            let mut state = ListState::default().with_selected(Some(app.selected_pr));
+            app.list_view.resize(inner.height as usize, app.prs.len());
+            let mut state = ListState::default()
+                .with_offset(app.list_view.top)
+                .with_selected(
+                    app.list_view
+                        .contains(app.selected_pr)
+                        .then_some(app.selected_pr),
+                );
             frame.render_stateful_widget(
                 List::new(items)
                     .highlight_style(Style::default().bg(select))
@@ -131,7 +186,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         ])
         .split(layout[1]);
         let drafts = app.focus == Focus::Drafts;
-        let side_block = block(
+        let side_block = pane(
             if drafts {
                 " Drafts · Enter edit · Space ± "
             } else {
@@ -143,90 +198,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             },
             app.focus != Focus::Content,
             &theme,
+            true,
         );
         geometry.divider = columns[0].right().saturating_sub(1);
         geometry.max_sidebar_width = size.width.saturating_sub(30).min(200);
         geometry.sidebar = side_block.inner(columns[0]);
         frame.render_widget(side_block, columns[0]);
-        let (items, selected) = if drafts {
-            let mut items = vec![vec![
-                Line::raw("Review message"),
-                Line::styled("overall summary", Style::default().fg(muted)),
-            ]];
-            if let Some(draft) = &app.draft {
-                for c in &draft.comments {
-                    items.push(vec![
-                        Line::from(format!(
-                            "{} #{} {}:{}",
-                            if c.staged { "[✓]" } else { "[ ]" },
-                            c.id,
-                            c.anchor.path(),
-                            c.anchor.line()
-                        )),
-                        Line::from(Span::styled(
-                            safe_text(c.body.lines().next().unwrap_or("(empty)")),
-                            Style::default().fg(muted),
-                        )),
-                    ]);
-                }
-            }
-            (items, app.selected_draft)
-        } else {
-            (
-                app.sidebar_entries
-                    .iter()
-                    .map(|e| vec![Line::raw(safe_text(&e.label))])
-                    .collect(),
-                app.sidebar_cursor,
-            )
-        };
-        let width = geometry.sidebar.width.saturating_sub(2) as usize; // list selection marker
-        app.sidebar_horizontal_limit = items
-            .iter()
-            .flatten()
-            .map(Line::width)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(width.saturating_sub(2));
-        app.sidebar_horizontal = app.sidebar_horizontal.min(app.sidebar_horizontal_limit);
-        let items: Vec<_> = items
-            .iter()
-            .map(|lines| {
-                ListItem::new(
-                    lines
-                        .iter()
-                        .map(|line| {
-                            viewport::window(
-                                line,
-                                app.sidebar_horizontal,
-                                width,
-                                Style::default().fg(muted),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        let mut state = ListState::default().with_selected(Some(selected));
-        frame.render_stateful_widget(
-            List::new(items)
-                .highlight_style(Style::default().bg(select))
-                .highlight_symbol("› "),
-            geometry.sidebar,
-            &mut state,
-        );
-        geometry.sidebar_start = state.offset();
+        geometry.sidebar_start = draw_sidebar(frame, app, geometry.sidebar, &theme);
         let content_title = app.current_anchor().map_or_else(
             || " PR page · d jump to changes · / search ".to_string(),
             |anchor| {
                 format!(
-                    " PR page · source {:?}:{} · / search ",
+                    " Diff · {:?}:{}{} · / search ",
                     anchor.side(),
-                    anchor.line()
+                    anchor.line(),
+                    if app.content_view.contains(app.cursor) {
+                        ""
+                    } else {
+                        " (offscreen · z)"
+                    }
                 )
             },
         );
-        let content_block = block(&content_title, app.focus == Focus::Content, &theme);
+        let content_block = pane(&content_title, app.focus == Focus::Content, &theme, false);
         geometry.content = content_block.inner(columns[1]);
         app.set_prose_width(geometry.content.width as usize);
         let code_width = if app.prefs.layout == DiffLayout::Split {
@@ -244,10 +238,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         app.horizontal = app.horizontal.min(app.horizontal_limit);
         frame.render_widget(content_block, columns[1]);
         let height = geometry.content.height as usize;
-        let start = app
-            .cursor
-            .saturating_sub(height / 2)
-            .min(app.rows.len().saturating_sub(height));
+        let first_frame = app.content_view.height == 0;
+        app.content_view.resize(height, app.rows.len());
+        if first_frame {
+            app.content_view.reveal(app.cursor, app.rows.len());
+        }
+        let start = app.content_view.top;
         geometry.content_start = start;
         for (index, row) in app.rows.iter().enumerate().skip(start).take(height) {
             let rect = Rect::new(
@@ -363,11 +359,407 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     if app.help {
         let area = centered(layout[1], 90, 95);
         frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(
-            "READ\nEnter opens PR · Esc back · Ctrl+r refresh · q quit\nj/k or ↑↓ move · PgUp/PgDn page · g/G top/bottom\nTab/Shift+Tab switch files ↔ diff · d jumps to selected file\nJ/K next/previous file, staying in diff · D opens drafts\nh/l or Alt+←/→ (also Shift+←/→) scroll focused pane\n0 resets horizontal · ‹/› indicate overflow · / search · n/N matches\n\nVIEW\n1 unified · 2 side-by-side · ←/→ choose source side\nv per-file/all-files · m Markdown/raw · t theme picker\nf tree/flat · Enter/Space fold folder · [/] sidebar width\nDrag divider; wheel moves rows; Shift+wheel scrolls horizontally.\n\nREVIEW\nr overall message · c comment on selected source cell\nEditors: Enter newline · Esc save/back · Ctrl+s save & stage inline\nD drafts · Enter/e edit · Space stage/unstage selected comment\ns preview comment review · A approval · a/c/r decision\nOnly y inside preview publishes. Demo never publishes.\nx export drafts · Ctrl+x export while editing\n\nPatch syntax context resets at hunk gaps; unknown/huge lines stay plain.\nNo thread replies, CI logs, clone, or browser yet. Any key closes help.")
-            .wrap(Wrap{trim:false}).style(Style::default().fg(fg).bg(bg)).block(block(" Help ",true,&theme)),area);
+        frame.render_widget(
+            Paragraph::new(concat!(
+                "READ · Ctrl+p menus · i scrollable diagnostics\n",
+                "Enter opens PR · Esc back · Ctrl+r refresh · q quit\n",
+                "j/k or ↑↓ move selection; viewport follows only at edges\n",
+                "Wheel scrolls the view, not selection · z reveals source\n",
+                "Tab files ↔ diff · d selected file · J/K next/previous file\n",
+                "h/l or Alt+←/→ (also Shift+arrows) horizontal · 0 reset\n",
+                "PgUp/PgDn page · g/G top/bottom · / search · n/N matches\n\n",
+                "VIEW\n1 unified · 2 split · ←/→ choose source side\n",
+                "v all/per-file · m Markdown/raw · t themes · f tree/flat\n",
+                "Enter/Space folds folder · [/] or drag resizes sidebar\n",
+                "‹/› marks overflow · Shift+wheel scrolls horizontally\n\n",
+                "REVIEW\nr overall review · c selected visible source comment\n",
+                "Editor: Enter newline · Esc save/back · Ctrl+s stage inline\n",
+                "D drafts · Enter/e edit · Space stage/unstage\n",
+                "s preview · A approval preview · a/c/r decision\n",
+                "Only y inside preview publishes. Demo never publishes.\n",
+                "x export · Ctrl+x in editor · ? closes help\n\n",
+                "Patch-only syntax resets at gaps; oversized input stays plain.\n",
+                "No thread replies, CI logs, clone, or browser yet. Any key closes."
+            ))
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(fg).bg(bg))
+            .block(block(" Help ", true, &theme)),
+            area,
+        );
+    }
+    if let Some(mut scroll) = app.diagnostics {
+        let area = centered(layout[1], 96, 96);
+        frame.render_widget(Clear, area);
+        let body = format!(
+            "{}\n\nProfile: {}\nAccount: @{}\nTheme: {}\nComparison: {}\n{}\n\nEsc returns.",
+            safe_text(&app.status),
+            safe_text(&app.state_path()),
+            safe_text(&app.account),
+            theme.id,
+            app.pr.as_ref().map_or_else(
+                || "not loaded".into(),
+                |pr| format!("{} → {}", pr.base_sha, pr.summary.head_sha)
+            ),
+            app.view_error
+                .as_deref()
+                .or(app.syntax_status())
+                .unwrap_or("No view/syntax errors.")
+        );
+        let lines = textwrap::wrap(&body, area.width.saturating_sub(2).max(1) as usize)
+            .into_iter()
+            .map(|l| Line::raw(l.into_owned()))
+            .collect::<Vec<_>>();
+        scroll = scroll.min(
+            lines
+                .len()
+                .saturating_sub(area.height.saturating_sub(2) as usize),
+        );
+        frame.render_widget(
+            Paragraph::new(
+                lines
+                    .into_iter()
+                    .skip(scroll)
+                    .take(area.height as usize)
+                    .collect::<Vec<_>>(),
+            )
+            .style(Style::default().fg(fg).bg(bg))
+            .block(block(" Diagnostics · ↑↓ scroll · Esc back ", true, &theme)),
+            area,
+        );
+        app.diagnostics = Some(scroll);
+    }
+    if let Some(menu) = app.menu {
+        let items = crate::menu::items(menu.category);
+        let width = 40.min(size.width);
+        let height = (items.len() as u16 + 2).min(size.height.saturating_sub(2));
+        let area = Rect::new(
+            geometry.menus[menu.category].x.min(size.right() - width),
+            1,
+            width,
+            height,
+        );
+        let count = height.saturating_sub(2) as usize;
+        let start = menu.item.saturating_sub(count.saturating_sub(1));
+        geometry.menu_popup = area;
+        geometry.menu_start = start;
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            block(" ↑↓ choose · ←→ menu ", true, &theme)
+                .style(Style::default().fg(fg).bg(rgb(theme.panel))),
+            area,
+        );
+        for (i, item) in items.iter().enumerate().skip(start).take(count) {
+            let y = area.y + 1 + (i - start) as u16;
+            let style = Style::default().fg(fg).bg(if i == menu.item {
+                select
+            } else {
+                rgb(theme.panel)
+            });
+            frame.render_widget(
+                Paragraph::new(format!("{:<27}{:>8}", item.label, item.shortcut)).style(style),
+                Rect::new(area.x + 1, y, width - 2, 1),
+            );
+        }
     }
     geometry
+}
+fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry, theme: &Theme) {
+    let muted = Style::default().fg(rgb(theme.muted));
+    frame.render_widget(
+        Paragraph::new(" ght ").style(
+            Style::default()
+                .fg(rgb(theme.bg))
+                .bg(rgb(theme.focus))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect::new(area.x, area.y, 5, 1),
+    );
+    let mut x = area.x + 7;
+    for (i, label) in crate::menu::CATEGORIES.iter().enumerate() {
+        let rect = Rect::new(x, area.y, label.len() as u16 + 2, 1);
+        geometry.menus[i] = rect;
+        frame.render_widget(
+            Paragraph::new(format!(" {label} ")).style(
+                if app.menu.is_some_and(|m| m.category == i) {
+                    muted.bg(rgb(theme.selection)).fg(rgb(theme.focus))
+                } else {
+                    muted
+                },
+            ),
+            rect,
+        );
+        x += rect.width + 1;
+    }
+    if area.width > 85 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Ctrl+p menus  ·  {}{}",
+                theme.id,
+                if app.demo { "  ·  DEMO" } else { "" }
+            ))
+            .style(muted),
+            Rect::new(x + 2, area.y, area.width.saturating_sub(x + 2), 1),
+        );
+    }
+    if let Some(pr) = &app.pr
+        && app.page == Page::Review
+    {
+        let context = &pr.context;
+        let totals = match (context.changed_files, context.additions, context.deletions) {
+            (Some(n), Some(a), Some(d)) => format!("{n} files  +{a} −{d}"),
+            _ if app.diff_pending => "Loading diff…".into(),
+            _ => format!(
+                "{} loaded  +{} −{}",
+                pr.files.len(),
+                pr.files
+                    .iter()
+                    .fold(0u64, |s, f| s.saturating_add(f.additions)),
+                pr.files
+                    .iter()
+                    .fold(0u64, |s, f| s.saturating_add(f.deletions))
+            ),
+        };
+        let stats_width = (totals.len() as u16).min(area.width / 2);
+        let state_color = match context.state {
+            crate::domain::PrState::Open => theme.added,
+            crate::domain::PrState::Closed => theme.removed,
+            crate::domain::PrState::Merged => theme.focus,
+            _ => theme.muted,
+        };
+        let title = Line::from(vec![
+            Span::styled(
+                format!(" {} ", context.state.label()),
+                Style::default().fg(rgb(state_color)).bg(rgb(theme.panel)),
+            ),
+            Span::styled(
+                format!(" #{}  {}", pr.summary.number, safe_text(&pr.summary.title)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(viewport::window(
+                &title,
+                0,
+                area.width.saturating_sub(stats_width + 2) as usize,
+                muted,
+            )),
+            Rect::new(
+                area.x,
+                area.y + 1,
+                area.width.saturating_sub(stats_width + 2),
+                1,
+            ),
+        );
+        frame.render_widget(
+            Paragraph::new(totals).style(muted),
+            Rect::new(area.right() - stats_width, area.y + 1, stats_width, 1),
+        );
+        let modes = format!(
+            "{:?} · {} · {}",
+            app.prefs.layout,
+            if app.prefs.all_files {
+                "all files"
+            } else {
+                "per file"
+            },
+            if app.prefs.markdown {
+                "Markdown"
+            } else {
+                "raw"
+            }
+        );
+        let mode_width = (Line::raw(&modes).width() as u16).min(area.width / 2);
+        let branch = format!(
+            " {}  ·  {} ← {}  ·  @{}",
+            app.repo,
+            context.base_branch.as_deref().unwrap_or("base"),
+            context.head_branch.as_deref().unwrap_or("head"),
+            pr.summary.author
+        );
+        frame.render_widget(
+            Paragraph::new(viewport::window(
+                &Line::raw(safe_text(&branch)),
+                0,
+                area.width.saturating_sub(mode_width + 2) as usize,
+                muted,
+            ))
+            .style(muted),
+            Rect::new(
+                area.x,
+                area.y + 2,
+                area.width.saturating_sub(mode_width + 2),
+                1,
+            ),
+        );
+        frame.render_widget(
+            Paragraph::new(modes).style(muted),
+            Rect::new(area.right() - mode_width, area.y + 2, mode_width, 1),
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(format!(
+                " {} · Open pull requests\n @{} · Enter opens a PR · Ctrl+r retries",
+                app.repo,
+                safe_text(&app.account)
+            ))
+            .style(muted),
+            Rect::new(area.x, area.y + 1, area.width, 2),
+        );
+    }
+}
+fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> usize {
+    let drafts = app.focus == Focus::Drafts;
+    let selected = if drafts {
+        app.selected_draft
+    } else {
+        app.sidebar_cursor
+    };
+    let mut draft_lines = vec![vec![
+        Line::raw("Review message"),
+        Line::raw("overall summary"),
+    ]];
+    if drafts && let Some(draft) = &app.draft {
+        for c in &draft.comments {
+            draft_lines.push(vec![
+                Line::raw(format!(
+                    "{} #{} {}:{}",
+                    if c.staged { "[✓]" } else { "[ ]" },
+                    c.id,
+                    safe_text(c.anchor.path()),
+                    c.anchor.line()
+                )),
+                Line::raw(safe_text(c.body.lines().next().unwrap_or("(empty)"))),
+            ]);
+        }
+    }
+    let row_height = if drafts { 2 } else { 1 };
+    let len = if drafts {
+        draft_lines.len()
+    } else {
+        app.sidebar_entries.len()
+    };
+    let view = if drafts {
+        &mut app.draft_view
+    } else {
+        &mut app.sidebar_view
+    };
+    view.resize(area.height as usize / row_height, len);
+    let top = view.top;
+    let stats_width = if drafts || area.width < 28 {
+        0
+    } else {
+        app.pr
+            .as_ref()
+            .map_or(0, |pr| {
+                pr.files
+                    .iter()
+                    .map(|f| format!("+{} −{}", f.additions, f.deletions).chars().count())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .min(area.width as usize / 2)
+    };
+    let path_width = (area.width as usize).saturating_sub(if drafts { 2 } else { 5 + stats_width });
+    app.sidebar_horizontal_limit = if drafts {
+        draft_lines
+            .iter()
+            .flatten()
+            .map(Line::width)
+            .max()
+            .unwrap_or(0)
+    } else {
+        app.sidebar_entries
+            .iter()
+            .map(|e| unicode_width::UnicodeWidthStr::width(e.label.as_str()))
+            .max()
+            .unwrap_or(0)
+    }
+    .saturating_sub(path_width.saturating_sub(2));
+    app.sidebar_horizontal = app.sidebar_horizontal.min(app.sidebar_horizontal_limit);
+    for i in top..len.min(top + area.height as usize / row_height) {
+        let y = area.y + ((i - top) * row_height) as u16;
+        let base = Style::default().fg(rgb(theme.fg)).bg(rgb(if i == selected {
+            theme.selection
+        } else {
+            theme.panel
+        }));
+        frame.render_widget(
+            Block::default().style(base),
+            Rect::new(area.x, y, area.width, row_height as u16),
+        );
+        if i == selected {
+            frame.render_widget(
+                Paragraph::new("▎").style(base.fg(rgb(if app.focus == Focus::Content {
+                    theme.muted
+                } else {
+                    theme.focus
+                }))),
+                Rect::new(area.x, y, 1, 1),
+            );
+        }
+        if drafts {
+            for (j, line) in draft_lines
+                .get(i)
+                .expect("visible draft row")
+                .iter()
+                .enumerate()
+            {
+                frame.render_widget(
+                    Paragraph::new(viewport::window(
+                        line,
+                        app.sidebar_horizontal,
+                        path_width,
+                        base.fg(rgb(theme.muted)),
+                    ))
+                    .style(base),
+                    Rect::new(area.x + 2, y + j as u16, path_width as u16, 1),
+                );
+            }
+        } else {
+            let entry = &app.sidebar_entries[i];
+            let file = entry
+                .file
+                .and_then(|index| app.pr.as_ref()?.files.get(index));
+            let x = area.x + 2;
+            let label = Line::raw(safe_text(&entry.label));
+            frame.render_widget(
+                Paragraph::new(viewport::window(
+                    &label,
+                    app.sidebar_horizontal,
+                    path_width,
+                    base.fg(rgb(theme.muted)),
+                ))
+                .style(base),
+                Rect::new(x, y, path_width as u16, 1),
+            );
+            if let Some(file) = file {
+                let status = crate::sidebar::status(&file.status);
+                let color = match status {
+                    "A" => theme.added,
+                    "D" => theme.removed,
+                    _ => theme.focus,
+                };
+                frame.render_widget(
+                    Paragraph::new(status).style(base.fg(rgb(color))),
+                    Rect::new(area.right().saturating_sub(stats_width as u16 + 2), y, 1, 1),
+                );
+                if stats_width > 0 {
+                    let stats = Line::from(vec![
+                        Span::styled(format!("+{}", file.additions), base.fg(rgb(theme.added))),
+                        Span::raw(" "),
+                        Span::styled(format!("−{}", file.deletions), base.fg(rgb(theme.removed))),
+                    ]);
+                    frame.render_widget(
+                        Paragraph::new(stats)
+                            .alignment(ratatui::layout::Alignment::Right)
+                            .style(base),
+                        Rect::new(area.right() - stats_width as u16, y, stats_width as u16, 1),
+                    );
+                }
+            }
+        }
+    }
+    top
 }
 fn row_colors(kind: LineKind, theme: &Theme) -> (Color, Color) {
     match kind {
@@ -397,25 +789,60 @@ fn paint_row(
     };
     // Paint the full row first, including blank cells and a split divider.
     frame.render_widget(Block::default().style(Style::default().fg(fg).bg(bg)), area);
-    if row.divider {
-        let style =
-            Style::default()
-                .fg(rgb(theme.muted))
-                .bg(if selected { bg } else { rgb(theme.panel) });
+    if let Some(band) = row.band {
+        let style = Style::default().fg(rgb(theme.muted)).bg(if selected {
+            bg
+        } else {
+            rgb(
+                if matches!(
+                    band,
+                    crate::document::Band::Hunk | crate::document::Band::Gap { .. }
+                ) {
+                    theme.gap
+                } else {
+                    theme.panel
+                },
+            )
+        });
         frame.render_widget(
-            Paragraph::new("─".repeat(area.width as usize)).style(style),
+            Paragraph::new(if row.is_divider() { "─" } else { " " }.repeat(area.width as usize))
+                .style(style),
             area,
         );
         let label = Line::styled(
-            format!("─ {} ", row.text),
-            style.add_modifier(Modifier::BOLD),
+            format!("{}{} ", if row.is_divider() { "─ " } else { " " }, row.text),
+            if row.is_divider() {
+                style.add_modifier(Modifier::BOLD)
+            } else {
+                style
+            },
         );
-        let visible = viewport::window(&label, app.horizontal, area.width as usize, style);
+        let stats = row.statistics.map(|(a, d)| {
+            Line::from(vec![
+                Span::styled(format!("+{a}"), style.fg(rgb(theme.added))),
+                Span::raw(" "),
+                Span::styled(format!("−{d}"), style.fg(rgb(theme.removed))),
+            ])
+        });
+        let stats_width = stats
+            .as_ref()
+            .map_or(0, Line::width)
+            .min(area.width.saturating_sub(4) as usize) as u16;
+        let label_width =
+            area.width
+                .saturating_sub(if stats_width > 0 { stats_width + 2 } else { 0 });
+        let visible = viewport::window(&label, app.horizontal, label_width as usize, style);
         let visible_width = visible.width().min(area.width as usize) as u16;
         frame.render_widget(
             Paragraph::new(visible).style(style),
             Rect::new(area.x, area.y, visible_width, 1),
         );
+        if let Some(stats) = stats {
+            frame.render_widget(
+                Paragraph::new(stats).style(style),
+                Rect::new(area.right() - stats_width, area.y, stats_width, 1),
+            );
+        }
         return;
     }
     if split_cells {
@@ -438,6 +865,14 @@ fn paint_row(
             ),
         ] {
             let Some(cell) = cell else {
+                frame.render_widget(
+                    Block::default().style(Style::default().bg(if selected {
+                        bg
+                    } else {
+                        rgb(theme.gap)
+                    })),
+                    rect,
+                );
                 continue;
             };
             let (fg, normal_bg) = row_colors(cell.kind, theme);
@@ -454,7 +889,11 @@ fn paint_row(
                     _ => ' ',
                 }
             };
-            let label = format!("{:>5}{sign}  ", cell.anchor.line());
+            let label = format!(
+                "{:>digits$}{sign} ",
+                cell.anchor.line(),
+                digits = row.gutter_digits
+            );
             let gutter = rect.width.min(Line::raw(label.clone()).width() as u16);
             frame.render_widget(
                 Paragraph::new(label).style(style),
@@ -553,9 +992,43 @@ pub fn mouse(
         || app.editor.is_some()
         || app.review_dialog.is_some()
         || app.help
+        || app.diagnostics.is_some()
         || app.search.is_some()
         || app.theme_picker.is_some()
     {
+        return None;
+    }
+    let contains = |r: Rect| r.contains((mouse.column, mouse.row).into());
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && let Some(category) = geometry.menus.iter().position(|r| contains(*r))
+    {
+        app.menu = Some(crate::menu::Menu { category, item: 0 });
+        return None;
+    }
+    if app.menu.is_some() {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if contains(geometry.menu_popup)
+                    && mouse.row > geometry.menu_popup.y
+                    && mouse.row < geometry.menu_popup.bottom() - 1
+                {
+                    let menu = app.menu.as_mut().unwrap();
+                    menu.item =
+                        geometry.menu_start + (mouse.row - geometry.menu_popup.y - 1) as usize;
+                    if menu.item < crate::menu::items(menu.category).len() {
+                        return app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                }
+                app.menu = None;
+            }
+            MouseEventKind::ScrollDown => {
+                return app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            MouseEventKind::ScrollUp => {
+                return app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            }
+            _ => {}
+        }
         return None;
     }
     if app.resizing_sidebar {
@@ -625,19 +1098,26 @@ pub fn mouse(
         MouseEventKind::ScrollUp if mouse.modifiers.contains(KeyModifiers::SHIFT) => {
             app.scroll_horizontal(-4)
         }
-        MouseEventKind::ScrollDown => app.move_by(3),
-        MouseEventKind::ScrollUp => app.move_by(-3),
+        MouseEventKind::ScrollDown => app.scroll_vertical(3),
+        MouseEventKind::ScrollUp => app.scroll_vertical(-3),
         MouseEventKind::Down(MouseButton::Left) => {
             if app.page == Page::List {
-                app.selected_pr = (geometry.content_start
-                    + (mouse.row - geometry.content.y) as usize)
-                    .min(app.prs.len().saturating_sub(1));
+                let index = geometry.content_start + (mouse.row - geometry.content.y) as usize;
+                if index >= app.prs.len() {
+                    return None;
+                }
+                app.selected_pr = index;
                 return app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             } else if side {
                 let row = (mouse.row - geometry.sidebar.y) as usize;
                 if app.focus == Focus::Drafts {
-                    app.selected_draft = (geometry.sidebar_start + row / 2)
-                        .min(app.draft.as_ref().map_or(0, |d| d.comments.len()));
+                    let index = geometry.sidebar_start + row / 2;
+                    if row >= geometry.sidebar.height as usize / 2 * 2
+                        || index >= app.draft.as_ref().map_or(1, |d| 1 + d.comments.len())
+                    {
+                        return None;
+                    }
+                    app.selected_draft = index;
                 } else {
                     let index = geometry.sidebar_start + row;
                     if index < app.sidebar_entries.len() {

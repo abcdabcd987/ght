@@ -1,5 +1,8 @@
 use super::*;
-use crate::{domain::parse_patch, theme};
+use crate::{
+    domain::{Side, parse_patch},
+    theme,
+};
 fn fixture(path: &str, patch: &str) -> ChangedFile {
     ChangedFile {
         path: path.into(),
@@ -121,6 +124,8 @@ fn token_colors_remain_readable_in_all_ui_palettes() {
                 palette.added_bg,
                 palette.removed_bg,
                 palette.selection,
+                palette.added_emphasis,
+                palette.removed_emphasis,
             ] {
                 assert!(
                     contrast([r, g, b], bg) >= 4.5,
@@ -131,6 +136,154 @@ fn token_colors_remain_readable_in_all_ui_palettes() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn paired_intraline_emphasis_preserves_graphemes_and_leaves_context_unmarked() {
+    let file = fixture(
+        "source.py",
+        "@@ -1,2 +1,2 @@\n-value = \"old 👨‍👩‍👧‍👦 é\"\n+value = \"new 👩‍👩‍👧‍👦 é\"\n context\n",
+    );
+    let palette = palette();
+    let mut syntax = Syntax::default();
+    let lines = ready(&mut syntax, &file, &palette);
+    for (i, side, color, source) in [
+        (
+            1,
+            Side::Left,
+            palette.removed_emphasis,
+            "value = \"old 👨‍👩‍👧‍👦 é\"",
+        ),
+        (
+            2,
+            Side::Right,
+            palette.added_emphasis,
+            "value = \"new 👩‍👩‍👧‍👦 é\"",
+        ),
+    ] {
+        let rich = if side == Side::Left {
+            lines[i].left.as_ref().unwrap()
+        } else {
+            lines[i].right.as_ref().unwrap()
+        };
+        assert_eq!(rich.to_string(), source);
+        let changed = rich
+            .spans
+            .iter()
+            .filter(|s| s.style.bg == Some(rgb(color)))
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(changed.contains(if i == 1 { "old" } else { "new" }));
+        assert!(changed.contains(if i == 1 {
+            "👨‍👩‍👧‍👦"
+        } else {
+            "👩‍👩‍👧‍👦"
+        }));
+        assert!(!changed.contains("value"));
+    }
+    assert!(
+        lines[3]
+            .right
+            .as_ref()
+            .unwrap()
+            .spans
+            .iter()
+            .all(|s| s.style.bg.is_none())
+    );
+}
+#[test]
+fn python_roles_are_distinct_and_comments_and_docstrings_are_upright() {
+    let file = fixture(
+        "roles.py",
+        "@@ -0,0 +1,5 @@\n+def calculate(limit=10):\n+    \"\"\"Compute the value.\"\"\"\n+    # ordinary comment\n+    return calculate(limit=20)\n+text = \"ordinary string\"\n",
+    );
+    let light = theme::catalog()
+        .into_iter()
+        .find(|p| p.id == "github-light-default")
+        .unwrap();
+    let mut syntax = Syntax::default();
+    let lines = ready(&mut syntax, &file, &light);
+    for line in lines.iter().filter_map(|l| l.right.as_ref()) {
+        for s in &line.spans {
+            assert!(
+                !s.style
+                    .add_modifier
+                    .intersects(Modifier::ITALIC | Modifier::BOLD)
+            );
+        }
+    }
+    let color = |i: usize, token: &str| {
+        lines[i]
+            .right
+            .as_ref()
+            .unwrap()
+            .spans
+            .iter()
+            .find(|s| s.content.contains(token))
+            .unwrap()
+            .style
+            .fg
+    };
+    assert_ne!(color(1, "calculate"), color(1, "def"));
+    assert_ne!(color(2, "Compute"), color(3, "ordinary comment"));
+    assert_ne!(color(4, "limit"), color(4, "calculate"));
+}
+#[test]
+fn intraline_budgets_fall_back_without_losing_readable_source() {
+    let mut patch = format!(
+        "@@ -1,151 +1,151 @@\n-{}OLD\n+{}NEW\n",
+        "x".repeat(5000),
+        "x".repeat(5000)
+    );
+    for _ in 0..150 {
+        patch.push_str(&format!(
+            "-{}OLD\n+{}NEW\n",
+            "x".repeat(2000),
+            "x".repeat(2000)
+        ));
+    }
+    let file = fixture("plain.unknown", &patch);
+    let mut syntax = Syntax::default();
+    let lines = ready(&mut syntax, &file, &palette());
+    assert!(
+        lines[1]
+            .left
+            .as_ref()
+            .unwrap()
+            .spans
+            .iter()
+            .all(|s| s.style.bg.is_none())
+    );
+    assert!(
+        lines[3]
+            .left
+            .as_ref()
+            .unwrap()
+            .spans
+            .iter()
+            .any(|s| s.style.bg.is_some())
+    );
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .right
+            .as_ref()
+            .unwrap()
+            .spans
+            .iter()
+            .all(|s| s.style.bg.is_none())
+    );
+    for (raw, rich) in file.lines.iter().zip(lines).skip(1) {
+        assert_eq!(
+            rich.left
+                .as_ref()
+                .or(rich.right.as_ref())
+                .unwrap()
+                .to_string(),
+            raw.text[1..]
+        );
     }
 }
 #[test]

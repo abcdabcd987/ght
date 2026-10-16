@@ -28,6 +28,7 @@ pub fn pull_request() -> PullRequest {
         })
         .collect();
     PullRequest {
+        context:PrContext {state:PrState::Open,base_branch:Some("main".into()),head_branch:Some("fix/cache-expiry".into()),changed_files:Some(2),additions:Some(13),deletions:Some(1)},
         summary:PrSummary { number:42,title:"Expire cached entries before returning them".into(),
             author:"octocat".into(),head_sha:"0123456789abcdef0123456789abcdef01234567".into(),
             body:"## Expiration on the read path\n\nCheck the clock **before returning an entry**. Storage and eviction policy are unchanged.\n\n| Case | Result |\n| --- | --- |\n| Fresh entry | Return the cached value |\n| Expired entry | Return `None` |\n| Exact boundary | Needs review |\n\nTry `2` for side-by-side, `v` for all files, `m` for raw Markdown, and `t` for themes.\n\nPress `d` for the diff, `c` for an inline comment, or `r` for your overall review. Nothing in demo mode can be published.".into(),

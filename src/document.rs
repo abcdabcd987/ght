@@ -17,6 +17,13 @@ pub struct Cell {
     pub anchor: LineAnchor,
     pub rich: std::sync::Arc<Line<'static>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    Section,
+    File,
+    Hunk,
+    Gap { old: u32, new: u32 },
+}
 pub struct DocRow {
     pub text: String,
     pub kind: LineKind,
@@ -25,7 +32,9 @@ pub struct DocRow {
     pub right: Option<Cell>,
     pub rich: Option<Line<'static>>,
     pub file: Option<usize>,
-    pub divider: bool,
+    pub band: Option<Band>,
+    pub statistics: Option<(u64, u64)>,
+    pub gutter_digits: usize,
 }
 impl DocRow {
     fn prose(line: Line<'static>) -> Self {
@@ -37,14 +46,23 @@ impl DocRow {
             right: None,
             rich: Some(line),
             file: None,
-            divider: false,
+            band: None,
+            statistics: None,
+            gutter_digits: 4,
         }
     }
     fn divider(text: String, file: Option<usize>) -> Self {
         let mut row = Self::prose(Line::raw(text));
-        row.divider = true;
+        row.band = Some(if file.is_some() {
+            Band::File
+        } else {
+            Band::Section
+        });
         row.file = file;
         row
+    }
+    pub fn is_divider(&self) -> bool {
+        matches!(self.band, Some(Band::Section | Band::File))
     }
     pub fn unified_gutter(&self) -> String {
         let old = self
@@ -62,7 +80,10 @@ impl DocRow {
             LineKind::Removed => '-',
             _ => ' ',
         };
-        format!("{old:>5} {new:>5} │{sign} ")
+        format!(
+            "{old:>digits$} {new:>digits$}{sign} ",
+            digits = self.gutter_digits
+        )
     }
     pub fn width(&self, layout: DiffLayout) -> usize {
         if self.left.is_some() || self.right.is_some() {
@@ -74,17 +95,20 @@ impl DocRow {
                 .max()
                 .unwrap_or(0);
             code + if layout == DiffLayout::Split {
-                self.left
-                    .iter()
-                    .chain(self.right.iter())
-                    .map(|c| c.anchor.line().to_string().len().max(5) + 3)
-                    .max()
-                    .unwrap_or(8)
+                self.gutter_digits + 2
             } else {
                 Line::raw(self.unified_gutter()).width()
             }
         } else {
-            usize::from(self.divider) * 3
+            (if self.is_divider() {
+                3
+            } else if self.band.is_some() {
+                2
+            } else {
+                0
+            }) + self
+                .statistics
+                .map_or(0, |(a, d)| format!("+{a} −{d}").chars().count() + 2)
                 + unicode_width::UnicodeWidthStr::width(self.text.as_str())
         }
     }
@@ -206,7 +230,52 @@ fn diff_row(pr: &PullRequest, index: usize, line: &DiffLine, styled: &Highlighte
         right: cell(pr, path, line, Side::Right, styled.right.as_ref()),
         rich: None,
         file: Some(index),
-        divider: false,
+        band: if line.kind == LineKind::Hunk {
+            Some(Band::Hunk)
+        } else {
+            None
+        },
+        statistics: None,
+        gutter_digits: 4,
+    }
+}
+/// Hunk ranges describe omitted context, never commentable source cells.
+fn hunk_gap(text: &str, previous: &mut (u32, u32)) -> Option<(String, Band)> {
+    let mut parts = text.split_whitespace();
+    if parts.next()? != "@@" {
+        return None;
+    }
+    let range = |part: &str, sign| -> Option<(u32, u32)> {
+        let text = part.strip_prefix(sign)?;
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let (old, count_old) = range(parts.next()?, '-')?;
+    let (new, count_new) = range(parts.next()?, '+')?;
+    let old_gap = old
+        .saturating_sub(u32::from(count_old > 0))
+        .saturating_sub(previous.0);
+    let new_gap = new
+        .saturating_sub(u32::from(count_new > 0))
+        .saturating_sub(previous.1);
+    *previous = (
+        old.saturating_add(count_old)
+            .saturating_sub(u32::from(count_old > 0)),
+        new.saturating_add(count_new)
+            .saturating_sub(u32::from(count_new > 0)),
+    );
+    if old_gap == 0 && new_gap == 0 {
+        None
+    } else if old_gap == new_gap {
+        Some((
+            format!("⋯ {old_gap} unchanged lines ⋯"),
+            Band::Gap { old, new },
+        ))
+    } else {
+        Some((
+            format!("⋯ omitted context: {old_gap} old / {new_gap} new lines ⋯"),
+            Band::Gap { old, new },
+        ))
     }
 }
 pub fn build(
@@ -218,18 +287,10 @@ pub fn build(
     syntax: &mut Syntax,
 ) -> Vec<DocRow> {
     let mut rows = Vec::new();
-    prose(
-        &mut rows,
-        &format!(
-            "#{}  {}\nby @{} · head {}\n{}\n\nDESCRIPTION",
-            pr.summary.number,
-            pr.summary.title,
-            pr.summary.author,
-            pr.summary.head_sha.chars().take(12).collect::<String>(),
-            pr.summary.url
-        ),
-        width,
-    );
+    rows.push(DocRow::divider(
+        format!("DESCRIPTION · @{}", safe_text(&pr.summary.author)),
+        None,
+    ));
     if prefs.markdown {
         markdown(&mut rows, &pr.summary.body, width, theme);
     } else {
@@ -268,16 +329,28 @@ pub fn build(
         let Some(file) = pr.files.get(index) else {
             continue;
         };
-        rows.push(DocRow::divider(
+        let file_start = rows.len();
+        let mut header = DocRow::divider(
             format!(
-                "{} · {} · +{} -{}",
+                "{}  [{}]",
                 safe_text(&file.path),
-                file.status,
-                file.additions,
-                file.deletions
+                crate::sidebar::status(&file.status)
             ),
             Some(index),
-        ));
+        );
+        header.statistics = Some((file.additions, file.deletions));
+        rows.push(header);
+        let digits = file
+            .lines
+            .iter()
+            .flat_map(|l| [l.old_line, l.new_line])
+            .flatten()
+            .max()
+            .unwrap_or(1)
+            .to_string()
+            .len()
+            .max(4);
+        let mut previous = (0, 0);
         let styled = syntax.file(file, theme);
         if file.lines.is_empty() {
             prose(
@@ -289,6 +362,19 @@ pub fn build(
         let mut i = 0;
         while i < file.lines.len() {
             let line = &file.lines[i];
+            if line.kind == LineKind::Hunk {
+                if let Some((gap, band)) = hunk_gap(&line.text, &mut previous) {
+                    let mut row = DocRow::prose(Line::raw(gap));
+                    row.band = Some(band);
+                    row.file = Some(index);
+                    rows.push(row);
+                }
+                let mut row = diff_row(pr, index, line, &styled[i]);
+                row.text = safe_text(&line.text);
+                rows.push(row);
+                i += 1;
+                continue;
+            }
             if prefs.layout == DiffLayout::Split
                 && matches!(line.kind, LineKind::Removed | LineKind::Added)
             {
@@ -337,6 +423,9 @@ pub fn build(
                 rows.push(diff_row(pr, index, line, &styled[i]));
                 i += 1;
             }
+        }
+        for row in &mut rows[file_start..] {
+            row.gutter_digits = digits;
         }
     }
     if pr.files.is_empty() {

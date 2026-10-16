@@ -1,4 +1,28 @@
 use super::*;
+#[test]
+fn pull_request_state_preserves_draft_closed_merged_and_unknown() {
+    assert_eq!(PrState::from_remote(None, false, false), PrState::Unknown);
+    assert_eq!(
+        PrState::from_remote(Some("open"), true, false),
+        PrState::Draft
+    );
+    assert_eq!(
+        PrState::from_remote(Some("OPEN"), false, false),
+        PrState::Open
+    );
+    assert_eq!(
+        PrState::from_remote(Some("closed"), false, false),
+        PrState::Closed
+    );
+    assert_eq!(
+        PrState::from_remote(Some("closed"), false, true),
+        PrState::Merged
+    );
+    assert_eq!(
+        PrState::from_remote(Some("MERGED"), false, false),
+        PrState::Merged
+    );
+}
 
 #[test]
 fn pr_urls_ignore_suffix_query_and_fragment_but_validate_identity() {

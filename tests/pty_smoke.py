@@ -60,6 +60,11 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     process, master, slave, before = launch(root)
     try:
         output = wait_for(master, b"Loaded")
+        # Native menu decoding delegates into the same layout command; diagnostics
+        # accepts scrolling keys without passing them through to source navigation.
+        for key in [b"\x10", b"\x1b[C", b"\x1b[B", b"\r", b"i", b"\x1b[B", b"\x1b"]:
+            os.write(master, key)
+            output += drain(master)
         # Exercise persistent view controls through the real terminal decoder.
         for key in [b"2", b"v", b"f", b"]", b"m", b"t", b"j", b"\r"]:
             os.write(master, key)
@@ -103,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     preferences = json.loads(next(pathlib.Path(root).rglob("view.json")).read_text())
     assert preferences["layout"] == "Split"
     assert preferences["all_files"] and preferences["tree"] and not preferences["markdown"]
-    assert preferences["sidebar_width"] == 34
+    assert preferences["sidebar_width"] == 42
     assert preferences["theme"] != "github-dark-default"
 
     process, master, slave, before = launch(root)
@@ -123,4 +128,4 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
             process.wait()
         os.close(master)
         os.close(slave)
-print("PTY PASS: direct Tab/file jumps/horizontal keys/drafts, split/all-files/tree/resize/raw/theme controls, inline source binding/staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")
+print("PTY PASS: menus/diagnostic scrolling, direct Tab/file jumps/horizontal keys/drafts, split/all-files/tree/resize/raw/theme controls, inline source binding/staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")
