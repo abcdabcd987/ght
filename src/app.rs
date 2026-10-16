@@ -66,7 +66,13 @@ pub struct App {
     pub file: usize,
     pub rows: Vec<DocRow>,
     pub cursor: usize,
-    pub horizontal: u16,
+    pub horizontal: usize,
+    pub sidebar_horizontal: usize,
+    pub horizontal_limit: usize,
+    pub sidebar_horizontal_limit: usize,
+    pub row_width: usize,
+    pub full_row_width: usize,
+    syntax: crate::syntax::Syntax,
     pub selected_draft: usize,
     pub draft: Option<ReviewDraft>,
     pub editor: Option<Editor>,
@@ -126,6 +132,12 @@ impl App {
             rows: Vec::new(),
             cursor: 0,
             horizontal: 0,
+            sidebar_horizontal: 0,
+            horizontal_limit: 0,
+            sidebar_horizontal_limit: 0,
+            row_width: 0,
+            full_row_width: 0,
+            syntax: Default::default(),
             selected_draft: 0,
             draft: None,
             editor: None,
@@ -256,6 +268,7 @@ impl App {
                 let head = pr.summary.head_sha.clone();
                 let base = pr.base_sha.clone();
                 self.pr = Some(pr);
+                self.syntax.clear();
                 self.page = Page::Review;
                 self.focus = Focus::Content;
                 // A failed load never replaces on-disk user data with an empty draft.
@@ -409,8 +422,31 @@ impl App {
         self.rows = self
             .pr
             .as_ref()
-            .map(|pr| document::build(pr, self.file, &self.prefs, self.prose_width, self.theme()))
+            .map(|pr| {
+                document::build(
+                    pr,
+                    self.file,
+                    &self.prefs,
+                    self.prose_width,
+                    &self.themes[self.theme_index],
+                    &mut self.syntax,
+                )
+            })
             .unwrap_or_default();
+        self.row_width = self
+            .rows
+            .iter()
+            .filter(|r| r.left.is_some() || r.right.is_some())
+            .map(|r| r.width(self.prefs.layout))
+            .max()
+            .unwrap_or(0);
+        self.full_row_width = self
+            .rows
+            .iter()
+            .filter(|r| r.left.is_none() && r.right.is_none())
+            .map(|r| r.width(self.prefs.layout))
+            .max()
+            .unwrap_or(0);
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         if let Some(anchor) = anchor
             && let Some(i) = self.rows.iter().position(|r| r.contains_anchor(&anchor))
@@ -422,6 +458,65 @@ impl App {
         self.rows
             .get(self.cursor)?
             .selected_anchor(self.prefs.layout, self.side)
+    }
+    pub fn poll_syntax(&mut self) -> bool {
+        let changed = self.syntax.poll();
+        if changed {
+            self.rebuild_rows();
+        }
+        changed
+    }
+    pub fn syntax_status(&self) -> Option<&str> {
+        self.syntax.status()
+    }
+    pub fn scroll_horizontal(&mut self, amount: isize) {
+        let (offset, limit) = if self.focus == Focus::Content {
+            (&mut self.horizontal, self.horizontal_limit)
+        } else {
+            (&mut self.sidebar_horizontal, self.sidebar_horizontal_limit)
+        };
+        *offset = offset.saturating_add_signed(amount).min(limit);
+    }
+    fn jump_file(&mut self, amount: isize) {
+        let files: Vec<_> = self
+            .pr
+            .as_ref()
+            .map(|pr| {
+                sidebar::entries(&pr.files, self.prefs.tree, &Default::default())
+                    .into_iter()
+                    .filter_map(|entry| entry.file)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if files.is_empty() {
+            return;
+        }
+        let position = files
+            .iter()
+            .position(|&i| i == self.file)
+            .unwrap_or(0)
+            .saturating_add_signed(amount)
+            .min(files.len() - 1);
+        self.file = files[position];
+        if let Some(path) = self
+            .pr
+            .as_ref()
+            .and_then(|pr| pr.files.get(self.file))
+            .map(|file| &file.path)
+        {
+            self.collapsed
+                .retain(|directory| !path.starts_with(&format!("{directory}/")));
+        }
+        if !self.prefs.all_files {
+            self.rebuild_rows();
+        }
+        self.rebuild_sidebar();
+        self.sidebar_cursor = self
+            .sidebar_entries
+            .iter()
+            .position(|e| e.file == Some(self.file))
+            .unwrap_or(0);
+        self.jump_diff();
     }
     fn restore_anchor(&mut self, anchor: Option<LineAnchor>) {
         if let Some(anchor) = anchor
@@ -819,12 +914,25 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Focus::Files => Focus::Content,
-                    Focus::Content => Focus::Drafts,
-                    Focus::Drafts => Focus::Files,
+                    Focus::Content => Focus::Files,
+                    Focus::Drafts => Focus::Content,
                 }
             }
-            KeyCode::Char('D') => self.focus = Focus::Drafts,
+            KeyCode::Char('D') => {
+                self.focus = Focus::Drafts;
+                self.sidebar_horizontal = 0;
+            }
             KeyCode::Char('d') => self.jump_diff(),
+            KeyCode::Char('J') => self.jump_file(1),
+            KeyCode::Char('K') => self.jump_file(-1),
+            KeyCode::Char('0') => self.scroll_horizontal(-isize::MAX),
+            KeyCode::Left | KeyCode::Right
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                self.scroll_horizontal(if key.code == KeyCode::Left { -4 } else { 4 });
+            }
             KeyCode::Char('1' | '2') => {
                 let anchor = self.current_anchor().cloned();
                 self.prefs.layout = if key.code == KeyCode::Char('1') {
@@ -868,19 +976,17 @@ impl App {
             KeyCode::Left | KeyCode::Right if self.focus == Focus::Files && self.prefs.tree => {
                 self.toggle_directory()
             }
-            KeyCode::Left | KeyCode::Right if self.prefs.layout == DiffLayout::Split => {
+            KeyCode::Left | KeyCode::Right
+                if self.focus == Focus::Content && self.prefs.layout == DiffLayout::Split =>
+            {
                 self.side = if key.code == KeyCode::Left {
                     Side::Left
                 } else {
                     Side::Right
                 };
             }
-            KeyCode::Left | KeyCode::Char('h') => {
-                self.horizontal = self.horizontal.saturating_sub(4)
-            }
-            KeyCode::Right | KeyCode::Char('l') => {
-                self.horizontal = self.horizontal.saturating_add(4)
-            }
+            KeyCode::Left | KeyCode::Char('h') => self.scroll_horizontal(-4),
+            KeyCode::Right | KeyCode::Char('l') => self.scroll_horizontal(4),
             KeyCode::Char('/') => self.search = Some(String::new()),
             KeyCode::Char('n') => self.find(false),
             KeyCode::Char('N') => self.find(true),

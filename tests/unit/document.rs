@@ -1,4 +1,13 @@
 use super::*;
+fn build(
+    pr: &PullRequest,
+    selected: usize,
+    prefs: &Preferences,
+    width: usize,
+    theme: &Theme,
+) -> Vec<DocRow> {
+    super::build(pr, selected, prefs, width, theme, &mut Syntax::default())
+}
 fn palette() -> Theme {
     crate::theme::catalog()
         .into_iter()

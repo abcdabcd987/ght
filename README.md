@@ -47,7 +47,10 @@ ght OWNER/REPO --pr 123 --check --timings
 - Rendered Markdown descriptions/discussion, including tables, and a raw toggle.
 - Conversation comments, reviews, and inline comments, grouped by category.
 - Unified or side-by-side patches, source line numbers, full-width line cursor,
-  horizontal scrolling, and selected-file or continuous all-files reading.
+  syntax highlighting, and selected-file or continuous all-files reading.
+- Full-width separators between description, changed files, and discussion.
+- Independent horizontal scrolling in files and diff, visible overflow arrows,
+  Unicode-aware clipping, and fixed source gutters.
 - Tree/flat file sidebar with collapsible folders and keyboard/drag resizing.
 - All 65 bundled Hunk theme palettes in true color, with preview and persistence.
 - Keyboard navigation, mouse file/source selection, and wheel scrolling.
@@ -64,10 +67,13 @@ ght OWNER/REPO --pr 123 --check --timings
 |---|---|
 | `Enter` | Open selected PR; edit selected draft |
 | `j` / `k`, arrows | Move in focused pane |
-| `Tab` | Cycle files → content → drafts |
+| `Tab` / `Shift+Tab` | Switch directly between files and diff; from drafts, return to diff |
 | `PgUp` / `PgDn`, `g` / `G` | Page; first/last |
 | `d` | Jump to selected file's diff |
-| `h` / `l` | Horizontal scroll; code is not soft-wrapped |
+| `J` / `K` | Next / previous file, staying in the diff; reveal its tree entry |
+| `h` / `l`, `Alt+←` / `Alt+→` | Scroll the focused pane horizontally (`Shift+arrows` also works); code is not soft-wrapped |
+| `0` | Reset horizontal scroll in the focused pane |
+| Horizontal wheel / `Shift+wheel` | Scroll horizontally in the pane under the pointer |
 | `1` / `2` | Unified / side-by-side diff |
 | `←` / `→` in split content | Choose left/right source cell; blank cells cannot be commented on |
 | `v` | Selected-file / continuous all-files document |
@@ -99,12 +105,33 @@ A corrupt/unknown preference file is preserved; views still work in memory but
 preference saves are blocked until you repair or move that file while ght is closed.
 Split replacement rows pair removed/added lines by order, not by semantic similarity.
 Switching layouts preserves the selected source anchor, including left-side context.
+`‹` / `›` at a clipped row's edges show that more text is available horizontally.
+Files and diff keep independent offsets; moving sideways never changes comment
+coordinates. Unmodified arrows still choose source sides in split diff.
+
+### Syntax highlighting
+
+Syntect with two-face's bundled grammars colors recognized filenames/extensions,
+including Rust, Python and TypeScript/TSX. One owned worker colors source in the
+background: the diff is immediately readable and commentable in plain text,
+then gains colors without moving your cursor or replacing drafts. Styles are
+cached across scrolling, resizing and layout changes. Obsolete snapshot/theme
+results are discarded.
+
+Only patch context is available, not whole files. Old/new sides are parsed
+separately; parsing resets at hunk gaps. Unknown syntaxes and parsing errors stay
+plain. Lines over 16 KiB stay plain through the next hunk; after 512 KiB of source
+per file the remainder stays plain. These limits affect colors, not readable
+source, horizontal scrolling, or comment anchors.
 
 ### Themes
 
 `--list-themes` lists the 65 named palettes; `--theme NAME` selects and remembers one.
 These are Hunk's bundled Shiki-derived UI/diff palettes, including dark and light
-variants, not a syntax-highlighting engine. Hunk's dynamic terminal-palette probing,
+variants. Syntax token colors use matching two-face families where available and
+a dark/light fallback otherwise, with contrast adjustment for diff and selection
+backgrounds; this is not identical to Hunk's Shiki token styling.
+Hunk's dynamic terminal-palette probing,
 automatic light/dark switching, and custom theme extensions are not implemented.
 
 Palette provenance: [modem-dev/hunk at 3958042](https://github.com/modem-dev/hunk/tree/3958042c691a51f26d3e52c86c3da515952f098e).
@@ -180,8 +207,7 @@ Keep archives until you have verified the outcome.
   is not evidence that every API omission has been detected.
 - Discussion is grouped rather than chronological and not inserted into source
   hunks. No commits timeline, CI status/logs, issues, or conversation replies yet.
-- Diff colors are not language syntax highlighting. No source-aware clipboard,
-  images, remote reviewed marks, or per-PR resume store.
+- No source-aware clipboard, images, remote reviewed marks, or per-PR resume store.
 - Search is the displayed loaded document, not a repository-wide index.
 - A command has a 45-second timeout and a 64 MiB output limit. Unix process-group
   cancellation also terminates pipe-holding CLI descendants. No blind write
@@ -203,6 +229,7 @@ cargo test --all-targets
 cargo build --release --locked
 python3 tests/pty_smoke.py target/release/ght
 cargo run --release --example render_bench
+cargo run --release --example syntax_bench
 ```
 
 Rust test bodies live in separate files: `tests/unit/` for private component
@@ -216,3 +243,5 @@ See [the engineering plan](docs/design/000-engineering-plan.md) and
 review corrections, measurements, and remaining validation limits.
 The [reading iteration](docs/design/009-reading-iteration.md) records subsequent
 layout, loading, Markdown, theme, and interaction qualification.
+The [reading polish](docs/design/010-diff-reading-polish.md) covers syntax,
+section dividers, direct pane/file navigation, and horizontal overflow.

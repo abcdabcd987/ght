@@ -5,6 +5,7 @@ use crate::{
     drafts::SubmissionState,
     preferences::DiffLayout,
     theme::{Theme, rgb},
+    viewport,
 };
 use ratatui::{
     Frame,
@@ -57,7 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             Span::raw(format!("  {}  ·  @{}{} · {} · {:?} · {} · {}",app.repo,app.account,if app.demo{"  DEMO"}else{""},
                 theme.id,app.prefs.layout,if app.prefs.all_files{"all files"}else{"per file"},if app.prefs.markdown{"Markdown"}else{"raw"}))]),
         Line::from(Span::styled(if app.page==Page::List {" Enter open   j/k navigate   Ctrl+r refresh   ? help   q quit"}
-            else {" Tab focus · d diff · c comment · r review · s submit · 1/2 layout · v all/file · m raw/render · t themes · ?"},Style::default().fg(muted))),
+            else {" Tab files↔diff · J/K next/prev file · c comment · r review · D drafts · 1/2 layout · v all/file · t themes · ?"},Style::default().fg(muted))),
     ]),layout[0]);
     let draft_state = if app.unsaved {
         "UNSAVED"
@@ -80,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         Line::from(Span::styled(safe_text(&app.status),Style::default().fg(if app.unsaved{rgb(theme.removed)}else{accent}))),
         Line::from(Span::styled(format!("{draft_state} · {staged} staged · {}",app.view_error.as_ref().map_or_else(||app.state_path(),|e|format!("View preferences: {e}"))),Style::default().fg(muted))),
         Line::from(Span::styled(if app.busy {"Working… existing content remains usable; q quits."}
-            else {"↑↓/j k move · h/l scroll · ←/→ split side · f tree/flat · [/] sidebar width · / search · Esc back · q quit"},Style::default().fg(muted))),
+            else {app.syntax_status().unwrap_or("h/l or Alt+←/→ scroll pane · 0 reset · ←/→ split side · f tree · [/] width · m Markdown · / search · q quit")},Style::default().fg(muted))),
     ]),layout[2]);
     let mut geometry = Geometry::default();
     app.input_suspended = size.width < 55 || size.height < 12;
@@ -148,13 +149,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         geometry.sidebar = side_block.inner(columns[0]);
         frame.render_widget(side_block, columns[0]);
         let (items, selected) = if drafts {
-            let mut items = vec![ListItem::new(vec![
+            let mut items = vec![vec![
                 Line::raw("Review message"),
                 Line::styled("overall summary", Style::default().fg(muted)),
-            ])];
+            ]];
             if let Some(draft) = &app.draft {
                 for c in &draft.comments {
-                    items.push(ListItem::new(vec![
+                    items.push(vec![
                         Line::from(format!(
                             "{} #{} {}:{}",
                             if c.staged { "[✓]" } else { "[ ]" },
@@ -166,7 +167,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                             safe_text(c.body.lines().next().unwrap_or("(empty)")),
                             Style::default().fg(muted),
                         )),
-                    ]));
+                    ]);
                 }
             }
             (items, app.selected_draft)
@@ -174,11 +175,38 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             (
                 app.sidebar_entries
                     .iter()
-                    .map(|e| ListItem::new(safe_text(&e.label)))
+                    .map(|e| vec![Line::raw(safe_text(&e.label))])
                     .collect(),
                 app.sidebar_cursor,
             )
         };
+        let width = geometry.sidebar.width.saturating_sub(2) as usize; // list selection marker
+        app.sidebar_horizontal_limit = items
+            .iter()
+            .flatten()
+            .map(Line::width)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(width.saturating_sub(2));
+        app.sidebar_horizontal = app.sidebar_horizontal.min(app.sidebar_horizontal_limit);
+        let items: Vec<_> = items
+            .iter()
+            .map(|lines| {
+                ListItem::new(
+                    lines
+                        .iter()
+                        .map(|line| {
+                            viewport::window(
+                                line,
+                                app.sidebar_horizontal,
+                                width,
+                                Style::default().fg(muted),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
         let mut state = ListState::default().with_selected(Some(selected));
         frame.render_stateful_widget(
             List::new(items)
@@ -201,6 +229,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         let content_block = block(&content_title, app.focus == Focus::Content, &theme);
         geometry.content = content_block.inner(columns[1]);
         app.set_prose_width(geometry.content.width as usize);
+        let code_width = if app.prefs.layout == DiffLayout::Split {
+            geometry.content.width.saturating_sub(1) / 2
+        } else {
+            geometry.content.width
+        };
+        app.horizontal_limit = app
+            .row_width
+            .saturating_sub(code_width.saturating_sub(2) as usize)
+            .max(
+                app.full_row_width
+                    .saturating_sub(geometry.content.width.saturating_sub(2) as usize),
+            );
+        app.horizontal = app.horizontal.min(app.horizontal_limit);
         frame.render_widget(content_block, columns[1]);
         let height = geometry.content.height as usize;
         let start = app
@@ -323,7 +364,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         let area = centered(layout[1], 90, 95);
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(
-            "READ\nEnter opens PR · Esc back · Ctrl+r refresh · q quit\nj/k or ↑↓ move · PgUp/PgDn page · g/G top/bottom\nTab cycles files → content → drafts · d jumps to selected file\nh/l horizontal · / search document · n/N matches\n\nVIEW\n1 unified · 2 side-by-side · ←/→ choose source side\nv per-file/all-files · m Markdown/raw · t theme picker\nf tree/flat · Enter/Space fold folder · [/] sidebar width\nDrag sidebar divider; click source cell or wheel-scroll.\n\nREVIEW\nr overall message · c comment on selected source cell\nEditors: Enter newline · Esc save/back · Ctrl+s save & stage inline\nD drafts · Enter/e edit · Space stage/unstage selected comment\ns preview comment review · A approval · a/c/r decision\nOnly y inside preview publishes. Demo never publishes.\nx export drafts · Ctrl+x export while editing\n\nNo thread replies, CI logs, clone, syntax highlighting, or browser yet.\nAny key closes help.")
+            "READ\nEnter opens PR · Esc back · Ctrl+r refresh · q quit\nj/k or ↑↓ move · PgUp/PgDn page · g/G top/bottom\nTab/Shift+Tab switch files ↔ diff · d jumps to selected file\nJ/K next/previous file, staying in diff · D opens drafts\nh/l or Alt+←/→ (also Shift+←/→) scroll focused pane\n0 resets horizontal · ‹/› indicate overflow · / search · n/N matches\n\nVIEW\n1 unified · 2 side-by-side · ←/→ choose source side\nv per-file/all-files · m Markdown/raw · t theme picker\nf tree/flat · Enter/Space fold folder · [/] sidebar width\nDrag divider; wheel moves rows; Shift+wheel scrolls horizontally.\n\nREVIEW\nr overall message · c comment on selected source cell\nEditors: Enter newline · Esc save/back · Ctrl+s save & stage inline\nD drafts · Enter/e edit · Space stage/unstage selected comment\ns preview comment review · A approval · a/c/r decision\nOnly y inside preview publishes. Demo never publishes.\nx export drafts · Ctrl+x export while editing\n\nPatch syntax context resets at hunk gaps; unknown/huge lines stay plain.\nNo thread replies, CI logs, clone, or browser yet. Any key closes help.")
             .wrap(Wrap{trim:false}).style(Style::default().fg(fg).bg(bg)).block(block(" Help ",true,&theme)),area);
     }
     geometry
@@ -356,6 +397,27 @@ fn paint_row(
     };
     // Paint the full row first, including blank cells and a split divider.
     frame.render_widget(Block::default().style(Style::default().fg(fg).bg(bg)), area);
+    if row.divider {
+        let style =
+            Style::default()
+                .fg(rgb(theme.muted))
+                .bg(if selected { bg } else { rgb(theme.panel) });
+        frame.render_widget(
+            Paragraph::new("─".repeat(area.width as usize)).style(style),
+            area,
+        );
+        let label = Line::styled(
+            format!("─ {} ", row.text),
+            style.add_modifier(Modifier::BOLD),
+        );
+        let visible = viewport::window(&label, app.horizontal, area.width as usize, style);
+        let visible_width = visible.width().min(area.width as usize) as u16;
+        frame.render_widget(
+            Paragraph::new(visible).style(style),
+            Rect::new(area.x, area.y, visible_width, 1),
+        );
+        return;
+    }
     if split_cells {
         let left_width = area.width.saturating_sub(1) / 2;
         let right_x = area.x + left_width + 1;
@@ -392,15 +454,20 @@ fn paint_row(
                     _ => ' ',
                 }
             };
-            let gutter = rect.width.min(8);
+            let label = format!("{:>5}{sign}  ", cell.anchor.line());
+            let gutter = rect.width.min(Line::raw(label.clone()).width() as u16);
             frame.render_widget(
-                Paragraph::new(format!("{:>5}{sign} ", cell.anchor.line())).style(style),
+                Paragraph::new(label).style(style),
                 Rect::new(rect.x, rect.y, gutter, 1),
             );
             frame.render_widget(
-                Paragraph::new(cell.text.clone())
-                    .style(style)
-                    .scroll((0, app.horizontal)),
+                Paragraph::new(viewport::window(
+                    &cell.rich,
+                    app.horizontal,
+                    rect.width.saturating_sub(gutter) as usize,
+                    style,
+                ))
+                .style(style),
                 Rect::new(
                     rect.x + gutter,
                     rect.y,
@@ -409,6 +476,39 @@ fn paint_row(
                 ),
             );
         }
+    } else if let Some(cell) = match row.kind {
+        LineKind::Removed => row.left.as_ref(),
+        LineKind::Added => row.right.as_ref(),
+        _ => {
+            if app.side == Side::Left {
+                row.left.as_ref()
+            } else {
+                row.right.as_ref()
+            }
+        }
+    } {
+        let style = Style::default().fg(fg).bg(bg);
+        let label = row.unified_gutter();
+        let gutter = (Line::raw(label.clone()).width() as u16).min(area.width);
+        frame.render_widget(
+            Paragraph::new(label).style(style),
+            Rect::new(area.x, area.y, gutter, 1),
+        );
+        frame.render_widget(
+            Paragraph::new(viewport::window(
+                &cell.rich,
+                app.horizontal,
+                area.width.saturating_sub(gutter) as usize,
+                style,
+            ))
+            .style(style),
+            Rect::new(
+                area.x + gutter,
+                area.y,
+                area.width.saturating_sub(gutter),
+                1,
+            ),
+        );
     } else {
         let mut line = row
             .rich
@@ -420,9 +520,13 @@ fn paint_row(
             }
         }
         frame.render_widget(
-            Paragraph::new(line)
-                .style(Style::default().fg(fg).bg(bg))
-                .scroll((0, app.horizontal)),
+            Paragraph::new(viewport::window(
+                &line,
+                app.horizontal,
+                area.width as usize,
+                Style::default().fg(fg),
+            ))
+            .style(Style::default().fg(fg).bg(bg)),
             area,
         );
     }
@@ -487,6 +591,8 @@ pub fn mouse(
         mouse.kind,
         MouseEventKind::ScrollDown
             | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
             | MouseEventKind::Down(MouseButton::Left)
     ) {
         return None;
@@ -511,6 +617,14 @@ pub fn mouse(
         };
     }
     match mouse.kind {
+        MouseEventKind::ScrollLeft => app.scroll_horizontal(-4),
+        MouseEventKind::ScrollRight => app.scroll_horizontal(4),
+        MouseEventKind::ScrollDown if mouse.modifiers.contains(KeyModifiers::SHIFT) => {
+            app.scroll_horizontal(4)
+        }
+        MouseEventKind::ScrollUp if mouse.modifiers.contains(KeyModifiers::SHIFT) => {
+            app.scroll_horizontal(-4)
+        }
         MouseEventKind::ScrollDown => app.move_by(3),
         MouseEventKind::ScrollUp => app.move_by(-3),
         MouseEventKind::Down(MouseButton::Left) => {

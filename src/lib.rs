@@ -6,5 +6,7 @@ pub mod drafts;
 pub mod github;
 pub mod preferences;
 pub mod sidebar;
+pub mod syntax;
 pub mod theme;
 pub mod ui;
+pub mod viewport;

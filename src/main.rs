@@ -299,6 +299,7 @@ fn main() -> Result<()> {
                 }
                 app.receive(generation, response);
             }
+            app.poll_syntax();
             let mut geometry = ui::Geometry::default();
             terminal.draw(|frame| {
                 geometry = ui::draw(frame, &mut app);

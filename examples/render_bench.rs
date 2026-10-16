@@ -10,6 +10,7 @@ use ratatui::{Terminal, backend::TestBackend};
 use std::time::Instant;
 fn main() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
+    let cold = Instant::now();
     let mut app = App::new(
         "example/demo".parse()?,
         "demo".into(),
@@ -17,11 +18,25 @@ fn main() -> anyhow::Result<()> {
         DraftStore::new(dir.path().into())?,
     );
     app.receive(0, Ok(Response::Loaded(demo::pull_request())));
+    println!(
+        "Demo App construction + immediate plain-source projection: {:.2}ms",
+        cold.elapsed().as_secs_f64() * 1000.
+    );
     let mut terminal = Terminal::new(TestBackend::new(120, 36))?;
     for layout in [DiffLayout::Unified, DiffLayout::Split] {
         app.prefs.layout = layout;
         app.prefs.all_files = true;
         app.rebuild_rows();
+        let coloring = Instant::now();
+        while app.syntax_status().is_some() {
+            anyhow::ensure!(
+                coloring.elapsed().as_secs() < 10,
+                "syntax worker did not finish: {:?}",
+                app.syntax_status()
+            );
+            app.poll_syntax();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         app.jump_diff();
         terminal.draw(|f| {
             ui::draw(f, &mut app);

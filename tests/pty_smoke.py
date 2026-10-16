@@ -64,7 +64,12 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
         for key in [b"2", b"v", b"f", b"]", b"m", b"t", b"j", b"\r"]:
             os.write(master, key)
             output += drain(master)
-        for key in [b"d", b"c", b"\x1b[200~Boundary test\nUnicode: \xe4\xb8\x96\xe7\x95\x8c\x1b[201~", b"\x13",
+        # Two-pane Tab, direct next file, horizontal decoding, explicit drafts
+        # and a single Tab back to source before composing on that selected file.
+        for key in [b"d", b"\t", b"\t", b"J", b"l", b"\x1b[1;3C", b"h", b"0", b"D", b"\t"]:
+            os.write(master, key)
+            output += drain(master)
+        for key in [b"c", b"\x1b[200~Boundary test\nUnicode: \xe4\xb8\x96\xe7\x95\x8c\x1b[201~", b"\x13",
                     b"r", b"\x1b[200~Overall review\x1b[201~", b"\x1b"]:
             os.write(master, key)
             output += drain(master)
@@ -93,6 +98,7 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     assert saved["review_body"] == "Overall review", saved
     assert saved["comments"][0]["body"] == "Boundary test\nUnicode: 世界", saved
     assert saved["comments"][0]["staged"]
+    assert saved["comments"][0]["anchor"]["path"] == "tests/cache.rs", saved
     assert saved["submission"] == "Idle", "demo attempted a write"
     preferences = json.loads(next(pathlib.Path(root).rglob("view.json")).read_text())
     assert preferences["layout"] == "Split"
@@ -117,4 +123,4 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
             process.wait()
         os.close(master)
         os.close(slave)
-print("PTY PASS: split/all-files/tree/resize/raw/theme controls, inline staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")
+print("PTY PASS: direct Tab/file jumps/horizontal keys/drafts, split/all-files/tree/resize/raw/theme controls, inline source binding/staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")

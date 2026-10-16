@@ -2,6 +2,7 @@
 use crate::{
     domain::*,
     preferences::{DiffLayout, Preferences},
+    syntax::{HighlightedLine, Syntax},
     theme::{Theme, rgb},
 };
 use ratatui::{
@@ -14,6 +15,7 @@ pub struct Cell {
     pub text: String,
     pub kind: LineKind,
     pub anchor: LineAnchor,
+    pub rich: std::sync::Arc<Line<'static>>,
 }
 pub struct DocRow {
     pub text: String,
@@ -23,6 +25,7 @@ pub struct DocRow {
     pub right: Option<Cell>,
     pub rich: Option<Line<'static>>,
     pub file: Option<usize>,
+    pub divider: bool,
 }
 impl DocRow {
     fn prose(line: Line<'static>) -> Self {
@@ -34,6 +37,55 @@ impl DocRow {
             right: None,
             rich: Some(line),
             file: None,
+            divider: false,
+        }
+    }
+    fn divider(text: String, file: Option<usize>) -> Self {
+        let mut row = Self::prose(Line::raw(text));
+        row.divider = true;
+        row.file = file;
+        row
+    }
+    pub fn unified_gutter(&self) -> String {
+        let old = self
+            .left
+            .as_ref()
+            .map(|c| c.anchor.line().to_string())
+            .unwrap_or_default();
+        let new = self
+            .right
+            .as_ref()
+            .map(|c| c.anchor.line().to_string())
+            .unwrap_or_default();
+        let sign = match self.kind {
+            LineKind::Added => '+',
+            LineKind::Removed => '-',
+            _ => ' ',
+        };
+        format!("{old:>5} {new:>5} │{sign} ")
+    }
+    pub fn width(&self, layout: DiffLayout) -> usize {
+        if self.left.is_some() || self.right.is_some() {
+            let code = self
+                .left
+                .iter()
+                .chain(self.right.iter())
+                .map(|c| unicode_width::UnicodeWidthStr::width(c.text.as_str()))
+                .max()
+                .unwrap_or(0);
+            code + if layout == DiffLayout::Split {
+                self.left
+                    .iter()
+                    .chain(self.right.iter())
+                    .map(|c| c.anchor.line().to_string().len().max(5) + 3)
+                    .max()
+                    .unwrap_or(8)
+            } else {
+                Line::raw(self.unified_gutter()).width()
+            }
+        } else {
+            usize::from(self.divider) * 3
+                + unicode_width::UnicodeWidthStr::width(self.text.as_str())
         }
     }
     pub fn selected_anchor(&self, layout: DiffLayout, side: Side) -> Option<&LineAnchor> {
@@ -121,16 +173,25 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
         rows.extend(wrap_line(Line::from(spans), width));
     }
 }
-fn cell(pr: &PullRequest, path: &str, line: &DiffLine, side: Side) -> Option<Cell> {
+fn cell(
+    pr: &PullRequest,
+    path: &str,
+    line: &DiffLine,
+    side: Side,
+    rich: Option<&std::sync::Arc<Line<'static>>>,
+) -> Option<Cell> {
     let anchor = line_anchor_on_side(&pr.summary.head_sha, &pr.base_sha, path, line, side)?;
     let text = safe_text(line.text.get(1..).unwrap_or("")).replace('\t', "    ");
     Some(Cell {
+        rich: rich
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(Line::raw(text.clone()))),
         text,
         kind: line.kind,
         anchor,
     })
 }
-fn diff_row(pr: &PullRequest, index: usize, line: &DiffLine) -> DocRow {
+fn diff_row(pr: &PullRequest, index: usize, line: &DiffLine, styled: &HighlightedLine) -> DocRow {
     let path = &pr.files[index].path;
     let old = line.old_line.map(|n| n.to_string()).unwrap_or_default();
     let new = line.new_line.map(|n| n.to_string()).unwrap_or_default();
@@ -141,10 +202,11 @@ fn diff_row(pr: &PullRequest, index: usize, line: &DiffLine) -> DocRow {
         ),
         kind: line.kind,
         anchor: line_anchor(&pr.summary.head_sha, &pr.base_sha, path, line),
-        left: cell(pr, path, line, Side::Left),
-        right: cell(pr, path, line, Side::Right),
+        left: cell(pr, path, line, Side::Left, styled.left.as_ref()),
+        right: cell(pr, path, line, Side::Right, styled.right.as_ref()),
         rich: None,
         file: Some(index),
+        divider: false,
     }
 }
 pub fn build(
@@ -153,6 +215,7 @@ pub fn build(
     prefs: &Preferences,
     width: usize,
     theme: &Theme,
+    syntax: &mut Syntax,
 ) -> Vec<DocRow> {
     let mut rows = Vec::new();
     prose(
@@ -177,10 +240,9 @@ pub fn build(
     }
     // Put secondary discussion after changes: arriving comments cannot push the
     // diff away from the cursor, and the initial reading path stays short.
-    prose(
-        &mut rows,
-        &format!(
-            "\nCHANGES · {} · {:?}",
+    rows.push(DocRow::divider(
+        format!(
+            "CHANGES · {} · {:?}",
             if prefs.all_files {
                 "all files"
             } else {
@@ -188,8 +250,8 @@ pub fn build(
             },
             prefs.layout
         ),
-        width,
-    );
+        None,
+    ));
     let indices = if prefs.all_files {
         if prefs.tree {
             crate::sidebar::entries(&pr.files, true, &Default::default())
@@ -206,18 +268,17 @@ pub fn build(
         let Some(file) = pr.files.get(index) else {
             continue;
         };
-        let start = rows.len();
-        prose(
-            &mut rows,
-            &format!(
-                "\n{} · {} · +{} -{}",
-                file.path, file.status, file.additions, file.deletions
+        rows.push(DocRow::divider(
+            format!(
+                "{} · {} · +{} -{}",
+                safe_text(&file.path),
+                file.status,
+                file.additions,
+                file.deletions
             ),
-            width,
-        );
-        for row in &mut rows[start..] {
-            row.file = Some(index);
-        }
+            Some(index),
+        ));
+        let styled = syntax.file(file, theme);
         if file.lines.is_empty() {
             prose(
                 &mut rows,
@@ -238,20 +299,33 @@ pub fn build(
                 {
                     let l = &file.lines[i];
                     if l.kind == LineKind::Removed {
-                        left.push(l);
+                        left.push(i);
                     } else {
-                        right.push(l);
+                        right.push(i);
                     }
                     i += 1;
                 }
                 for n in 0..left.len().max(right.len()) {
-                    let mut row = diff_row(pr, index, right.get(n).or(left.get(n)).unwrap());
-                    row.left = left
-                        .get(n)
-                        .and_then(|l| cell(pr, &file.path, l, Side::Left));
-                    row.right = right
-                        .get(n)
-                        .and_then(|l| cell(pr, &file.path, l, Side::Right));
+                    let source = *right.get(n).or(left.get(n)).unwrap();
+                    let mut row = diff_row(pr, index, &file.lines[source], &styled[source]);
+                    row.left = left.get(n).and_then(|&i| {
+                        cell(
+                            pr,
+                            &file.path,
+                            &file.lines[i],
+                            Side::Left,
+                            styled[i].left.as_ref(),
+                        )
+                    });
+                    row.right = right.get(n).and_then(|&i| {
+                        cell(
+                            pr,
+                            &file.path,
+                            &file.lines[i],
+                            Side::Right,
+                            styled[i].right.as_ref(),
+                        )
+                    });
                     row.text = format!(
                         "{} {}",
                         row.left.as_ref().map_or("", |c| &c.text),
@@ -260,7 +334,7 @@ pub fn build(
                     rows.push(row);
                 }
             } else {
-                rows.push(diff_row(pr, index, line));
+                rows.push(diff_row(pr, index, line, &styled[i]));
                 i += 1;
             }
         }
@@ -268,11 +342,10 @@ pub fn build(
     if pr.files.is_empty() {
         prose(&mut rows, "No changed files loaded yet.", width);
     }
-    prose(
-        &mut rows,
-        "\nDISCUSSION (conversation, reviews, inline; not chronological)",
-        width,
-    );
+    rows.push(DocRow::divider(
+        "DISCUSSION (conversation, reviews, inline; not chronological)".into(),
+        None,
+    ));
     for entry in &pr.discussion {
         prose(
             &mut rows,
