@@ -1,0 +1,367 @@
+//! Terminal-independent review documents and source coordinates.
+use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repo {
+    owner: String,
+    name: String,
+}
+
+impl FromStr for Repo {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (owner, name) = value
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("use OWNER/REPO"))?;
+        fn valid(part: &str) -> bool {
+            !part.is_empty()
+                && part.len() <= 100
+                && part != "."
+                && part != ".."
+                && !part.starts_with('-')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        }
+        anyhow::ensure!(
+            valid(owner) && valid(name),
+            "invalid repository; use OWNER/REPO"
+        );
+        Ok(Self {
+            owner: owner.to_ascii_lowercase(),
+            name: name.to_ascii_lowercase(),
+        })
+    }
+}
+impl Repo {
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for Repo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.owner, self.name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrSummary {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub head_sha: String,
+    pub body: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub summary: PrSummary,
+    pub base_sha: String,
+    pub files: Vec<ChangedFile>,
+    pub discussion: Vec<DiscussionEntry>,
+    /// Explicit partial-coverage and unavailable-content notices.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub patch: Option<String>,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: LineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineKind {
+    Hunk,
+    Context,
+    Added,
+    Removed,
+    Meta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineAnchor {
+    head_sha: String,
+    base_sha: String,
+    path: String,
+    side: Side,
+    line: u32,
+}
+
+impl LineAnchor {
+    pub fn head_sha(&self) -> &str {
+        &self.head_sha
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn side(&self) -> Side {
+        self.side
+    }
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+    pub fn comment(&self, body: String) -> ReviewComment {
+        ReviewComment {
+            path: self.path.clone(),
+            side: self.side,
+            line: self.line,
+            body,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscussionEntry {
+    pub author: String,
+    pub body: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewDecision {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewComment {
+    pub path: String,
+    pub side: Side,
+    pub line: u32,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    pub id: u64,
+    pub url: String,
+}
+
+/// A payload checked against a loaded PR's source coordinates, never screen rows.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReviewRequest {
+    number: u64,
+    head_sha: String,
+    base_sha: String,
+    body: String,
+    decision: ReviewDecision,
+    comments: Vec<ReviewComment>,
+}
+
+impl ReviewRequest {
+    pub fn checked(
+        pr: &PullRequest,
+        head: &str,
+        base: &str,
+        body: String,
+        decision: ReviewDecision,
+        comments: Vec<(LineAnchor, String)>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            head == pr.summary.head_sha,
+            "draft belongs to an older head; preserve/export it before starting a new review"
+        );
+        anyhow::ensure!(
+            base == pr.base_sha,
+            "draft belongs to an older base; preserve/export it before starting a new review"
+        );
+        anyhow::ensure!(
+            comments.len() <= 100,
+            "prototype supports at most 100 staged comments per review"
+        );
+        let mut checked = Vec::new();
+        for (anchor, text) in comments {
+            anyhow::ensure!(!text.trim().is_empty(), "staged comment is empty");
+            anyhow::ensure!(anchor.head_sha == head, "comment belongs to an older head");
+            anyhow::ensure!(anchor.base_sha == base, "comment belongs to an older base");
+            let present = pr.files.iter().any(|file| {
+                file.path == anchor.path
+                    && file.lines.iter().any(|line| {
+                        line_anchor(head, base, &file.path, line).as_ref() == Some(&anchor)
+                    })
+            });
+            anyhow::ensure!(
+                present,
+                "comment anchor is not in the loaded patch: {}",
+                anchor.path
+            );
+            checked.push(anchor.comment(text));
+        }
+        anyhow::ensure!(
+            decision != ReviewDecision::Comment || !body.trim().is_empty() || !checked.is_empty(),
+            "write a review message or stage an inline comment first"
+        );
+        anyhow::ensure!(
+            decision != ReviewDecision::RequestChanges || !body.trim().is_empty(),
+            "request changes needs a review message"
+        );
+        Ok(Self {
+            number: pr.summary.number,
+            head_sha: head.into(),
+            base_sha: base.into(),
+            body,
+            decision,
+            comments: checked,
+        })
+    }
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+    pub fn head_sha(&self) -> &str {
+        &self.head_sha
+    }
+    pub fn base_sha(&self) -> &str {
+        &self.base_sha
+    }
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+    pub fn decision(&self) -> ReviewDecision {
+        self.decision
+    }
+    pub fn comments(&self) -> &[ReviewComment] {
+        &self.comments
+    }
+}
+
+/// Parse GitHub's per-file unified patch, preserving source coordinates.
+pub fn parse_patch(patch: &str) -> anyhow::Result<Vec<DiffLine>> {
+    let mut result = Vec::new();
+    let (mut old, mut new, mut old_left, mut new_left) = (0u32, 0u32, 0u32, 0u32);
+    let mut hunk = false;
+    for text in patch.lines() {
+        let (kind, old_line, new_line) = if text.starts_with("@@ ") {
+            anyhow::ensure!(old_left == 0 && new_left == 0, "incomplete previous hunk");
+            let mut parts = text.split_whitespace();
+            anyhow::ensure!(parts.next() == Some("@@"), "invalid hunk");
+            let parse_range = |value: Option<&str>, prefix: char| -> anyhow::Result<(u32, u32)> {
+                let value = value
+                    .and_then(|v| v.strip_prefix(prefix))
+                    .ok_or_else(|| anyhow::anyhow!("invalid hunk range"))?;
+                let (start, count) = value.split_once(',').unwrap_or((value, "1"));
+                let start = start.parse()?;
+                let count = count.parse()?;
+                anyhow::ensure!(start > 0 || count == 0, "zero source line");
+                Ok((start, count))
+            };
+            (old, old_left) = parse_range(parts.next(), '-')?;
+            (new, new_left) = parse_range(parts.next(), '+')?;
+            anyhow::ensure!(parts.next() == Some("@@"), "invalid hunk terminator");
+            hunk = true;
+            (LineKind::Hunk, None, None)
+        } else if text == "\\ No newline at end of file" && hunk {
+            (LineKind::Meta, None, None)
+        } else {
+            anyhow::ensure!(hunk, "patch content outside hunk");
+            match text.as_bytes().first() {
+                Some(b'+') => {
+                    anyhow::ensure!(new_left > 0, "excess added line");
+                    new_left -= 1;
+                    let line = new;
+                    new = new
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("source line overflow"))?;
+                    (LineKind::Added, None, Some(line))
+                }
+                Some(b'-') => {
+                    anyhow::ensure!(old_left > 0, "excess removed line");
+                    old_left -= 1;
+                    let line = old;
+                    old = old
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("source line overflow"))?;
+                    (LineKind::Removed, Some(line), None)
+                }
+                Some(b' ') => {
+                    anyhow::ensure!(old_left > 0 && new_left > 0, "excess context line");
+                    old_left -= 1;
+                    new_left -= 1;
+                    let coords = (LineKind::Context, Some(old), Some(new));
+                    old = old
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("source line overflow"))?;
+                    new = new
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("source line overflow"))?;
+                    coords
+                }
+                _ => anyhow::bail!("invalid patch line"),
+            }
+        };
+        result.push(DiffLine {
+            kind,
+            old_line,
+            new_line,
+            text: text.into(),
+        });
+    }
+    anyhow::ensure!(old_left == 0 && new_left == 0, "incomplete final hunk");
+    Ok(result)
+}
+
+/// No anchor exists for hunk headers, metadata, or missing content.
+pub fn line_anchor(
+    head_sha: &str,
+    base_sha: &str,
+    path: &str,
+    line: &DiffLine,
+) -> Option<LineAnchor> {
+    let (side, number) = match line.kind {
+        LineKind::Added | LineKind::Context => (Side::Right, line.new_line?),
+        LineKind::Removed => (Side::Left, line.old_line?),
+        _ => return None,
+    };
+    if number == 0 {
+        return None;
+    }
+    Some(LineAnchor {
+        head_sha: head_sha.into(),
+        base_sha: base_sha.into(),
+        path: path.into(),
+        side,
+        line: number,
+    })
+}
+
+/// Repository/API text is data, never terminal controls. Preserve newlines/tabs.
+pub fn safe_text(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/domain.rs"]
+mod tests;

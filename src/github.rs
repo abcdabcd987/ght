@@ -1,0 +1,459 @@
+//! The only remote adapter. Fixed argv, inherited gh authentication, no shell.
+use crate::domain::*;
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io::{Read, Write},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// A narrow effect boundary; the real adapter uses a fixed gh subprocess.
+pub trait Api {
+    fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value>;
+}
+#[derive(Clone)]
+pub struct GhApi {
+    host: String,
+    cancel: Arc<AtomicBool>,
+}
+impl Api for GhApi {
+    fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {
+        let mut args = vec![
+            "api".to_string(),
+            "--hostname".into(),
+            self.host.clone(),
+            "-H".into(),
+            "Accept: application/vnd.github+json".into(),
+            "-H".into(),
+            "X-GitHub-Api-Version: 2022-11-28".into(),
+            endpoint.into(),
+        ];
+        if payload.is_some() {
+            args.extend([
+                "--method".into(),
+                "POST".into(),
+                "--input".into(),
+                "-".into(),
+            ]);
+        }
+        let input = payload.map(|p| serde_json::to_vec(&p)).transpose()?;
+        let bytes = run_gh(
+            &args,
+            input.as_deref(),
+            &self.cancel,
+            Duration::from_secs(45),
+        )?;
+        serde_json::from_slice(&bytes).context("GitHub returned invalid JSON")
+    }
+}
+#[derive(Clone)]
+pub struct GitHub<T = GhApi> {
+    repo: Repo,
+    api: T,
+}
+impl GitHub<GhApi> {
+    pub fn new(repo: Repo, host: String, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            repo,
+            api: GhApi { host, cancel },
+        }
+    }
+}
+impl<T: Api> GitHub<T> {
+    pub fn with_api(repo: Repo, api: T) -> Self {
+        Self { repo, api }
+    }
+    fn endpoint(&self, suffix: &str) -> String {
+        format!("repos/{}/{suffix}", self.repo)
+    }
+    fn api(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {
+        self.api.request(endpoint, payload)
+    }
+    pub fn account(&self) -> Result<String> {
+        let value = self.api("user", None)?;
+        let login = value["login"]
+            .as_str()
+            .context("GitHub response has no account login")?;
+        ensure!(
+            !login.is_empty()
+                && login
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid GitHub account login"
+        );
+        Ok(login.to_ascii_lowercase())
+    }
+    pub fn list_pull_requests(&self) -> Result<Vec<PrSummary>> {
+        // Explicit bounded first page; UI labels this limit.
+        let value=self.api("graphql",Some(json!({
+            "query":"query($owner:String!,$name:String!) { repository(owner:$owner,name:$name) { pullRequests(first:100,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}) { nodes { number title author { login } headRefOid body url } } } }",
+            "variables":{"owner":self.repo.owner(),"name":self.repo.name()}
+        })))?;
+        if value.get("errors").is_some() {
+            bail!("GitHub could not list pull requests: {}", value["errors"]);
+        }
+        let nodes = value
+            .pointer("/data/repository/pullRequests/nodes")
+            .context("GitHub repository unavailable or not authorized")?;
+        let prs: Vec<ListPr> = serde_json::from_value(nodes.clone())?;
+        Ok(prs
+            .into_iter()
+            .map(|p| PrSummary {
+                number: p.number,
+                title: p.title,
+                author: p
+                    .author
+                    .map(|a| a.login)
+                    .unwrap_or_else(|| "deleted".into()),
+                head_sha: p.head_ref_oid,
+                body: p.body,
+                url: p.url,
+            })
+            .collect())
+    }
+    fn pages(&self, endpoint: &str, max_pages: usize) -> Result<(Vec<Value>, bool)> {
+        let mut all = Vec::new();
+        for page in 1..=max_pages {
+            let items: Vec<Value> = serde_json::from_value(
+                self.api(&format!("{endpoint}?per_page=100&page={page}"), None)?,
+            )?;
+            let last = items.len() < 100;
+            all.extend(items);
+            if last {
+                return Ok((all, true));
+            }
+        }
+        Ok((all, false))
+    }
+    pub fn load_pull_request(&self, number: u64) -> Result<PullRequest> {
+        let endpoint = self.endpoint(&format!("pulls/{number}"));
+        let remote: RemotePr = serde_json::from_value(self.api(&endpoint, None)?)?;
+        let total_files = remote.changed_files;
+        let base_sha = remote
+            .base
+            .as_ref()
+            .map(|b| b.sha.clone())
+            .unwrap_or_default();
+        let summary = remote.summary();
+        let mut warnings = Vec::new();
+        let (values, complete) = self.pages(&format!("{endpoint}/files"), 30)?;
+        if !complete || total_files.is_some_and(|n| n != values.len() as u64) {
+            warnings.push(format!(
+                "Partial file list: loaded {}; GitHub caps this endpoint at 3,000 files.",
+                values.len()
+            ));
+        }
+        let files = values
+            .into_iter()
+            .map(|v| parse_file(v, &mut warnings))
+            .collect::<Result<Vec<_>>>()?;
+        let mut discussion = Vec::new();
+        // Secondary discussion failures do not erase the useful diff.
+        for (route, kind) in [
+            (
+                self.endpoint(&format!("issues/{number}/comments")),
+                "conversation",
+            ),
+            (format!("{endpoint}/reviews"), "review"),
+            (format!("{endpoint}/comments"), "inline"),
+        ] {
+            match self.pages(&route, 3) {
+                Ok((items, complete)) => {
+                    if !complete {
+                        warnings.push(format!("{kind} discussion limited to 300 entries."));
+                    }
+                    for item in items {
+                        let body = item["body"].as_str().unwrap_or("");
+                        let location = if kind == "inline" {
+                            format!(
+                                "{}:{} · ",
+                                item["path"].as_str().unwrap_or("?"),
+                                item["line"]
+                                    .as_u64()
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "outdated".into())
+                            )
+                        } else {
+                            String::new()
+                        };
+                        discussion.push(DiscussionEntry {
+                            author: item["user"]["login"].as_str().unwrap_or("deleted").into(),
+                            body: format!("{location}{body}"),
+                            kind: format!("{kind} {}", item["state"].as_str().unwrap_or("")),
+                        });
+                    }
+                }
+                Err(e) => warnings.push(format!("{kind} discussion unavailable: {e}")),
+            }
+        }
+        let (head, base) = self.revisions(number)?;
+        ensure!(
+            head == summary.head_sha && base == base_sha,
+            "PR comparison changed while loading; refresh to read consistent revisions"
+        );
+        Ok(PullRequest {
+            summary,
+            base_sha,
+            files,
+            discussion,
+            warnings,
+        })
+    }
+    pub fn revisions(&self, number: u64) -> Result<(String, String)> {
+        let value = self.api(&self.endpoint(&format!("pulls/{number}")), None)?;
+        Ok((
+            value["head"]["sha"]
+                .as_str()
+                .context("missing PR head")?
+                .to_string(),
+            value["base"]["sha"]
+                .as_str()
+                .context("missing PR base")?
+                .to_string(),
+        ))
+    }
+    pub fn submit_review(
+        &self,
+        request: &ReviewRequest,
+        expected_account: &str,
+    ) -> Result<Submission> {
+        ensure!(
+            self.account()? == expected_account,
+            "GitHub account changed; refusing to send"
+        );
+        let (head, base) = self.revisions(request.number())?;
+        ensure!(
+            head == request.head_sha() && base == request.base_sha(),
+            "PR comparison changed; nothing posted"
+        );
+        // No automatic retry. The caller must durably journal intent first.
+        let response = self.api(
+            &self.endpoint(&format!("pulls/{}/reviews", request.number())),
+            Some(review_payload(request)),
+        )?;
+        Ok(Submission {
+            id: response["id"]
+                .as_u64()
+                .context("review response missing id; outcome uncertain")?,
+            url: response["html_url"]
+                .as_str()
+                .context("review response missing URL; outcome uncertain")?
+                .into(),
+        })
+    }
+}
+
+fn review_payload(request: &ReviewRequest) -> Value {
+    let event = match request.decision() {
+        ReviewDecision::Comment => "COMMENT",
+        ReviewDecision::Approve => "APPROVE",
+        ReviewDecision::RequestChanges => "REQUEST_CHANGES",
+    };
+    json!({"commit_id":request.head_sha(),"body":request.body(),"event":event,"comments":request.comments()})
+}
+
+#[derive(Deserialize)]
+struct User {
+    login: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListPr {
+    number: u64,
+    title: String,
+    author: Option<User>,
+    head_ref_oid: String,
+    body: String,
+    url: String,
+}
+#[derive(Deserialize)]
+struct Revision {
+    sha: String,
+}
+#[derive(Deserialize)]
+struct RemotePr {
+    number: u64,
+    title: String,
+    user: Option<User>,
+    body: Option<String>,
+    html_url: String,
+    head: Revision,
+    base: Option<Revision>,
+    changed_files: Option<u64>,
+}
+impl RemotePr {
+    fn summary(self) -> PrSummary {
+        PrSummary {
+            number: self.number,
+            title: self.title,
+            author: self
+                .user
+                .map(|u| u.login)
+                .unwrap_or_else(|| "deleted".into()),
+            head_sha: self.head.sha,
+            body: self.body.unwrap_or_default(),
+            url: self.html_url,
+        }
+    }
+}
+
+fn parse_file(value: Value, warnings: &mut Vec<String>) -> Result<ChangedFile> {
+    let path = value["filename"]
+        .as_str()
+        .context("file missing filename")?
+        .to_string();
+    let patch = value["patch"].as_str().map(str::to_string);
+    let lines = match &patch {
+        Some(patch) => match parse_patch(patch) {
+            Ok(lines) => lines,
+            Err(e) => {
+                warnings.push(format!(
+                    "{path}: incomplete/unrecognized patch; commenting disabled ({e})"
+                ));
+                Vec::new()
+            }
+        },
+        None => {
+            warnings.push(format!(
+                "{path}: patch unavailable (binary, large, or omitted)."
+            ));
+            Vec::new()
+        }
+    };
+    Ok(ChangedFile {
+        path,
+        status: value["status"].as_str().unwrap_or("unknown").into(),
+        additions: value["additions"].as_u64().unwrap_or(0),
+        deletions: value["deletions"].as_u64().unwrap_or(0),
+        patch,
+        lines,
+    })
+}
+
+/// Owned process with bounded output/time and explicit cancellation.
+fn run_gh(
+    args: &[String],
+    input: Option<&[u8]>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut command = Command::new("gh");
+    command
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PAGER", "cat")
+        .env("NO_COLOR", "1")
+        .env_remove("GH_DEBUG");
+    run_command(command, input, cancel, timeout)
+}
+
+fn terminate(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Command injection is only a process boundary, also exercised with real local
+/// child/descendant processes. Remote content never supplies an executable.
+fn run_command(
+    mut command: Command,
+    input: Option<&[u8]>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not start gh; install GitHub CLI and run gh auth login")?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    // Concurrent drain prevents deadlock. The cap reports failure, never partial JSON.
+    let read = |stream: Box<dyn Read + Send>, cap: u64| {
+        thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            stream.take(cap + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    };
+    let out = read(Box::new(stdout), 64 * 1024 * 1024);
+    let err = read(Box::new(stderr), 1024 * 1024);
+    let input = input.map(Vec::from);
+    let writer = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || stdin.write_all(input.as_deref().unwrap_or_default()))
+    });
+    let start = Instant::now();
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) || start.elapsed() > timeout {
+            terminate(&mut child);
+            let _ = out.join();
+            let _ = err.join();
+            if let Some(w) = writer {
+                let _ = w.join();
+            }
+            bail!("GitHub command cancelled or timed out; a write may have succeeded");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                terminate(&mut child);
+                let _ = out.join();
+                let _ = err.join();
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
+                return Err(e.into());
+            }
+        }
+    };
+    // A wrapper can exit while its descendants still hold our pipes. Kill the
+    // owned group before joining readers, including on ordinary completion.
+    terminate(&mut child);
+    if let Some(w) = writer {
+        w.join()
+            .map_err(|_| anyhow::anyhow!("input worker failed"))??;
+    }
+    let bytes = out
+        .join()
+        .map_err(|_| anyhow::anyhow!("output worker failed"))??;
+    let stderr = err
+        .join()
+        .map_err(|_| anyhow::anyhow!("error worker failed"))??;
+    ensure!(
+        bytes.len() <= 64 * 1024 * 1024 && stderr.len() <= 1024 * 1024,
+        "GitHub output exceeds prototype size limit"
+    );
+    if !status.success() {
+        bail!(
+            "gh: {}",
+            safe_text(&String::from_utf8_lossy(&stderr)).trim()
+        );
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/github.rs"]
+mod tests;

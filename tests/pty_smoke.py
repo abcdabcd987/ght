@@ -1,0 +1,111 @@
+"""Real Linux PTY smoke: key input, drafts, restart, terminal restoration. No network."""
+import fcntl
+import json
+import os
+import pathlib
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+binary = str(pathlib.Path(sys.argv[1]).resolve())
+
+
+def launch(root):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+    before = termios.tcgetattr(slave)
+
+    def child_setup():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    process = subprocess.Popen(
+        [binary, "--demo", "--state-dir", root],
+        stdin=slave, stdout=slave, stderr=slave,
+        preexec_fn=child_setup,
+        env={**os.environ, "TERM": "xterm-256color"},
+    )
+    return process, master, slave, before
+
+
+def drain(master, seconds=0.15):
+    output = bytearray()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], max(0, deadline - time.monotonic()))
+        if ready:
+            output.extend(os.read(master, 65536))
+    return bytes(output)
+
+
+def wait_for(master, needle):
+    output = bytearray()
+    deadline = time.monotonic() + 5
+    # Styles/cursor movement can split a string in the actual terminal stream.
+    def text():
+        return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(output))
+    while needle not in text() and time.monotonic() < deadline:
+        output.extend(drain(master, 0.05))
+    assert needle in text(), (needle, text()[:2000], text()[-1000:])
+    return bytes(output)
+
+
+with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
+    process, master, slave, before = launch(root)
+    try:
+        output = wait_for(master, b"Loaded")
+        for key in [b"d", b"c", b"\x1b[200~Boundary test\nUnicode: \xe4\xb8\x96\xe7\x95\x8c\x1b[201~", b"\x13",
+                    b"r", b"\x1b[200~Overall review\x1b[201~", b"\x1b"]:
+            os.write(master, key)
+            output += drain(master)
+        os.write(master, b"s")
+        output += wait_for(master, b"Review preview")
+        os.write(master, b"y")
+        output += drain(master)
+        os.write(master, b"\x1b")
+        output += drain(master)
+        os.write(master, b"q")
+        process.wait(timeout=5)
+        output += drain(master)
+        assert process.returncode == 0
+        assert termios.tcgetattr(slave) == before, "terminal attributes not restored"
+        assert b"\x1b[?1049l" in output, "alternate screen not restored"
+        assert b"\x1b[?25h" in output, "cursor not restored"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+    paths = list(pathlib.Path(root).rglob("42.json"))
+    assert len(paths) == 1
+    saved = json.loads(paths[0].read_text())
+    assert saved["review_body"] == "Overall review", saved
+    assert saved["comments"][0]["body"] == "Boundary test\nUnicode: 世界", saved
+    assert saved["comments"][0]["staged"]
+    assert saved["submission"] == "Idle", "demo attempted a write"
+
+    process, master, slave, before = launch(root)
+    try:
+        wait_for(master, b"Loaded")
+        os.write(master, b"r")
+        wait_for(master, b"Overall review")
+        os.write(master, b"\x1b")
+        drain(master)
+        os.write(master, b"q")
+        process.wait(timeout=5)
+        assert process.returncode == 0
+        assert termios.tcgetattr(slave) == before
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+print("PTY PASS: inline staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")

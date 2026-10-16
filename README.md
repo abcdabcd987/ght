@@ -1,1 +1,167 @@
 # ght
+
+A small Rust terminal client for reading and reviewing GitHub pull requests.
+This is the **first prototype**, not the whole [product specification](docs/000-index.md).
+
+## Try it
+
+You need a current Rust toolchain and, for live repositories, the
+[GitHub CLI](https://cli.github.com/) authenticated to GitHub.com.
+
+```sh
+git clone https://github.com/abcdabcd987/ght.git
+cd ght
+cargo install --path . --locked
+
+# No login or network needed; demo can never publish.
+ght --demo
+
+# Use your existing gh account and repository access.
+gh auth login --hostname github.com
+ght OWNER/REPO
+ght OWNER/REPO --pr 123
+```
+
+The repository is private: cloning requires your existing authorized Git setup.
+If you already have a checkout, `git pull --ff-only` then reinstall.
+No release packaging or system-wide setup beyond `cargo install` is assumed.
+
+For a read-only diagnostic without a terminal:
+
+```sh
+ght --demo --check
+ght OWNER/REPO --pr 123 --check
+```
+
+## What works
+
+- Open PR list (first 100), direct PR number, metadata and description.
+- Conversation comments, reviews, and inline comments, grouped by category.
+- File navigation, colored unified patches, left/right source line numbers,
+  horizontal scrolling, and search within the selected PR page/file.
+- Keyboard navigation, mouse file/source selection, and wheel scrolling.
+- Multiline overall-review and independent inline-comment drafts; autosave,
+  explicit staging, and restart recovery.
+- Comment, approve, or request changes with a preview and explicit `y`
+  confirmation. Only the overall message and staged inline comments are sent.
+- Account/base/head rechecks, durable send intent, and conservative handling of
+  failed or uncertain publication. Demo mode has no remote write path.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `Enter` | Open selected PR; edit selected draft |
+| `j` / `k`, arrows | Move in focused pane |
+| `Tab` | Cycle files → content → drafts |
+| `PgUp` / `PgDn`, `g` / `G` | Page; first/last |
+| `d` | Jump to selected file's diff |
+| `h` / `l` | Horizontal scroll; code is not soft-wrapped |
+| `/`, `n` / `N` | Search selected PR page/file; next/previous match |
+| `c` | Compose/edit a comment on the selected source line |
+| `r` | Compose overall review message |
+| `D` | Show/focus drafts; `Space` stages/unstages an inline draft |
+| `Esc` in editor | Save text and return; never publish |
+| `Ctrl+s` in editor | Save; also stage an inline comment |
+| `s` | Preview a comment review (needs text or staged comments) |
+| `A` | Preview an approval, including an empty approval |
+| `a` / `c` / `r` in preview | Choose approve/comment/request changes |
+| `y` in preview | Confirm and publish |
+| `Ctrl+r` | Refresh/retry current request |
+| `x`; `Ctrl+x` in editor | Export private draft recovery JSON |
+| `?`, `Esc`, `q` | Help; back; quit |
+
+Enter inside an editor inserts a newline. Review text is not a conversation
+reply. Thread reply publication is not implemented. The preview can be scrolled
+with arrows/PageUp/PageDown; it shows exactly which staged comments are included.
+Below 55×12, editing/publication pause; `q` saves/quits and `x` exports.
+
+## Your drafts and safety
+
+The status bar shows the actual state directory. The default comes from your OS
+data directory (for example `~/.local/share/ght` on Linux). Override the root with
+`--state-dir PATH`. Files live below
+`<host>/<account>/<owner>/<repo>/<PR>.json`; demo uses a separate account.
+Repository/account keys are normalized to lowercase.
+The host defaults to `github.com`. Your existing `GH_HOST` is honored for
+authenticated CLI proxies and is bound once to both API requests and the local
+state namespace; different hosts never share draft files. Hostnames only (no
+URL, path, or custom port). A proxy smoke does not qualify GitHub Enterprise.
+
+One process owns a state root at a time. Atomic replacement and flushes protect
+ordinary saves; Unix account directories are mode 0700 and draft files 0600.
+Drafts contain private text in plaintext, **not credentials**, and are not a cache.
+This is local persistence, not encrypted storage or cross-device backup.
+
+- A corrupt/unknown draft is preserved and blocks editing, not silently reset.
+- A failed save leaves the latest text in memory/editor; retry or export it.
+- Drafts and comment anchors bind to **base and head**. A changed comparison
+  blocks submission rather than silently moving comments.
+- A send intent is saved before any review-creation POST. If the process dies or the reply is
+  lost, the journal remains uncertain and **no automatic retry occurs**.
+- A successful send clears only included compositions; unstaged drafts remain.
+- A client-side revision check does not provide an atomic GitHub precondition.
+  A change can still race the final request; this is not exactly-once delivery.
+
+### Recover after a changed comparison or uncertain send
+
+1. Export with `x` (or `Ctrl+x` while editing). The status shows the private
+   temporary file. Copy that file somewhere durable if you need a backup.
+2. For an uncertain send, inspect the PR on GitHub for the review before doing
+   anything that could resend it. An error does not prove the POST failed.
+3. Exit ght, then explicitly archive the old active draft:
+
+   ```sh
+   ght OWNER/REPO --pr 123 --archive-draft
+   # Include the same --state-dir if you used one.
+   ```
+
+   This preserves all original bytes, including the publication journal, in a
+   separate archive. It does not delete any review from GitHub.
+4. Reopen and compose a new review against the current comparison, recovering
+   text from the archive/export as appropriate. **Do not duplicate a review
+   that is already on GitHub.**
+
+There is no automatic reconciliation, reanchoring, or "force resend" button.
+Keep archives until you have verified the outcome.
+
+## Deliberate limits
+
+- Terminal only, GitHub.com via authenticated `gh`; Enterprise is unqualified.
+- API-only reads: no background clone, general cache, full-file completion,
+  split diff, or million-line performance claim.
+- File endpoint bounded at 3,000; discussion categories bounded at 300 entries.
+  Missing/incomplete patches are labeled and cannot be commented on. A warning
+  is not evidence that every API omission has been detected.
+- Discussion is grouped rather than chronological and not inserted into source
+  hunks. No commits timeline, CI status/logs, issues, or conversation replies yet.
+- Diff colors are not language syntax highlighting. No source-aware clipboard,
+  images, theme/configuration UI, remote reviewed marks, or per-PR resume store.
+- Search is current loaded page/file, not all files or a repository-wide index.
+- A command has a 45-second timeout and a 64 MiB output limit. Unix process-group
+  cancellation also terminates pipe-holding CLI descendants. No blind write
+  retries. PR loading still waits for its bounded metadata/discussion fetches.
+- Tested on Linux; macOS/Windows/SSH/tmux are not yet qualified.
+- Review wire contracts are tested without live GitHub writes. No unrelated
+  PR receives test comments or approvals.
+
+## Develop and verify
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo build --release --locked
+python3 tests/pty_smoke.py target/release/ght
+cargo run --release --example render_bench
+```
+
+Rust test bodies live in separate files: `tests/unit/` for private component
+contracts, `tests/review_contract.rs` for composition. Real filesystem and
+Ratatui test-backend tests run without credentials. The handwritten API fake
+models remote revisions/account and accepted payloads; no mock framework,
+monkeypatch, or global application state is used.
+
+See [the engineering plan](docs/design/000-engineering-plan.md) and
+[prototype qualification](docs/design/008-prototype-qualification.md) for scope,
+review corrections, measurements, and remaining validation limits.
