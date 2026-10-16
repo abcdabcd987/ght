@@ -1,0 +1,96 @@
+# Historical implementation decision register
+
+> Imported from Project Files `research/implementation-decisions.md`, lines 1–94 (October 2026 discussions). This preserves the longer-term record; see [the current prototype scope](../spec/000-first-prototype.md) and [temporary defaults](../questions/000-prototype-defaults.md) for implementation now. Recommendations are not automatically approved or implemented.
+
+Updated October 10, 2026 after the large-repository, browser, configuration, and asynchronous-acquisition clarifications. [product requirements](../spec/001-product-direction.md) is the user-visible product contract; [architecture survey](../design/001-direction-and-survey.md) contains the current technical proposal and survey. Confirmed constraints below are requirements; proposed mechanisms remain unapproved, and prototype sequencing does not remove product requirements.
+
+## Confirmed constraints
+
+- **Language and targets:** Rust with browser WASM support, a real-terminal renderer, and a custom terminal-feeling web renderer. A real terminal emulator is not required in the browser.
+- **Scale and compatibility:** Linux-scale repositories and approximately million-line diffs are separate acceptance targets. Opening must not require a full clone; target current software and do not design around legacy compatibility.
+- **Asynchronous acquisition:** Prefer ready local content, fetch missing foreground content through APIs without waiting, and automatically prepare a local repository in the background. Full cloning is allowed for small repositories; use bounded partial/shallow or other strategies for larger ones. The goal is faster continued reading, with API-rate relief as an additional benefit, not a ban on automatic cloning.
+- **Product behavior:** Permanent menu/status bars, no F-key bindings, keyboard/mouse parity, continuous PR reading, source-aware selection, independent durable drafts, staged review submission, available remote/local content, and protection of the user's existing work.
+- **Configuration:** Human-editable files plus settings UI, one effective configuration, sensible minimal defaults, and first-run guidance including understandable storage choices.
+- **Engineering boundary:** Rendering and host effects must be abstracted from common behavior. Managed temporary-workspace support remains an optional materialization capability, not a mandatory checkout for each read or a browser worktree requirement.
+- **Engineering style:** Explicit narrow capabilities, typed states, composition, no global service locator, behavior-focused tests with real local dependencies before functional fakes, and no mock frameworks.
+- **Research scope:** Evaluate designs and dependencies without implementing the application or opening a PR. Keep these documents in Project Files rather than adding them to the GitHub repository.
+
+## Decisions requiring your input
+
+Prioritize D12 (web deployment trust), D1 (current environments), D4/D7 (draft guarantees), and D6 (measurement baseline). The remaining choices can follow relevant feasibility work, but must be settled before their corresponding features are considered complete.
+
+| ID | Decision | Proposed default | Alternative and consequence | Needed by |
+|---|---|---|---|---|
+| D1 | Which current OS, terminal, browser, SSH, and multiplexer combinations are release requirements? | Start native qualification on Linux/macOS with Kitty and web qualification on current Chromium, Firefox, and Safari; feature-test required capabilities and record exact tested versions. No legacy support burden. | Windows-first or required tmux/SSH changes packaging, clipboard, and input work. A narrower latest-browser support matrix is possible but must be stated explicitly. | Dual-host spike |
+| D2 | Which CI provider must deliver running-job logs first? | Make an explicit provider choice after reviewing the CI feasibility findings. Never relabel completed logs or status watching as live logs. | Supporting multiple providers immediately expands credentials, API contracts, reconnect behavior, and integration tests. If a required provider lacks a supportable live API, either defer that feature or approve a concrete alternative, rather than quietly weakening the requirement. | CI spike and release scope |
+| D3 | May the native application require `git` and authenticated `gh` for the capabilities that use them? | Propose system Git for automatic native preparation and `gh` for native auth/bootstrap; ordinary browser use requires neither. | Native dependency packaging/auth is separate from the confirmed automatic-preparation UX. This decision does not authorize hosted browser credential handling; see D12. | Native acquisition/auth spike |
+| D4 | Is cross-device draft/pending-review synchronization required initially? | Device-local acknowledged drafts plus export first; do not imply terminal/browser state synchronizes. Detect existing remote pending reviews before adopting them. | Remote backup/sync requires trust, conflict resolution, and independent handling of reply drafts. Browser origin storage alone cannot justify a promise of recovery after site-data clearing. | Review and browser durability model |
+| D5 | Should reviewed-file checkboxes synchronize with GitHub? | Local snapshot-bound progress initially, with an explicit optional synchronization policy later. Reset based on the affected file's comparison identity, not every PR-head change. | Remote synchronization is convenient across clients but requires reconciling server state with the spec's exact per-file reset behavior. Decide whether rename-only changes require re-review. | Progress persistence |
+| D6 | What machine and quantitative budgets define “fast”? | Approve native/browser environments, network conditions, and fixtures; measure first useful display, warm navigation, foreground p50/p95/p99 with preparation active, local-ready coverage, requests/session, transfer volume, and peak/steady resources. | Without budgets, Linux-scale acquisition, background speedup, and million-line interaction remain unqualified targets. Long lines and heavy wrapping require separate fixtures. | Performance gate |
+| D7 | What durability/privacy guarantee should private drafts have? | Explicit Saving/Saved/Failed state with acknowledged revisions; drafts outside app cache eviction; browser persistence status and export; no credentials in draft stores. | Encryption, remote backup, or crash survival of every keystroke changes scope. App-controlled retention is distinct from browser/OS durability and user clearing site data. | Persistence acceptance |
+| D8 | What is the first usable milestone? | A read-only slice combining immediate local/API reading, automatic background preparation, and same-revision handoff, with settings/onboarding; then independent drafts and qualified publication. Run browser Git/auth/gateway and CI feasibility early. | A cache-only prototype may precede a qualified browser Git adapter, but must state that gap instead of declaring the preparation requirement optional. Native worktrees remain optional materialization. | Implementation kickoff |
+| D9 | What happens if the PR head changes or publication outcome is ambiguous? | Require revalidation on observed head change; retain uncertain submissions for reconciliation and ask when matching is ambiguous. No hidden markers in published text. | Explicit old-commit submission could be offered with confirmation. Hidden markers require approval and still do not justify an exactly-once promise. A client-side check cannot close an unsupported server-side race. | Publication workflow |
+| D10 | Is an approximate scrollbar acceptable while wrapped geometry is recomputed? | Preserve exact source anchors and label approximate document position while a background pass measures blocks. | Hide exact totals until ready, or choose no-wrap where exact geometry is essential. Blocking input for a full rewrap is not acceptable. | Document viewport |
+| D11 | May multiple ght instances/tabs edit the same profile's drafts? | One writer per profile initially; secondary instances/tabs can be read-only or request explicit handoff. | Multi-writer editing requires edit-version conflict handling, not merely filesystem/database locks. | Draft/config ownership |
+| D12 | May authenticated web access use a ght-operated or self-hosted service? | Propose a same-origin auth gateway and bounded Git/object preparation service; keep workflows/rendering in browser WASM and returned content locally reusable. Obtain explicit trust/deployment approval. | Server-side preparation is not browser-local Git and must not be presented as equivalent local-read latency. Client-only web needs a qualified auth and completion route; no silent incomplete-review parity. | Auth and large-comparison architecture |
+
+### Related policy details
+
+- **Credentials:** Decide whether ght may read environment tokens, `gh`-stored tokens, or its own credential store. The proposed default verifies the selected identity and does not silently accept an override.
+- **Private local content:** Specify log/cache retention and whether account removal preserves recoverable drafts. Default proposal: cache clearing never deletes drafts; draft deletion remains an explicit, separately confirmed action.
+- **Repository preparation and reuse:** Opening a repository or PR normally starts one shared background preparation job under the configured policy. Reuse managed data across visits and optionally read existing user-repository objects; avoid substantial clones for every transient preview and never mutate the user's checkout.
+- **Adaptive plans:** Small repositories may use full clones automatically; large/unknown repositories begin with bounded selected scope. Thresholds, history depth, filters, and warming priorities are engineering choices to qualify, not new user decisions between Git flags.
+- **Rate limits and contention:** Cache API results immediately, reserve remote capacity for foreground/collaboration work, and reduce speculation as local coverage grows. Background preparation must yield network, CPU, and disk resources to reading and draft saving.
+- **Storage setup:** Show native paths and allow a custom ght data root; show browser-managed storage/persistence instead of a fictitious disk path. Data moves and cache rebuilds must be distinct operations.
+- **Latest technology:** Current capabilities are the target; exact dependencies must still be compatible, pinned, and tested. Do not preserve old version recommendations as a legacy support commitment.
+- **Clipboard and images:** Decide which environments require local clipboard delivery and real images, versus clear degraded behavior. OSC 52 emission cannot be treated as a receipt acknowledgement.
+- **Markdown fidelity:** Decide whether GitHub-specific HTML/alerts are initial requirements or may have readable fallbacks.
+
+## Engineering decisions to resolve with evidence
+
+These deserve review, but should not require arbitrary up-front user choices between crate names. The research report supplies candidate dependencies; the implementation team should propose the final selection after each relevant spike.
+
+| ID | Decision | Proposed direction | Evidence required |
+|---|---|---|---|
+| E1 | Shared projection and two renderers | Ratatui/Crossterm native candidate; semantic DOM web renderer; compare Ratzilla without making its cell buffer the core API. | Native/WASM builds and behavior parity for source selection, IME/paste, focus, menus, resize/zoom, images, and accessibility. |
+| E2 | Document representation and wrapping index | Immutable source snapshots, typed logical anchors, block/chunk indexes, and viewport-sized rendering; no whole-document widget reconstruction during scrolling. | Million-line, many-file, very-long-line, Unicode, dynamic-comment, and repeated-resize fixtures; distinguish preparation cost from interaction cost. |
+| E3 | GitHub transport | Shared typed resource contract; native HTTP adapter; web Fetch/approved gateway adapter. Treat REST, Git transport, OAuth, and log downloads as separate capability surfaces. | Exact operations, CORS/auth route, pagination/coverage, cancellation, account isolation, rate limits, and private access. |
+| E4 | Adaptive repository preparation and ownership | Automatic background full clones for suitable small repos; bounded partial/shallow/selected-ref plans for large or unknown repos; incremental reuse and no checkout by default. Foreground API reads do not wait. | Small-repository and Linux-scale cold/warm sessions, cost estimation, merge-base correctness, resource escalation, dirty user checkout, hostile config, cancellation, and Git-safe cleanup. |
+| E5 | Comparison semantics and multi-source handoff | Pin base/head/merge-base identity; readiness per exact object/comparison; cache API content immediately and prefer verified local results without re-rendering equivalent content. | API-first/Git-first races, incomplete packs, stale heads, deduplication, source anchor continuity, force-push, rename/deletion, binary content, and API truncation. |
+| E6 | Draft/cache storage and write ownership | Native SQLite/files; browser IndexedDB records plus OPFS bytes; shared semantic stores, separate draft/cache lifecycles. SQLite WASM is an alternative to qualify, not an automatic reuse decision. | Real-store crash/quota/full-disk, migration, two-store recovery, persistence denial, cleanup, multi-tab ownership, and stale acknowledgements. |
+| E7 | Review publication and unknown outcomes | Explicit Draft → Staged → Checked → Submitting → Published/OutcomeUnknown states; no blind write retry. | Sandbox repository tests with left/right and multiline anchors, outdated head, an existing pending review, timeout-after-server-success, and independent replies. |
+| E8 | Runtime, API budgets, and interference | Shared foreground-first task policy; conservatively queued API adapter, separately budgeted Git transfers, resource-aware background preparation, and native/browser execution adapters. | API throttling/backoff, local reading under exhaustion, avoided requests, network/CPU/disk interference, worker contention, cancellation, bounded queues, draft-save fairness, and shutdown. |
+| E9 | Highlighting, Markdown, and editors | Reuse portable parsers/highlighters; native short-text control and browser-native input behind one composition/draft contract. | WASM feature graph, stateful syntax, long lines, composition input, wrapping, focus, independent drafts, and source mapping. |
+| E10 | Clipboard, images, and untrusted content | Capability-specific adapters with explicit fallback and sanitation of text/escape sequences before terminal output. | Local and remote clipboard destination, OSC permission limits, image move/clip/delete lifecycle, hostile log/text sequences, and plain-text fallback. |
+| E11 | Reviewed-file fingerprint | Compare affected file's old/new identities, paths, modes, and comparison semantics; preserve progress across unrelated changes. | Base-only edits, head-only edits, rename-only updates, binary changes, force-push, and any remote-viewed synchronization policy. |
+| E12 | Release/dependency qualification | Target current stable software/capabilities and pin a tested compatible graph; no legacy burden or untested floating dependency graph. | Native and browser builds, feature isolation, licenses/advisories, lockfile, real terminal/browser smoke tests, and recorded exact versions. |
+| E13 | Settings and setup | One typed config model, minimal TOML overrides, format-preserving UI edits, browser import/export, storage-specific onboarding, and background-preparation policy/pause controls. | UI/file equivalence, invalid/concurrent edits, reset, platform imports, root migration/recovery, and first-use without waiting for preparation. |
+| E14 | Browser preparation adapter | Qualify browser-local content warming and Git preparation through isomorphic-git, wasm-git, or other suitable plumbing. Keep the same acquisition contract; document any interim missing Git capability. | Full engine/filesystem/auth/transport path, supported full/bounded plans, filter/promisor behavior, pack memory, OPFS/quota/cancellation, and browser-local versus service-assisted measurements. |
+
+## Recommended library choices to review, not manually preselect
+
+The current design contains the cross-platform survey; the initial research report retains native-library detail. These recommendations are an engineering starting point, not an approved dependency graph.
+
+- **Shells:** Ratatui + Crossterm natively and a semantic DOM web renderer, with shared actions and document behavior; Ratzilla is a comparison candidate.
+- **Editors and prose:** Native `ratatui-textarea` candidate, browser-native text input, and portable Markdown parsing; qualify both against one draft contract.
+- **Diff and syntax:** `imara-diff` and `syntect`/`two-face` first; retain `similar` and Tree-sitter as measured alternatives.
+- **I/O and CPU:** Native Tokio/tokio-util and an owned CPU pool; browser Fetch/workers; shared task priority policy, not shared runtime assumptions.
+- **Persistence:** Native SQLite/rusqlite; browser IndexedDB plus OPFS; separate draft/cache lifecycles and qualified acknowledgements.
+- **GitHub:** Native HTTP and browser HTTP/approved gateway adapters, with `gh` native bootstrap only if approved.
+- **Git:** System Git for automatic native repository preparation; qualify the browser adapter separately rather than infer Git capability from Rust/WASM compilation. Automatic local preparation is the product direction, not an offline-only enhancement.
+- **Configuration:** TOML and `toml_edit` candidates over one typed settings model, with minimal overrides and browser import/export.
+- **Terminal capabilities:** `ratatui-image`, OSC 52 and `arboard` behind explicit capability boundaries; a `vte`-based allowlisted log interpreter.
+
+## UX choices that still affect implementation
+
+The research should not turn unapproved interaction details into accidental requirements. The following choices remain in the UX specification and can be settled alongside prototypes.
+
+- **Reading and editing:** Default prose width/alignment, separate code-width policy, editor height/expansion, and save-state presentation.
+- **Navigation:** Non-F-key menu activation, configurable keymap scope, focus-entry behavior from above the diff, and behavior when a timeline destination is hidden by diff focus.
+- **Layout:** Minimum pane sizes, auto-layout rules, preference persistence, and narrow-terminal behavior.
+- **Review presentation:** “Request changes” versus “block” wording, explicit thread-reply send/stage controls, and final submission confirmation.
+- **Resume and overview:** Timeline ordering/filtering, inclusion of staged/draft entries, long-activity treatment, and fallback anchors when content disappears.
+
+## Decision recording
+
+For each resolved item, record the chosen option, date, rationale, rejected alternatives, evidence, and conditions that would justify revisiting it. Keep approved decisions separate from recommendations; a library appearing in the research report is not approval to adopt it.
