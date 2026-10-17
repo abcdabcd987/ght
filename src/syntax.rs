@@ -21,7 +21,6 @@ use syntect::{
     highlighting::{FontStyle, Highlighter, StyleModifier, ThemeItem},
     parsing::{Scope, SyntaxSet},
 };
-use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName as Name};
 
 #[derive(Default, Clone)]
 pub struct HighlightedLine {
@@ -167,19 +166,17 @@ impl Drop for Syntax {
 }
 struct Parser {
     syntaxes: SyntaxSet,
-    themes: EmbeddedLazyThemeSet,
+    theme: syntect::highlighting::Theme,
     palette: String,
     files: HashMap<String, Vec<HighlightedLine>>,
-    colors: HashMap<[u8; 3], Color>,
 }
 impl Default for Parser {
     fn default() -> Self {
         Self {
             syntaxes: two_face::syntax::extra_newlines(),
-            themes: two_face::theme::extra(),
+            theme: Default::default(),
             palette: String::new(),
             files: HashMap::new(),
-            colors: HashMap::new(),
         }
     }
 }
@@ -197,7 +194,7 @@ impl Parser {
     ) -> &[HighlightedLine] {
         if self.palette != palette.id {
             self.clear();
-            self.colors.clear();
+            self.theme = reading_theme(palette);
             self.palette = palette.id.clone();
         }
         self.files.entry(file.path.clone()).or_insert_with(|| {
@@ -216,9 +213,9 @@ impl Parser {
                         .and_then(|ext| self.syntaxes.find_syntax_by_extension(ext))
                 })
                 .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
-            let theme = reading_theme(self.themes.get(syntax_theme(palette)), palette);
-            let mut left = Some(HighlightLines::new(definition, &theme));
-            let mut right = Some(HighlightLines::new(definition, &theme));
+            let theme = &self.theme;
+            let mut left = Some(HighlightLines::new(definition, theme));
+            let mut right = Some(HighlightLines::new(definition, theme));
             let mut bytes = 0usize;
             let mut lines: Vec<_> = file
                 .lines
@@ -226,8 +223,8 @@ impl Parser {
                 .take_while(|_| generation.load(Ordering::Relaxed) == expected)
                 .map(|line| {
                     if line.kind == LineKind::Hunk {
-                        left = Some(HighlightLines::new(definition, &theme));
-                        right = Some(HighlightLines::new(definition, &theme));
+                        left = Some(HighlightLines::new(definition, theme));
+                        right = Some(HighlightLines::new(definition, theme));
                         return HighlightedLine::default();
                     }
                     if !matches!(
@@ -251,7 +248,6 @@ impl Parser {
                             &mut left,
                             &self.syntaxes,
                             palette,
-                            &mut self.colors,
                         )));
                     }
                     if line.kind != LineKind::Removed {
@@ -260,7 +256,6 @@ impl Parser {
                             &mut right,
                             &self.syntaxes,
                             palette,
-                            &mut self.colors,
                         )));
                     }
                     out
@@ -271,27 +266,51 @@ impl Parser {
         })
     }
 }
-fn syntax_theme(theme: &Theme) -> Name {
-    match theme.id.as_str() {
-        "catppuccin-frappe" => Name::CatppuccinFrappe,
-        "catppuccin-latte" => Name::CatppuccinLatte,
-        "catppuccin-macchiato" => Name::CatppuccinMacchiato,
-        "catppuccin-mocha" => Name::CatppuccinMocha,
-        "dracula" | "dracula-soft" => Name::Dracula,
-        "nord" => Name::Nord,
-        "solarized-dark" => Name::SolarizedDark,
-        "solarized-light" => Name::SolarizedLight,
-        id if id.starts_with("gruvbox-dark") => Name::GruvboxDark,
-        id if id.starts_with("gruvbox-light") => Name::GruvboxLight,
-        _ if theme.appearance == "light" => Name::Github,
-        _ => Name::Base16OceanDark,
+fn reading_theme(palette: &Theme) -> syntect::highlighting::Theme {
+    #[derive(serde::Deserialize)]
+    struct Rule {
+        scope: String,
+        foreground: Option<[u8; 3]>,
+        underline: Option<bool>,
     }
-}
-fn reading_theme(
-    base: &syntect::highlighting::Theme,
-    palette: &Theme,
-) -> syntect::highlighting::Theme {
-    let mut theme = base.clone();
+    #[derive(serde::Deserialize)]
+    struct Bundled {
+        id: String,
+        foreground: [u8; 3],
+        rules: Vec<Rule>,
+    }
+    let themes: Vec<Bundled> = serde_json::from_str(include_str!("../assets/syntax-themes.json"))
+        .expect("validated pinned syntax palettes");
+    let bundled = themes
+        .into_iter()
+        .find(|t| t.id == palette.id)
+        .expect("every UI palette has a syntax palette");
+    let color = |[r, g, b]: [u8; 3]| syntect::highlighting::Color { r, g, b, a: 255 };
+    let mut theme = syntect::highlighting::Theme {
+        settings: syntect::highlighting::ThemeSettings {
+            foreground: Some(color(bundled.foreground)),
+            ..Default::default()
+        },
+        scopes: bundled
+            .rules
+            .into_iter()
+            .map(|rule| ThemeItem {
+                scope: rule.scope.parse().expect("validated TextMate selector"),
+                style: StyleModifier {
+                    foreground: rule.foreground.map(color),
+                    font_style: rule.underline.map(|underline| {
+                        if underline {
+                            FontStyle::UNDERLINE
+                        } else {
+                            FontStyle::empty()
+                        }
+                    }),
+                    ..Default::default()
+                },
+            })
+            .collect(),
+        ..Default::default()
+    };
     let scope_style = |scope: &str, color: [u8; 3]| ThemeItem {
         scope: scope.parse().expect("static TextMate selector"),
         style: StyleModifier {
@@ -305,27 +324,19 @@ fn reading_theme(
             ..Default::default()
         },
     };
-    if palette.id.starts_with("github-") {
-        let light = palette.appearance == "light";
-        for (scope, day, night) in [
-            ("keyword, storage", [207, 34, 46], [255, 123, 114]),
-            (
-                "entity.name.function, support.function, variable.function",
-                [130, 80, 223],
-                [210, 168, 255],
-            ),
-            ("variable.parameter", [149, 56, 0], [255, 166, 87]),
-            ("string", [10, 48, 105], [165, 214, 255]),
-            ("comment", [87, 96, 106], [139, 148, 158]),
-        ] {
-            theme
-                .scopes
-                .push(scope_style(scope, if light { day } else { night }));
-        }
-    }
     let string = Highlighter::new(&theme)
         .style_for_stack(&[Scope::new("string.quoted").unwrap()])
         .foreground;
+    // Syntect's Python grammar calls invocation names `variable.function`;
+    // Shiki's uses `entity.name.function`. Reuse the named theme's function
+    // color rather than imposing a different GitHub/default palette.
+    let function = Highlighter::new(&theme)
+        .style_for_stack(&[Scope::new("entity.name.function").unwrap()])
+        .foreground;
+    theme.scopes.push(scope_style(
+        "variable.function",
+        [function.r, function.g, function.b],
+    ));
     theme.scopes.push(scope_style(
         "comment.block.documentation, string.quoted.docstring",
         [string.r, string.g, string.b],
@@ -453,7 +464,6 @@ fn highlight(
     state: &mut Option<HighlightLines<'_>>,
     syntaxes: &SyntaxSet,
     palette: &Theme,
-    colors: &mut HashMap<[u8; 3], Color>,
 ) -> Line<'static> {
     let Some(parser) = state else {
         return Line::styled(text.to_string(), Style::default().fg(rgb(palette.fg)));
@@ -472,9 +482,7 @@ fn highlight(
                     return None;
                 }
                 let color = [style.foreground.r, style.foreground.g, style.foreground.b];
-                let mut out = Style::default().fg(*colors
-                    .entry(color)
-                    .or_insert_with(|| readable_color(color, palette)));
+                let mut out = Style::default().fg(rgb(color));
                 if style.font_style.contains(FontStyle::UNDERLINE) {
                     out = out.add_modifier(Modifier::UNDERLINED);
                 }
@@ -482,46 +490,6 @@ fn highlight(
             })
             .collect::<Vec<_>>(),
     )
-}
-fn luminance(color: [u8; 3]) -> f64 {
-    color
-        .into_iter()
-        .zip([0.2126, 0.7152, 0.0722])
-        .map(|(v, w)| {
-            let v = v as f64 / 255.;
-            w * if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        })
-        .sum()
-}
-fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-fn readable_color(color: [u8; 3], palette: &Theme) -> Color {
-    // Keep token hues, but do not make light/dark/focus/diff backgrounds unreadable.
-    for step in 0..=10 {
-        let candidate = std::array::from_fn(|i| {
-            ((color[i] as u16 * (10 - step) + palette.fg[i] as u16 * step) / 10) as u8
-        });
-        if [
-            palette.bg,
-            palette.added_bg,
-            palette.removed_bg,
-            palette.selection,
-            palette.added_emphasis,
-            palette.removed_emphasis,
-        ]
-        .iter()
-        .all(|bg| contrast(candidate, *bg) >= 4.5)
-        {
-            return rgb(candidate);
-        }
-    }
-    rgb(palette.fg)
 }
 #[cfg(test)]
 #[path = "../tests/unit/syntax.rs"]

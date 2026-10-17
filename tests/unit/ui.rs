@@ -51,7 +51,7 @@ fn press(app: &mut App, c: char) {
     ));
 }
 #[test]
-fn empty_split_cells_are_neutral_until_the_full_row_is_selected() {
+fn empty_split_cells_keep_a_distinct_gutter_and_selection_retains_source_tint() {
     let (_dir, mut app) = fixture();
     press(&mut app, '2');
     let row = app
@@ -61,20 +61,48 @@ fn empty_split_cells_are_neutral_until_the_full_row_is_selected() {
         .unwrap();
     let mut terminal = Terminal::new(TestBackend::new(40, 2)).unwrap();
     terminal
-        .draw(|f| paint_row(f, row, Rect::new(0, 0, 40, 1), false, &app, app.theme()))
+        .draw(|f| {
+            paint_row(
+                f,
+                row,
+                Rect::new(0, 0, 40, 1),
+                false,
+                &app,
+                app.theme(),
+                &mut PaintColors::default(),
+            )
+        })
         .unwrap();
-    assert_eq!(terminal.backend().buffer()[(0, 0)].bg, rgb(app.theme().gap));
+    assert_eq!(terminal.backend().buffer()[(0, 0)].bg, rgb(app.theme().bg));
+    assert_eq!(
+        terminal.backend().buffer()[(15, 0)].bg,
+        rgb(app.theme().gap)
+    );
     assert_eq!(
         terminal.backend().buffer()[(39, 0)].bg,
         rgb(app.theme().added_bg)
     );
     terminal
-        .draw(|f| paint_row(f, row, Rect::new(0, 0, 40, 1), true, &app, app.theme()))
+        .draw(|f| {
+            paint_row(
+                f,
+                row,
+                Rect::new(0, 0, 40, 1),
+                true,
+                &app,
+                app.theme(),
+                &mut PaintColors::default(),
+            )
+        })
         .unwrap();
-    for x in 0..40 {
+    for (x, bg) in [
+        (0, app.theme().bg),
+        (15, app.theme().gap),
+        (39, app.theme().added_bg),
+    ] {
         assert_eq!(
             terminal.backend().buffer()[(x, 0)].bg,
-            rgb(app.theme().selection)
+            rgb(app.theme().cursor(bg))
         );
     }
 }
@@ -104,7 +132,7 @@ fn unified_mouse_click_does_not_invent_split_side_geometry() {
     }
 }
 #[test]
-fn selected_diff_background_covers_full_width_in_both_layouts_and_light_dark_themes() {
+fn selected_source_tint_covers_each_half_without_tinting_the_divider() {
     let (_dir, mut app) = fixture();
     let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
     for theme in ["github-dark-default", "github-light-default"] {
@@ -115,10 +143,46 @@ fn selected_diff_background_covers_full_width_in_both_layouts_and_light_dark_the
             let mut geometry = Geometry::default();
             terminal.draw(|f| geometry = draw(f, &mut app)).unwrap();
             let y = geometry.content.y + (app.cursor - geometry.content_start) as u16;
+            let row = &app.rows[app.cursor];
             for x in geometry.content.x..geometry.content.right() {
+                let split = app.prefs.layout == DiffLayout::Split;
+                let half = geometry.content.width.saturating_sub(1) / 2;
+                let divider = geometry.content.x + half;
+                let (cell, local_x) = if split {
+                    if x == divider {
+                        assert_eq!(terminal.backend().buffer()[(x, y)].bg, rgb(app.theme().bg));
+                        continue;
+                    }
+                    if x < divider {
+                        (row.left.as_ref(), x - geometry.content.x)
+                    } else {
+                        (row.right.as_ref(), x - divider - 1)
+                    }
+                } else {
+                    (
+                        row.left.as_ref().or(row.right.as_ref()),
+                        x - geometry.content.x,
+                    )
+                };
+                let gutter = if split {
+                    row.gutter_digits + 2
+                } else {
+                    row.unified_gutter().len()
+                };
+                let background = if (local_x as usize) < gutter {
+                    app.theme().bg
+                } else if let Some(cell) = cell {
+                    match cell.kind {
+                        LineKind::Added => app.theme().added_bg,
+                        LineKind::Removed => app.theme().removed_bg,
+                        _ => app.theme().bg,
+                    }
+                } else {
+                    app.theme().gap
+                };
                 assert_eq!(
                     terminal.backend().buffer()[(x, y)].bg,
-                    rgb(app.theme().selection),
+                    rgb(app.theme().cursor(background)),
                     "{theme}, {layout}, x={x}"
                 );
             }
@@ -520,7 +584,17 @@ fn split_source_tokens_keep_their_x_position_on_selection_and_side_changes() {
     for (selected, side) in [(false, Side::Left), (true, Side::Left), (true, Side::Right)] {
         app.side = side;
         terminal
-            .draw(|f| paint_row(f, row, Rect::new(0, 0, 160, 1), selected, &app, app.theme()))
+            .draw(|f| {
+                paint_row(
+                    f,
+                    row,
+                    Rect::new(0, 0, 160, 1),
+                    selected,
+                    &app,
+                    app.theme(),
+                    &mut PaintColors::default(),
+                )
+            })
             .unwrap();
         positions.push(
             (0..160)
@@ -552,7 +626,17 @@ fn dividers_fill_the_view_separate_files_and_never_acquire_source_anchors() {
         for layout in [DiffLayout::Unified, DiffLayout::Split] {
             app.prefs.layout = layout;
             terminal
-                .draw(|f| paint_row(f, row, Rect::new(0, 0, 140, 1), false, &app, app.theme()))
+                .draw(|f| {
+                    paint_row(
+                        f,
+                        row,
+                        Rect::new(0, 0, 140, 1),
+                        false,
+                        &app,
+                        app.theme(),
+                        &mut PaintColors::default(),
+                    )
+                })
                 .unwrap();
             if row.statistics.is_none() {
                 assert_eq!(terminal.backend().buffer()[(139, 0)].symbol(), "─");
@@ -841,7 +925,7 @@ fn file_jumps_reveal_sidebar_selection_beyond_viewport_and_open_collapsed_ancest
     assert!(app.sidebar_view.contains(app.sidebar_cursor));
     let y = g.sidebar.y + (app.sidebar_cursor - g.sidebar_start) as u16;
     assert!(row_text(&terminal, g.sidebar, y).contains("file.rs"));
-    assert_eq!(terminal.backend().buffer()[(g.sidebar.x, y)].symbol(), "▎");
+    assert_eq!(terminal.backend().buffer()[(g.sidebar.x, y)].symbol(), "▌");
 }
 #[test]
 fn sidebar_has_fixed_aligned_stats_in_tree_and_flat_and_headers_are_right_aligned() {
@@ -1054,8 +1138,9 @@ fn intraline_changed_fragments_are_visible_in_real_renderer_and_horizontal_clipp
     );
     for expected in [app.theme().added_emphasis, app.theme().removed_emphasis] {
         assert!(
-            (g.content.x..g.content.right())
-                .any(|x| terminal.backend().buffer()[(x, y)].bg == rgb(expected))
+            (g.content.x..g.content.right()).any(
+                |x| terminal.backend().buffer()[(x, y)].bg == rgb(app.theme().cursor(expected))
+            )
         );
     }
     assert_eq!(app.current_anchor().unwrap().line(), 1);
@@ -1086,7 +1171,17 @@ fn late_syntax_colors_real_cells_without_touching_active_review_or_source_select
     let row = &app.rows[app.cursor];
     let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
     terminal
-        .draw(|f| paint_row(f, row, Rect::new(0, 0, 120, 1), true, &app, app.theme()))
+        .draw(|f| {
+            paint_row(
+                f,
+                row,
+                Rect::new(0, 0, 120, 1),
+                true,
+                &app,
+                app.theme(),
+                &mut PaintColors::default(),
+            )
+        })
         .unwrap();
     let mut colors: Vec<_> = (16..95)
         .filter(|&x| terminal.backend().buffer()[(x, 0)].symbol() != " ")
@@ -1189,8 +1284,76 @@ fn token_style_boundaries_cannot_shrink_scroll_extent_or_hide_emoji_suffix() {
                 true,
                 &app,
                 app.theme(),
+                &mut PaintColors::default(),
             )
         })
         .unwrap();
     assert!(row_text(&terminal, Rect::new(0, 0, 50, 1), 0).contains("_EMOJI_TAIL"));
+}
+
+#[test]
+fn github_light_renderer_keeps_named_hues_and_uses_stronger_semantic_rails() {
+    let (_dir, mut app) = fixture();
+    let mut pr = demo::pull_request();
+    let patch =
+        "@@ -1,2 +1,2 @@\n def calculate(limit=10):\n-    return \"old\"\n+    return \"new\"\n";
+    pr.files.truncate(1);
+    pr.files[0].path = "palette.py".into();
+    pr.files[0].patch = Some(patch.into());
+    pr.files[0].lines = crate::domain::parse_patch(patch).unwrap();
+    app.receive(0, Ok(Response::Loaded(pr)));
+    app.set_theme("github-light").unwrap();
+    press(&mut app, '2');
+    let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+    let mut g = Geometry::default();
+    terminal.draw(|f| g = draw(f, &mut app)).unwrap();
+    finish_syntax(&mut app);
+    app.jump_diff();
+    app.focus = Focus::Files; // inspect the ordinary, non-cursor source colors
+    terminal.draw(|f| g = draw(f, &mut app)).unwrap();
+    let y = g.content.y + (app.cursor - g.content_start) as u16;
+    let content = row_text(&terminal, g.content, y);
+    for (token, color) in [
+        ("def", [215, 58, 73]),
+        ("calculate", [111, 66, 193]),
+        ("limit", [227, 98, 9]),
+        ("10", [0, 92, 197]),
+    ] {
+        // The preceding UTF-8 rail means byte positions are not screen columns.
+        let before = &content[..content.find(token).unwrap()];
+        let x = g.content.x + unicode_width::UnicodeWidthStr::width(before) as u16;
+        assert_eq!(
+            terminal.backend().buffer()[(x, y)].fg,
+            rgb(color),
+            "{token}"
+        );
+    }
+    let raw = app.rows[app.cursor].right.as_ref().unwrap().rich.clone();
+    app.focus = Focus::Content;
+    terminal.draw(|f| g = draw(f, &mut app)).unwrap();
+    assert_eq!(
+        app.rows[app.cursor].right.as_ref().unwrap().rich.spans,
+        raw.spans
+    );
+    let row = app
+        .rows
+        .iter()
+        .position(|r| r.left.as_ref().is_some_and(|c| c.kind == LineKind::Removed))
+        .unwrap();
+    app.select_content(row, Some(Side::Right));
+    terminal.draw(|f| g = draw(f, &mut app)).unwrap();
+    let y = g.content.y + (row - g.content_start) as u16;
+    let half = g.content.width.saturating_sub(1) / 2;
+    let digits = app.rows[row].gutter_digits as u16;
+    for (x, sign) in [(g.content.x, "-"), (g.content.x + half + 1, "+")] {
+        assert_eq!(terminal.backend().buffer()[(x + digits, y)].symbol(), sign);
+        assert_eq!(
+            terminal.backend().buffer()[(x + digits + 1, y)].symbol(),
+            "▌"
+        );
+    }
+    assert_eq!(
+        terminal.backend().buffer()[(g.content.x + half + 1 + digits + 1, y)].fg,
+        rgb(app.theme().accent)
+    );
 }

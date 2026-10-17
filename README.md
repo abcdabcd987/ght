@@ -68,8 +68,9 @@ ght OWNER/REPO --pr 123 --no-local-git
 - Concurrent API and local Git reads: recover missing text patches, expand
   context/full files, search the exact head repository, and compare against an
   explicit local reviewed-head checkpoint. Git progress has its own footer row.
-- Multiline overall-review and independent inline-comment drafts; autosave,
-  explicit staging, and restart recovery.
+- Source-anchored inline-comment composers below the selected line, with
+  independent multiline drafts, autosave, explicit staging and restart recovery.
+  Overall review messages use a separate composer.
 - Comment, approve, or request changes with a preview and explicit `y`
   confirmation. Only the overall message and staged inline comments are sent.
 - Account/base/head rechecks, durable send intent, and conservative handling of
@@ -123,6 +124,16 @@ ght OWNER/REPO --pr 123 --no-local-git
 Enter inside an editor inserts a newline. Review text is not a conversation
 reply. Thread reply publication is not implemented. The preview can be scrolled
 with arrows/PageUp/PageDown; it shows exactly which staged comments are included.
+An inline composer occupies its source side in split view and reserves matching
+space on the opposite side. It grows to eight text rows, then scrolls internally;
+arrows/PageUp/PageDown or the wheel inside the editor move through its text.
+On narrow split panes it uses the full content width **below** its anchor without
+changing layout preferences. Reopening a saved comment reveals its exact file and
+source side. Outdated/unavailable anchors use an explicitly **DETACHED** recovery
+composer; they are not attached to a nearby line and publication remains validated.
+While composing, outside clicks/wheel cannot move the source selection.
+Saved comments and discussion remain in the drafts/discussion views; only the
+active inline composer is inserted into the source view.
 Below 55×12, editing/publication pause; `q` saves/quits and `x` exports.
 View preferences live in `<host>/<account>/view.json`, separate from review drafts.
 A corrupt/unknown preference file is preserved; views still work in memory but
@@ -163,24 +174,39 @@ source, horizontal scrolling, or comment anchors.
 
 `--list-themes` lists the 65 named palettes; `--theme NAME` selects and remembers one.
 These are Hunk's bundled Shiki-derived UI/diff palettes, including dark and light
-variants. Syntax token colors use matching two-face families where available and
-a dark/light fallback otherwise, with contrast adjustment for diff and selection
-backgrounds; this is not identical to Hunk's Shiki token styling.
-Reading chrome uses neutral selection/gap surfaces, a readable blue focus cue,
-and Hunk-derived changed-fragment backgrounds. GitHub themes add explicit
-keyword/function/parameter/string roles; comments/docstrings are upright.
+variants. All 65 also have their named syntax palette from the pinned
+`@shikijs/themes` **3.23.0** data, rather than a generic light/dark fallback.
+Syntect/two-face still supplies the grammars; function-call/docstring scope
+adapters reuse the named palette's colors. Text stays upright. This does not
+claim identical tokenization to Hunk's Shiki grammars.
+
+Token foreground alpha is flattened onto the theme's ordinary source background
+at import, because terminal foregrounds are RGB. Raw syntax colors are retained
+in the worker cache. Only visible spans receive a memoized contrast correction
+against their **actual** diff, emphasis or cursor background, with a deliberate
+3:1 colored-syntax floor; this is not a WCAG normal-text conformance claim.
+
+Diff gutters remain distinct from empty split content. Half-block source rails,
+theme-accent focus markers and stronger neutral separators distinguish panes.
+The cursor blends each row's background 20% toward the theme foreground, retaining
+added/removed tints and changed-fragment emphasis rather than replacing them with
+flat gray. Sidebar/menu selection has a separate accent-tinted surface.
+Composer and dialog borders explicitly paint their theme background.
 Hunk's dynamic terminal-palette probing,
 automatic light/dark switching, and custom theme extensions are not implemented.
 
 Palette provenance: [modem-dev/hunk at 3958042](https://github.com/modem-dev/hunk/tree/3958042c691a51f26d3e52c86c3da515952f098e).
 The generated data is in `assets/hunk-themes.json`; its upstream MIT notice is in
 [`licenses/hunk-MIT.txt`](licenses/hunk-MIT.txt). Reproduction uses the pinned
-checkout and TypeScript **5.9.3**:
+checkout, TypeScript **5.9.3**, and the pinned Shiki theme package. Syntax data is
+in `assets/syntax-themes.json`, with its MIT notice in
+[`licenses/shiki-MIT.txt`](licenses/shiki-MIT.txt):
 
 ```sh
-npm install --prefix /tmp/ght-theme-tools --ignore-scripts typescript@5.9.3
+npm install --prefix /tmp/ght-theme-tools --ignore-scripts typescript@5.9.3 @shikijs/themes@3.23.0
 TYPESCRIPT_PATH=/tmp/ght-theme-tools/node_modules/typescript \
   node scripts/import-hunk-themes.cjs /path/to/pinned-hunk
+node scripts/import-syntax-themes.cjs /tmp/ght-theme-tools/node_modules/@shikijs/themes
 ```
 
 ## Your drafts and safety
@@ -383,3 +409,6 @@ The [reading iteration](docs/design/009-reading-iteration.md) records subsequent
 layout, loading, Markdown, theme, and interaction qualification.
 The [reading polish](docs/design/010-diff-reading-polish.md) covers syntax,
 section dividers, direct pane/file navigation, and horizontal overflow.
+The [contrast and inline-composition pass](docs/design/014-contrast-and-inline-composition.md)
+records source-anchored editing, named syntax palettes, stronger visual cues,
+regression coverage and qualification.

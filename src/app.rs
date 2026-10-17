@@ -32,6 +32,9 @@ pub enum EditTarget {
 pub struct Editor {
     pub target: EditTarget,
     pub text: TextArea<'static>,
+    pub anchor: Option<LineAnchor>,
+    /// A projection hint only; never a source/publication coordinate.
+    pub row: Option<usize>,
 }
 pub struct ThemePicker {
     pub initial: usize,
@@ -78,6 +81,7 @@ pub struct App {
     pub sidebar_horizontal_limit: usize,
     pub row_width: usize,
     pub full_row_width: usize,
+    pub paint_colors: theme::PaintColors,
     syntax: crate::syntax::Syntax,
     pub selected_draft: usize,
     pub draft: Option<ReviewDraft>,
@@ -151,6 +155,7 @@ impl App {
             sidebar_horizontal_limit: 0,
             row_width: 0,
             full_row_width: 0,
+            paint_colors: Default::default(),
             syntax: Default::default(),
             selected_draft: 0,
             draft: None,
@@ -406,19 +411,75 @@ impl App {
             !matches!(draft.submission, SubmissionState::Uncertain { .. }),
             "previous send uncertain; drafts locked against accidental resend/edit; x exports"
         );
-        let body = match target {
-            EditTarget::Review => draft.review_body.clone(),
-            EditTarget::Inline(id) => draft
-                .comments
-                .iter()
-                .find(|c| c.id == id)
-                .context("comment missing")?
-                .body
-                .clone(),
+        let (body, anchor) = match target {
+            EditTarget::Review => (draft.review_body.clone(), None),
+            EditTarget::Inline(id) => {
+                let comment = draft
+                    .comments
+                    .iter()
+                    .find(|c| c.id == id)
+                    .context("comment missing")?;
+                (comment.body.clone(), Some(comment.anchor.clone()))
+            }
         };
+        if let Some(anchor) = &anchor
+            && let Some(pr) = &self.pr
+            && pr.allows_review_anchor(anchor)
+            && let Some(file) = pr.files.iter().position(|f| f.path == anchor.path())
+        {
+            let changed_file = self.file != file;
+            self.file = file;
+            let path = anchor.path();
+            self.collapsed
+                .retain(|parent| !path.starts_with(&format!("{parent}/")));
+            self.rebuild_sidebar();
+            if let Some(i) = self
+                .sidebar_entries
+                .iter()
+                .position(|e| e.file == Some(file))
+            {
+                self.sidebar_cursor = i;
+                self.sidebar_view.reveal(i, self.sidebar_entries.len());
+            }
+            if changed_file && !self.prefs.all_files {
+                self.rebuild_rows();
+            }
+            if let Some(row) = self.rows.iter().position(|r| r.contains_anchor(anchor)) {
+                self.cursor = row;
+                self.side = anchor.side();
+                self.focus = Focus::Content;
+                self.content_view.reveal(row, self.rows.len());
+            }
+        }
         let text = TextArea::from(body.split('\n').map(str::to_string).collect::<Vec<_>>());
-        self.editor = Some(Editor { target, text });
+        self.editor = Some(Editor {
+            target,
+            text,
+            anchor,
+            row: None,
+        });
+        self.locate_editor();
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.anchor.is_some() && e.row.is_none())
+        {
+            self.status = "Detached draft: exact API source unavailable or outdated; text retained. Publication is still validated.".into();
+        }
         Ok(())
+    }
+    fn locate_editor(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            editor.row = editor
+                .anchor
+                .as_ref()
+                .filter(|a| {
+                    self.pr
+                        .as_ref()
+                        .is_some_and(|pr| pr.allows_review_anchor(a))
+                })
+                .and_then(|a| self.rows.iter().position(|r| r.contains_anchor(a)));
+        }
     }
     fn new_comment(&mut self) -> Result<()> {
         ensure!(self.focus == Focus::Content, "focus the diff first (Tab)");
@@ -547,6 +608,7 @@ impl App {
         {
             self.cursor = i;
         }
+        self.locate_editor();
     }
     pub fn current_anchor(&self) -> Option<&LineAnchor> {
         self.rows

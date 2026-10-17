@@ -15,7 +15,7 @@ const color = read("ui/lib/color.ts");
 const themes = read("ui/themes.ts");
 const pure = themes.slice(themes.indexOf("const MIN_GUTTER_CONTRAST"), themes.indexOf("/** Return one ANSI palette slot"));
 const source = [catalog, color, pure].join("\n").replaceAll(/^export /gm, "") +
-  "\nresult = BUNDLED_SHIKI_THEME_IDS.map(id => { const t=buildShikiTheme(id); return {...t,focus:readableChromeColor(t.appearance==='light'?'#0969da':'#58a6ff',t.panel,t.panelAlt)}; });";
+  "\nresult = BUNDLED_SHIKI_THEME_IDS.map(id => { const t=buildShikiTheme(id); return {...t,focus:t.accent}; });";
 const context = {result: null};
 vm.runInNewContext(ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText, context);
 if (context.result.length !== 65) throw new Error("Unexpected catalog count");

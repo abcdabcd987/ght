@@ -74,7 +74,9 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
         for key in [b"d", b"\t", b"\t", b"J", b"l", b"\x1b[1;3C", b"h", b"0", b"D", b"\t"]:
             os.write(master, key)
             output += drain(master)
-        for key in [b"c", b"\x1b[200~Boundary test\nUnicode: \xe4\xb8\x96\xe7\x95\x8c\x1b[201~", b"\x13",
+        os.write(master, b"c")
+        output += wait_for(master, b"R1")  # source-anchored inline title, not generic popup
+        for key in [b"\x1b[200~Boundary test\nUnicode: \xe4\xb8\x96\xe7\x95\x8c\x1b[201~", b"\x13",
                     b"r", b"\x1b[200~Overall review\x1b[201~", b"\x1b"]:
             os.write(master, key)
             output += drain(master)
@@ -114,6 +116,13 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     process, master, slave, before = launch(root)
     try:
         wait_for(master, b"Loaded")
+        for key in [b"D", b"j", b"\r"]:
+            os.write(master, key)
+            if key != b"\r":
+                drain(master)
+        wait_for(master, b"Boundary test")  # reopen saved inline at its actual source
+        os.write(master, b"\x1b")
+        drain(master)
         os.write(master, b"r")
         wait_for(master, b"Overall review")
         os.write(master, b"\x1b")

@@ -4,7 +4,7 @@ use crate::{
     domain::{LineKind, Side, safe_text},
     drafts::SubmissionState,
     preferences::DiffLayout,
-    theme::{Theme, rgb},
+    theme::{PaintColors, Theme, rgb},
     viewport,
 };
 use ratatui::{
@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 #[derive(Default, Clone, Copy)]
@@ -27,22 +27,30 @@ pub struct Geometry {
     pub menu_popup: Rect,
     pub menu_start: usize,
     pub local: Rect,
+    pub editor: Rect,
 }
 
 fn block<'a>(title: &'a str, focused: bool, theme: &Theme) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
         .title(title)
+        .style(Style::default().fg(rgb(theme.fg)).bg(rgb(theme.bg)))
         .title_style(Style::default().fg(rgb(if focused { theme.focus } else { theme.muted })))
-        .border_style(Style::default().fg(rgb(theme.border)))
+        .border_style(Style::default().fg(rgb(if focused {
+            theme.accent
+        } else {
+            theme.separator()
+        })))
 }
 fn pane<'a>(title: &'a str, focused: bool, theme: &Theme, sidebar: bool) -> Block<'a> {
-    block(title, focused, theme)
+    block("", focused, theme)
+        .title(format!("{}{}", if focused { "▌" } else { "" }, title))
         .borders(if sidebar {
             Borders::TOP | Borders::RIGHT
         } else {
             Borders::TOP
         })
+        .border_style(Style::default().fg(rgb(theme.separator())))
         .style(Style::default().bg(rgb(if sidebar { theme.panel } else { theme.bg })))
 }
 pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
@@ -53,7 +61,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         rgb(theme.fg),
         rgb(theme.muted),
         rgb(theme.focus),
-        rgb(theme.selection),
+        rgb(theme.active_panel()),
     );
     frame.render_widget(Block::default().style(Style::default().bg(bg).fg(fg)), size);
     app.input_suspended = size.width < 55 || size.height < 12;
@@ -61,6 +69,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         frame.render_widget(Paragraph::new("Terminal too small. Resize to at least 55 × 12. Editing/publication paused. q saves/quits; x exports drafts.").wrap(Wrap{trim:false}),size);
         return Geometry::default();
     }
+    let mut colors = std::mem::take(&mut app.paint_colors);
     // Keep chrome and right-aligned counts off the terminal's physical edge.
     let size = Rect {
         width: size.width.saturating_sub(1),
@@ -100,7 +109,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             String::new()
         }
     );
-    let hints = if app.page == Page::List {
+    let hints = if app.editor.is_some() {
+        "Ctrl+s save/stage · Ctrl+x export"
+    } else if app.page == Page::List {
         "Enter open · ↑↓ select · Ctrl+r retry · Ctrl+p menu"
     } else if let Some(pane) = &app.local.pane {
         match pane {
@@ -276,17 +287,43 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         app.horizontal = app.horizontal.min(app.horizontal_limit);
         frame.render_widget(content_block, columns[1]);
         let height = geometry.content.height as usize;
+        let inline_row = app.editor.as_ref().and_then(|e| e.row);
+        let editor_height = if inline_row.is_some() {
+            app.editor
+                .as_ref()
+                .map_or(0, |e| e.text.lines().len().clamp(2, 8) + 2)
+                .min(height.saturating_sub(2))
+        } else {
+            0
+        };
         let first_frame = app.content_view.height == 0;
-        app.content_view.resize(height, app.rows.len());
+        app.content_view
+            .resize(height.saturating_sub(editor_height), app.rows.len());
         if first_frame {
             app.content_view.reveal(app.cursor, app.rows.len());
         }
+        // Opening/growing an editor reveals only the space it needs. Source
+        // rows and scroll coordinates never include the inserted composer.
+        if let Some(row) = inline_row {
+            app.content_view.reveal(row, app.rows.len());
+        }
         let start = app.content_view.top;
         geometry.content_start = start;
-        for (index, row) in app.rows.iter().enumerate().skip(start).take(height) {
+        for (index, row) in app
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(app.content_view.height)
+        {
+            let insertion = if inline_row.is_some_and(|r| index > r) {
+                editor_height
+            } else {
+                0
+            };
             let rect = Rect::new(
                 geometry.content.x,
-                geometry.content.y + (index - start) as u16,
+                geometry.content.y + (index - start + insertion) as u16,
                 geometry.content.width,
                 1,
             );
@@ -301,7 +338,43 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                     side: app.side,
                 },
                 &theme,
+                &mut colors,
             );
+        }
+        if let Some(row) = inline_row {
+            let space = Rect::new(
+                geometry.content.x,
+                geometry.content.y + (row - start + 1) as u16,
+                geometry.content.width,
+                editor_height as u16,
+            );
+            frame.render_widget(Block::default().style(Style::default().bg(bg)), space);
+            let side = app
+                .editor
+                .as_ref()
+                .and_then(|e| e.anchor.as_ref())
+                .unwrap()
+                .side();
+            let half = space.width.saturating_sub(1) / 2;
+            geometry.editor = if app.prefs.layout == DiffLayout::Split && half >= 28 {
+                frame.render_widget(
+                    Paragraph::new(vec![Line::raw("│"); space.height as usize])
+                        .style(Style::default().fg(rgb(theme.separator())).bg(bg)),
+                    Rect::new(space.x + half, space.y, 1, space.height),
+                );
+                if side == Side::Left {
+                    Rect::new(space.x, space.y, half, space.height)
+                } else {
+                    Rect::new(
+                        space.x + half + 1,
+                        space.y,
+                        space.width - half - 1,
+                        space.height,
+                    )
+                }
+            } else {
+                space // narrow terminals retain the anchor and a usable composer
+            };
         }
     }
     if let Some(query) = &app.search {
@@ -315,19 +388,56 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         );
     }
     if let Some(editor) = &mut app.editor {
-        let area = centered(layout[1], 96, 85);
-        frame.render_widget(Clear, area);
-        let title = match editor.target {
-            EditTarget::Review => " Review message · Esc save/back · Ctrl+s save · Ctrl+x export ",
-            EditTarget::Inline(_) => {
-                " Inline comment · Esc save draft · Ctrl+s stage · Ctrl+x export "
-            }
+        let attached = editor.row.is_some();
+        let area = if attached {
+            geometry.editor
+        } else {
+            centered(layout[1], 96, 85)
         };
-        editor.text.set_block(block(title, true, &theme));
-        editor.text.set_style(Style::default().fg(fg).bg(bg));
+        geometry.editor = area;
+        frame.render_widget(Clear, area);
+        let title = if let Some(anchor) = &editor.anchor {
+            format!(
+                " {}{} · {}{} ",
+                if anchor.side() == Side::Left {
+                    "L"
+                } else {
+                    "R"
+                },
+                anchor.line(),
+                if attached { "" } else { "DETACHED · " },
+                safe_text(anchor.path())
+            )
+        } else {
+            " Review message ".into()
+        };
+        let title = viewport::window(
+            &Line::raw(title),
+            0,
+            area.width.saturating_sub(2) as usize,
+            Style::default().fg(accent),
+        );
+        let controls = if area.width >= 38 {
+            if editor.anchor.is_some() {
+                " Esc save · ^S stage · ^X export "
+            } else {
+                " Esc save · ^S save · ^X export "
+            }
+        } else {
+            " Esc save · ^S · ^X "
+        };
+        let border = block("", true, &theme)
+            .border_type(BorderType::Rounded)
+            .title_top(title)
+            .title_bottom(controls)
+            .style(Style::default().fg(fg).bg(rgb(theme.panel)));
+        editor.text.set_block(border);
         editor
             .text
-            .set_cursor_line_style(Style::default().bg(select));
+            .set_style(Style::default().fg(fg).bg(rgb(theme.panel)));
+        editor
+            .text
+            .set_cursor_line_style(Style::default().bg(rgb(theme.active_panel())));
         frame.render_widget(&editor.text, area);
     }
     if let Some(dialog) = &mut app.review_dialog {
@@ -531,11 +641,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         }
     }
     if app.local.pane.is_some() {
-        geometry.local = draw_local(frame, app, layout[1], &theme);
+        geometry.local = draw_local(frame, app, layout[1], &theme, &mut colors);
     }
+    app.paint_colors = colors;
     geometry
 }
-fn draw_local(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> Rect {
+fn draw_local(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    theme: &Theme,
+    colors: &mut PaintColors,
+) -> Rect {
     use crate::reading::Pane;
     frame.render_widget(Clear, area);
     let pane = block(
@@ -604,7 +721,7 @@ fn draw_local(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> Re
                     ))
                     .style(Style::default().bg(rgb(
                         if i == search.selected {
-                            theme.selection
+                            theme.active_panel()
                         } else {
                             theme.bg
                         },
@@ -673,6 +790,7 @@ fn draw_local(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> Re
                         side: doc.side,
                     },
                     theme,
+                    colors,
                 );
             }
         }
@@ -697,7 +815,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         frame.render_widget(
             Paragraph::new(format!(" {label} ")).style(
                 if app.menu.is_some_and(|m| m.category == i) {
-                    muted.bg(rgb(theme.selection)).fg(rgb(theme.focus))
+                    muted.bg(rgb(theme.active_panel())).fg(rgb(theme.focus))
                 } else {
                     muted
                 },
@@ -895,7 +1013,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
     for i in top..len.min(top + area.height as usize / row_height) {
         let y = area.y + ((i - top) * row_height) as u16;
         let base = Style::default().fg(rgb(theme.fg)).bg(rgb(if i == selected {
-            theme.selection
+            theme.active_panel()
         } else {
             theme.panel
         }));
@@ -905,11 +1023,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
         );
         if i == selected {
             frame.render_widget(
-                Paragraph::new("▎").style(base.fg(rgb(if app.focus == Focus::Content {
-                    theme.muted
-                } else {
-                    theme.focus
-                }))),
+                Paragraph::new("▌").style(base.fg(rgb(theme.accent))),
                 Rect::new(area.x, y, 1, 1),
             );
         }
@@ -1013,38 +1127,36 @@ fn paint_row(
     selected: bool,
     view: impl Into<RowView>,
     theme: &Theme,
+    colors: &mut PaintColors,
 ) {
     let view = view.into();
     let (fg, normal_bg) = row_colors(row.kind, theme);
     let split_cells =
         view.layout == DiffLayout::Split && (row.left.is_some() || row.right.is_some());
-    let bg = if selected {
-        rgb(theme.selection)
-    } else if split_cells {
+    let bg = if split_cells {
         rgb(theme.bg)
+    } else if selected {
+        cursor_background(normal_bg, theme)
     } else {
         normal_bg
     };
     // Paint the full row first, including blank cells and a split divider.
     frame.render_widget(Block::default().style(Style::default().fg(fg).bg(bg)), area);
-    if let Some(band) = row.band {
-        let style = Style::default().fg(rgb(theme.muted)).bg(if selected {
-            bg
-        } else {
-            rgb(
-                if matches!(
-                    band,
-                    crate::document::Band::Hunk | crate::document::Band::Gap { .. }
-                ) {
-                    theme.gap
-                } else {
-                    theme.panel
-                },
-            )
-        });
+    if row.band.is_some() {
+        let style = Style::default()
+            .fg(rgb(if row.is_divider() {
+                theme.fg
+            } else {
+                theme.muted
+            }))
+            .bg(if selected {
+                rgb(theme.cursor(theme.panel))
+            } else {
+                rgb(theme.panel)
+            });
         frame.render_widget(
             Paragraph::new(if row.is_divider() { "─" } else { " " }.repeat(area.width as usize))
-                .style(style),
+                .style(style.fg(rgb(theme.separator()))),
             area,
         );
         let label = Line::styled(
@@ -1087,7 +1199,7 @@ fn paint_row(
         let left_width = area.width.saturating_sub(1) / 2;
         let right_x = area.x + left_width + 1;
         frame.render_widget(
-            Paragraph::new("│").style(Style::default().fg(rgb(theme.border)).bg(bg)),
+            Paragraph::new("│").style(Style::default().fg(rgb(theme.separator())).bg(bg)),
             Rect::new(area.x + left_width, area.y, 1, 1),
         );
         for (cell, side, rect) in [
@@ -1105,44 +1217,65 @@ fn paint_row(
             let Some(cell) = cell else {
                 frame.render_widget(
                     Block::default().style(Style::default().bg(if selected {
-                        bg
+                        rgb(theme.cursor(theme.gap))
                     } else {
                         rgb(theme.gap)
                     })),
                     rect,
                 );
+                paint_gutter(
+                    frame,
+                    " ".repeat(row.gutter_digits + 2),
+                    rect,
+                    selected,
+                    selected && side == view.side,
+                    theme.muted,
+                    theme,
+                );
                 continue;
             };
-            let (fg, normal_bg) = row_colors(cell.kind, theme);
-            let style = Style::default()
-                .fg(fg)
-                .bg(if selected { bg } else { normal_bg });
-            frame.render_widget(Block::default().style(style), rect);
-            let sign = if selected && view.side == side {
-                '›'
+            let (sign_color, normal_bg) = row_colors(cell.kind, theme);
+            let style = Style::default().fg(rgb(theme.fg)).bg(if selected {
+                cursor_background(normal_bg, theme)
             } else {
-                match cell.kind {
-                    LineKind::Added => '+',
-                    LineKind::Removed => '-',
-                    _ => ' ',
-                }
+                normal_bg
+            });
+            frame.render_widget(Block::default().style(style), rect);
+            let sign = match cell.kind {
+                LineKind::Added => '+',
+                LineKind::Removed => '-',
+                _ => ' ',
             };
             let label = format!(
                 "{:>digits$}{sign} ",
                 cell.anchor.line(),
                 digits = row.gutter_digits
             );
-            let gutter = rect.width.min(Line::raw(label.clone()).width() as u16);
-            frame.render_widget(
-                Paragraph::new(label).style(style),
-                Rect::new(rect.x, rect.y, gutter, 1),
+            let Color::Rgb(r, g, b) = sign_color else {
+                unreachable!("RGB palette")
+            };
+            let gutter = paint_gutter(
+                frame,
+                label,
+                rect,
+                selected,
+                selected && view.side == side,
+                if cell.kind == LineKind::Context {
+                    theme.muted
+                } else {
+                    [r, g, b]
+                },
+                theme,
             );
             frame.render_widget(
-                Paragraph::new(viewport::window(
+                Paragraph::new(source_window(
                     &cell.rich,
                     view.horizontal,
                     rect.width.saturating_sub(gutter) as usize,
                     style,
+                    selected,
+                    theme,
+                    colors,
                 ))
                 .style(style),
                 Rect::new(
@@ -1164,19 +1297,33 @@ fn paint_row(
             }
         }
     } {
-        let style = Style::default().fg(fg).bg(bg);
+        let style = Style::default().fg(rgb(theme.fg)).bg(bg);
         let label = row.unified_gutter();
-        let gutter = (Line::raw(label.clone()).width() as u16).min(area.width);
-        frame.render_widget(
-            Paragraph::new(label).style(style),
-            Rect::new(area.x, area.y, gutter, 1),
+        let Color::Rgb(r, g, b) = fg else {
+            unreachable!("RGB palette")
+        };
+        let gutter = paint_gutter(
+            frame,
+            label,
+            area,
+            selected,
+            selected,
+            if cell.kind == LineKind::Context {
+                theme.muted
+            } else {
+                [r, g, b]
+            },
+            theme,
         );
         frame.render_widget(
-            Paragraph::new(viewport::window(
+            Paragraph::new(source_window(
                 &cell.rich,
                 view.horizontal,
                 area.width.saturating_sub(gutter) as usize,
                 style,
+                selected,
+                theme,
+                colors,
             ))
             .style(style),
             Rect::new(
@@ -1208,6 +1355,73 @@ fn paint_row(
         );
     }
 }
+fn cursor_background(color: Color, theme: &Theme) -> Color {
+    match color {
+        Color::Rgb(r, g, b) => rgb(theme.cursor([r, g, b])),
+        _ => rgb(theme.cursor(theme.bg)),
+    }
+}
+fn source_window(
+    line: &Line<'_>,
+    offset: usize,
+    width: usize,
+    base: Style,
+    selected: bool,
+    theme: &Theme,
+    colors: &mut PaintColors,
+) -> Line<'static> {
+    let mut visible = viewport::window(line, offset, width, Style::default().fg(rgb(theme.muted)));
+    for span in &mut visible.spans {
+        let background = span
+            .style
+            .bg
+            .map(|bg| {
+                if selected {
+                    cursor_background(bg, theme)
+                } else {
+                    bg
+                }
+            })
+            .unwrap_or(base.bg.unwrap_or(rgb(theme.bg)));
+        let foreground = span.style.fg.unwrap_or(rgb(theme.fg));
+        span.style = span
+            .style
+            .bg(background)
+            .fg(colors.foreground(theme, foreground, background));
+    }
+    visible
+}
+fn paint_gutter(
+    frame: &mut Frame,
+    mut label: String,
+    area: Rect,
+    selected: bool,
+    active: bool,
+    sign_color: [u8; 3],
+    theme: &Theme,
+) -> u16 {
+    let width = Line::raw(&label).width().min(area.width as usize) as u16;
+    let style = Style::default().fg(rgb(theme.muted)).bg(rgb(if selected {
+        theme.cursor(theme.bg)
+    } else {
+        theme.bg
+    }));
+    label.pop(); // final padding cell becomes the rail, without shifting source
+    let sign = label.pop().unwrap_or(' ');
+    let line = Line::from(vec![
+        Span::styled(label, style),
+        Span::styled(sign.to_string(), style.fg(rgb(sign_color))),
+        Span::styled(
+            "▌",
+            style.fg(rgb(if active { theme.accent } else { sign_color })),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(style),
+        Rect::new(area.x, area.y, width, 1),
+    );
+    width
+}
 fn centered(area: Rect, width_percent: u16, height_percent: u16) -> Rect {
     let width = area.width * width_percent / 100;
     let height = area.height * height_percent / 100;
@@ -1226,6 +1440,21 @@ pub fn mouse(
     mouse: crossterm::event::MouseEvent,
 ) -> Option<Effect> {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+    // Editor owns input even though surrounding source remains visible.
+    // Delegate scrolling inside it to the mature textarea, not source geometry.
+    if !app.input_suspended
+        && let Some(editor) = &mut app.editor
+    {
+        if geometry.editor.contains((mouse.column, mouse.row).into())
+            && matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            editor.text.input(mouse);
+        }
+        return None;
+    }
     if !app.input_suspended
         && let Some(pane) = &mut app.local.pane
     {
@@ -1441,6 +1670,9 @@ pub fn mouse(
     None
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/inline_editor.rs"]
+mod inline_editor_tests;
 #[cfg(test)]
 #[path = "../tests/unit/ui.rs"]
 mod tests;

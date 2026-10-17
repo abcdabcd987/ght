@@ -111,34 +111,11 @@ fn fallback_and_cached_reprojection_do_not_change_source() {
     assert_eq!(rich.spans.len(), 1);
 }
 #[test]
-fn token_colors_remain_readable_in_all_ui_palettes() {
+fn every_named_syntax_palette_parses_without_a_generic_family_fallback() {
     for palette in theme::catalog() {
-        for color in [
-            [110, 120, 130],
-            [255, 100, 10],
-            [0, 100, 200],
-            [200, 200, 200],
-        ] {
-            let Color::Rgb(r, g, b) = readable_color(color, &palette) else {
-                panic!()
-            };
-            for bg in [
-                palette.bg,
-                palette.added_bg,
-                palette.removed_bg,
-                palette.selection,
-                palette.added_emphasis,
-                palette.removed_emphasis,
-            ] {
-                assert!(
-                    contrast([r, g, b], bg) >= 4.5,
-                    "{} {:?} {:?}",
-                    palette.id,
-                    [r, g, b],
-                    bg
-                );
-            }
-        }
+        let theme = reading_theme(&palette);
+        assert!(theme.scopes.len() > 5, "{}", palette.id);
+        assert!(theme.settings.foreground.is_some());
     }
 }
 
@@ -334,6 +311,43 @@ fn theme_change_alone_rejects_old_colors_for_the_same_source() {
         let Some(Color::Rgb(r, g, b)) = span.style.fg else {
             panic!()
         };
-        assert!(contrast([r, g, b], light.bg) >= 4.5);
+        assert!(theme::contrast([r, g, b], light.bg) >= 3.0);
     }
+}
+
+#[test]
+fn github_light_preserves_its_named_palette_not_the_default_variant_or_gray_fallback() {
+    let palette = theme::catalog()
+        .into_iter()
+        .find(|t| t.id == "github-light")
+        .unwrap();
+    let theme = reading_theme(&palette);
+    let highlighter = Highlighter::new(&theme);
+    for (scope, expected) in [
+        ("source", [36, 41, 46]),
+        ("keyword.control", [215, 58, 73]),
+        ("variable.parameter", [227, 98, 9]),
+        ("constant.numeric", [0, 92, 197]),
+        ("string.quoted", [3, 47, 98]),
+        ("entity.name.function", [111, 66, 193]),
+    ] {
+        let color = highlighter
+            .style_for_stack(&[Scope::new(scope).unwrap()])
+            .foreground;
+        assert_eq!([color.r, color.g, color.b], expected, "{scope}");
+    }
+}
+
+#[test]
+fn imported_translucent_tokens_are_composited_not_silently_made_opaque() {
+    let palette = theme::catalog()
+        .into_iter()
+        .find(|t| t.id == "horizon")
+        .unwrap();
+    let theme = reading_theme(&palette);
+    let color = Highlighter::new(&theme)
+        .style_for_stack(&[Scope::new("comment").unwrap()])
+        .foreground;
+    // Pinned Horizon's #BBBBBB4D over ordinary #1C1E26, rounded to terminal RGB.
+    assert_eq!([color.r, color.g, color.b], [76, 77, 83]);
 }
