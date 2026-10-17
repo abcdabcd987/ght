@@ -320,6 +320,7 @@ fn real_owned_worker_prepares_recovers_searches_and_cancels_without_network() {
     pr.base_sha = snapshot.base.as_str().into();
     pr.files = vec![file];
     let spec = crate::projection::ViewSpec {
+        folded: Default::default(),
         generation: 1,
         selected: 0,
         prefs: Default::default(),

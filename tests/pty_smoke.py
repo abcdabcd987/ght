@@ -116,6 +116,11 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     process, master, slave, before = launch(root)
     try:
         wait_for(master, b"Loaded")
+        # Section navigation, compact theme cancellation, fold toggle and manual
+        # reviewed status are local actions, independent of the saved review.
+        for key in [b"p", b"P", b"d", b"F", b"F", b"V", b"t", b"j", b"\x1b"]:
+            os.write(master, key)
+            drain(master)
         for key in [b"D", b"j", b"\r"]:
             os.write(master, key)
             if key != b"\r":
@@ -137,4 +142,8 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
             process.wait()
         os.close(master)
         os.close(slave)
-print("PTY PASS: menus/diagnostic scrolling, direct Tab/file jumps/horizontal keys/drafts, split/all-files/tree/resize/raw/theme controls, inline source binding/staging, multiline Unicode, demo publication guard, restart recovery, cursor/raw/alternate-screen restoration")
+    progress = json.loads(next(pathlib.Path(root).rglob("42.progress.json")).read_text())
+    assert len(progress["reviewed"]) == 1
+    saved_again = json.loads(paths[0].read_text())
+    assert saved_again == saved, "navigation/progress changed review draft"
+print("PTY PASS: menus/diagnostics, section/file navigation, folds/local reviewed persistence, compact theme cancellation, split/tree/resize/raw controls, inline source binding/staging, Unicode, demo publication guard, restart recovery and terminal restoration")

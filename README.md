@@ -50,6 +50,10 @@ ght OWNER/REPO --pr 123 --no-local-git
   last. Direct PR startup combines account and metadata into one GraphQL read.
   Header-only views are read-only until the validated diff arrives.
 - Rendered Markdown descriptions/discussion, including tables, and a raw toggle.
+- Basic embedded HTML (paragraphs, breaks, emphasis, lists, tables, links and
+  expanded details/summary) uses an inert HTML parser. No CSS/JavaScript, image
+  downloads or browser layout. Fenced/inline code stays literal; raw mode retains
+  the original markup. CRLF prose is normalized without enabling terminal controls.
 - Conversation comments, reviews, and inline comments, grouped by category.
 - Unified or side-by-side patches, source line numbers, full-width line cursor,
   syntax highlighting, and selected-file or continuous all-files reading.
@@ -63,6 +67,12 @@ ght OWNER/REPO --pr 123 --no-local-git
   Unicode-aware clipping, and fixed source gutters.
 - Tree/flat file sidebar with status letters, aligned counts, collapsible folders
   and keyboard/drag resizing. Fresh profiles start wider; saved widths are retained.
+- Selectable PR Description and grouped Discussion destinations, uniform bold
+  keycap hints, a blank split seam, and a compact preview-friendly theme picker.
+- Foldable diff files and manually toggled **local reviewed** marks with M/N
+  progress. Marks persist per profile/repository/PR and exact base/head; changed
+  revisions start at zero. They never stage comments, advance the `B` checkpoint
+  or publish to GitHub. Unavailable patches retain their warnings when marked.
 - All 65 bundled Hunk theme palettes in true color, with preview and persistence.
 - Keyboard navigation, mouse file/source selection, and wheel scrolling.
 - Concurrent API and local Git reads: recover missing text patches, expand
@@ -89,7 +99,10 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `Tab` / `Shift+Tab` | Switch directly between files and diff; from drafts, return to diff |
 | `PgUp` / `PgDn`, `g` / `G` | Page; first/last |
 | `d` | Jump to selected file's diff |
-| `J` / `K` | Next / previous file, staying in the diff; reveal its tree entry |
+| `p` / `P` | Jump to PR Description / grouped Discussion (also selectable in sidebar) |
+| `J` / `K` | Next / previous file; align its header at the top and reveal its tree entry |
+| `F` | Fold/unfold selected file's diff, independently of sidebar folder folding |
+| `V` | Toggle selected file's local reviewed marker; atomic save before changing progress |
 | `h` / `l`, `Alt+←` / `Alt+→` | Scroll the focused pane horizontally (`Shift+arrows` also works); code is not soft-wrapped |
 | `0` | Reset horizontal scroll in the focused pane |
 | Horizontal wheel / `Shift+wheel` | Scroll horizontally in the pane under the pointer |
@@ -132,6 +145,13 @@ changing layout preferences. Reopening a saved comment reveals its exact file an
 source side. Outdated/unavailable anchors use an explicitly **DETACHED** recovery
 composer; they are not attached to a nearby line and publication remains validated.
 While composing, outside clicks/wheel cannot move the source selection.
+Reopening an inline draft unfolds its source file. File folds are temporary and
+reset on PR/revision changes; they do not remove source from publication validation.
+The reading pane allows trailing blank space so even a short final file can stay
+top-aligned. Local reviewed marks live in a separate versioned progress file;
+unreadable/unknown progress is preserved and marking is blocked, without blocking
+draft editing. “Reviewed” is a manual reading aid, not verification of unavailable
+content or GitHub's reviewed-file state.
 Saved comments and discussion remain in the drafts/discussion views; only the
 active inline composer is inserted into the source view.
 Below 55×12, editing/publication pause; `q` saves/quits and `x` exports.
@@ -146,7 +166,8 @@ coordinates. Unmodified arrows still choose source sides in split diff.
 Keyboard selection only moves the viewport when reaching an edge. Clicking a
 visible line does not recenter it. Wheel scrolling may leave the selected source
 offscreen; `c` then refuses to create a hidden-source comment until `z` reveals it
-or you select another visible line. Explicit file jumps center once. Diff source
+or you select another visible line. Explicit file jumps put the file header at
+the top, including short final files with blank space below. Diff source
 and hunk/file/gap landmarks survive reflow and late coloring; prose-only viewport
 positions remain row-based when text rewraps.
 

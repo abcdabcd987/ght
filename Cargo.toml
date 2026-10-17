@@ -24,6 +24,8 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 unicode-segmentation = "1"
 unicode-width = "0.2"
 similar = { version = "3.2", features = ["unicode"] }
+pulldown-cmark = "0.13"
+html2text = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

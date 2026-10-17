@@ -11,14 +11,19 @@ use unicode_width::UnicodeWidthStr;
 pub struct Scroll {
     pub top: usize,
     pub height: usize,
+    /// Reading panes may leave blank space below a top-aligned final file.
+    pub trailing_space: bool,
 }
 impl Scroll {
+    fn max_top(&self, len: usize) -> usize {
+        len.saturating_sub(if self.trailing_space { 1 } else { self.height })
+    }
     pub fn contains(&self, row: usize) -> bool {
         self.height == 0 || (row >= self.top && row < self.top.saturating_add(self.height))
     }
     pub fn resize(&mut self, height: usize, len: usize) {
         self.height = height;
-        self.top = self.top.min(len.saturating_sub(height));
+        self.top = self.top.min(self.max_top(len));
     }
     pub fn reveal(&mut self, row: usize, len: usize) {
         if row < self.top {
@@ -26,18 +31,16 @@ impl Scroll {
         } else if row >= self.top.saturating_add(self.height.max(1)) {
             self.top = row + 1 - self.height.max(1);
         }
-        self.top = self.top.min(len.saturating_sub(self.height));
+        self.top = self.top.min(self.max_top(len));
     }
     pub fn center(&mut self, row: usize, len: usize) {
-        self.top = row
-            .saturating_sub(self.height / 2)
-            .min(len.saturating_sub(self.height));
+        self.top = row.saturating_sub(self.height / 2).min(self.max_top(len));
     }
     pub fn scroll(&mut self, amount: isize, len: usize) {
         self.top = self
             .top
             .saturating_add_signed(amount)
-            .min(len.saturating_sub(self.height));
+            .min(self.max_top(len));
     }
 }
 

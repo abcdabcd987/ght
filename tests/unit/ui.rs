@@ -534,7 +534,12 @@ fn long_code_and_paths_are_reachable_with_independent_offsets_and_stable_anchors
         }
         terminal.draw(|f| geometry = draw(f, &mut app)).unwrap();
         assert!(
-            row_text(&terminal, geometry.sidebar, geometry.sidebar.y).contains("_PATH_TAIL.rs")
+            row_text(
+                &terminal,
+                geometry.sidebar,
+                geometry.sidebar.y + (app.sidebar_cursor - geometry.sidebar_start) as u16
+            )
+            .contains("_PATH_TAIL.rs")
         );
         assert_eq!(app.horizontal, content_offset);
         let sidebar_offset = app.sidebar_horizontal;

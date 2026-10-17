@@ -1,11 +1,12 @@
 //! A sidebar row is not a file index. Collapsing folders cannot change identity.
-use crate::domain::ChangedFile;
+use crate::{document::Section, domain::ChangedFile};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub label: String,
     pub file: Option<usize>,
     pub directory: Option<String>,
+    pub section: Option<Section>,
 }
 #[derive(Default)]
 struct Node {
@@ -13,16 +14,22 @@ struct Node {
     children: BTreeMap<String, Node>,
 }
 pub fn entries(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) -> Vec<Entry> {
+    let section = |label: &str, section| Entry {
+        label: label.into(),
+        file: None,
+        directory: None,
+        section: Some(section),
+    };
+    let mut out = vec![section("PR Description", Section::Description)];
     if !tree {
-        return files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| Entry {
-                label: f.path.clone(),
-                file: Some(i),
-                directory: None,
-            })
-            .collect();
+        out.extend(files.iter().enumerate().map(|(i, f)| Entry {
+            label: f.path.clone(),
+            file: Some(i),
+            directory: None,
+            section: None,
+        }));
+        out.push(section("Discussion", Section::Discussion));
+        return out;
     }
     let mut root = Node::default();
     for (i, file) in files.iter().enumerate() {
@@ -58,6 +65,7 @@ pub fn entries(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) 
                     ),
                     file: None,
                     directory: Some(path.clone()),
+                    section: None,
                 });
                 if !collapsed.contains(&path) {
                     visit(child, &path, depth + 1, collapsed, out);
@@ -68,12 +76,13 @@ pub fn entries(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) 
                     label: format!("{}  {name}", "  ".repeat(depth)),
                     file: Some(file),
                     directory: None,
+                    section: None,
                 });
             }
         }
     }
-    let mut out = Vec::new();
     visit(&root, "", 0, collapsed, &mut out);
+    out.push(section("Discussion", Section::Discussion));
     out
 }
 #[cfg(test)]

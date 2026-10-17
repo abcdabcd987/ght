@@ -4,6 +4,7 @@ use crate::{
     domain::{LineKind, Side, safe_text},
     drafts::SubmissionState,
     preferences::DiffLayout,
+    shortcuts::{hints, key},
     theme::{PaintColors, Theme, rgb},
     viewport,
 };
@@ -28,9 +29,10 @@ pub struct Geometry {
     pub menu_start: usize,
     pub local: Rect,
     pub editor: Rect,
+    pub theme_picker: Rect,
 }
 
-fn block<'a>(title: &'a str, focused: bool, theme: &Theme) -> Block<'a> {
+fn block<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
         .title(title)
@@ -42,9 +44,13 @@ fn block<'a>(title: &'a str, focused: bool, theme: &Theme) -> Block<'a> {
             theme.separator()
         })))
 }
-fn pane<'a>(title: &'a str, focused: bool, theme: &Theme, sidebar: bool) -> Block<'a> {
+fn pane<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme, sidebar: bool) -> Block<'a> {
+    let mut title = title.into();
+    if focused {
+        title.spans.insert(0, Span::raw("▌"));
+    }
     block("", focused, theme)
-        .title(format!("{}{}", if focused { "▌" } else { "" }, title))
+        .title(title)
         .borders(if sidebar {
             Borders::TOP | Borders::RIGHT
         } else {
@@ -52,6 +58,93 @@ fn pane<'a>(title: &'a str, focused: bool, theme: &Theme, sidebar: bool) -> Bloc
         })
         .border_style(Style::default().fg(rgb(theme.separator())))
         .style(Style::default().bg(rgb(if sidebar { theme.panel } else { theme.bg })))
+}
+fn canonical_keys_available(app: &App) -> bool {
+    app.editor.is_none()
+        && app.review_dialog.is_none()
+        && app.theme_picker.is_none()
+        && app.search.is_none()
+        && app.local.pane.is_none()
+        && app.menu.is_none()
+        && !app.help
+        && app.diagnostics.is_none()
+        && !app.input_suspended
+}
+fn status_line(app: &App, theme: &Theme) -> Line<'static> {
+    // Only exact, application-authored instruction suffixes are keycapped.
+    // The operational message (including remote errors and recovery paths)
+    // remains literal and is never treated as hint markup.
+    let suffixes = [
+        (
+            " · Ctrl+r retry · x export drafts",
+            " · `Ctrl+r` retry · `x` export drafts",
+        ),
+        (" · ? controls", " · `?` controls"),
+        (" · Enter opens", " · `Enter` opens"),
+        (
+            " · d changes · r review · s preview",
+            " · `d` changes · `r` review · `s` preview",
+        ),
+        (
+            " · D drafts · s review preview",
+            " · `D` drafts · `s` review preview",
+        ),
+        (" · s review preview", " · `s` review preview"),
+        (" · n/N next/previous", " · `n/N` next/previous"),
+    ];
+    let mut line = Line::raw(safe_text(&app.status));
+    for (plain, styled) in suffixes {
+        if let Some(message) = app.status.strip_suffix(plain) {
+            line = Line::raw(safe_text(message));
+            if canonical_keys_available(app) {
+                line.spans.extend(hints(theme, styled).spans);
+            }
+            break;
+        }
+    }
+    if app.view_error.is_some() {
+        line.spans.extend(
+            if canonical_keys_available(app) {
+                hints(theme, " · View preferences warning · `i` details")
+            } else {
+                Line::raw(" · View preferences warning")
+            }
+            .spans,
+        );
+    }
+    if app.progress_error.is_some() {
+        line.spans.extend(
+            if canonical_keys_available(app) {
+                hints(theme, " · Local progress blocked · `i` details")
+            } else {
+                Line::raw(" · Local progress blocked")
+            }
+            .spans,
+        );
+    }
+    line
+}
+fn paint_gap_hint(
+    frame: &mut Frame,
+    row: &crate::document::DocRow,
+    area: Rect,
+    theme: &Theme,
+    hint: &'static str,
+    compact: &'static str,
+) {
+    let full = hints(theme, hint);
+    let hint = if row.text.chars().count() + full.width() + 4 <= area.width as usize {
+        full
+    } else {
+        hints(theme, compact)
+    };
+    let width = hint.width() as u16;
+    if area.width > width + 5 {
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(rgb(theme.muted)).bg(rgb(theme.panel))),
+            Rect::new(area.right() - width - 1, area.y, width, 1),
+        );
+    }
 }
 pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     let size = frame.area();
@@ -66,7 +159,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     frame.render_widget(Block::default().style(Style::default().bg(bg).fg(fg)), size);
     app.input_suspended = size.width < 55 || size.height < 12;
     if app.input_suspended {
-        frame.render_widget(Paragraph::new("Terminal too small. Resize to at least 55 × 12. Editing/publication paused. q saves/quits; x exports drafts.").wrap(Wrap{trim:false}),size);
+        frame.render_widget(Paragraph::new(hints(&theme, "Terminal too small. Resize to at least 55 × 12. Editing/publication paused. `q` saves/quits; `x` exports drafts.")).wrap(Wrap{trim:false}),size);
         return Geometry::default();
     }
     let mut colors = std::mem::take(&mut app.paint_colors);
@@ -109,49 +202,67 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             String::new()
         }
     );
-    let hints = if app.editor.is_some() {
-        "Ctrl+s save/stage · Ctrl+x export"
+    let controls = if app.theme_picker.is_some() {
+        "`j/k` preview · `Enter` save · `Esc` cancel"
+    } else if app.review_dialog.is_some() {
+        if app.busy {
+            "Sending review · await outcome · `q` quit (outcome may be uncertain)"
+        } else if app.demo {
+            "DEMO · `Esc` back · `a/c/r` decision"
+        } else {
+            "`y` publish · `Esc` cancel · `a/c/r` decision"
+        }
+    } else if app.help {
+        "Any key closes help"
+    } else if app.diagnostics.is_some() {
+        "`↑↓` scroll · `PgUp/PgDn` page · `Esc` back"
+    } else if app.menu.is_some() {
+        "`↑↓` choose · `←→` menu · `Enter` open · `Esc` close"
+    } else if app.search.is_some() {
+        "`Enter` search · `Esc` cancel"
+    } else if app.editor.is_some() {
+        "`Ctrl+s` save/stage · `Ctrl+x` export"
     } else if app.page == Page::List {
-        "Enter open · ↑↓ select · Ctrl+r retry · Ctrl+p menu"
+        "`Enter` open · `↑↓` select · `Ctrl+r` retry · `Ctrl+p` menu"
     } else if let Some(pane) = &app.local.pane {
         match pane {
             crate::reading::Pane::Document(_) if app.local.context.is_some() => {
-                "j/k move · h/l scroll · o expand/full · Esc back"
+                "`j/k` move · `h/l` scroll · `o` expand/full · `Esc` back"
             }
-            crate::reading::Pane::Document(_) => "j/k move · h/l scroll · Esc back",
-            crate::reading::Pane::Search(_) => "j/k select · Enter open · / new query · Esc back",
-            crate::reading::Pane::Query(_) => "Enter search · Esc back",
-            _ => "Esc back · Ctrl+g pause Git",
+            crate::reading::Pane::Document(_) => "`j/k` move · `h/l` scroll · `Esc` back",
+            crate::reading::Pane::Search(_) => {
+                "`j/k` select · `Enter` open · `/` new query · `Esc` back"
+            }
+            crate::reading::Pane::Query(_) => "`Enter` search · `Esc` back",
+            _ => "`Esc` back · `Ctrl+g` pause Git",
         }
     } else {
         match app.focus {
-            Focus::Content => "Tab files · c comment · J/K file · z reveal · ? help",
-            Focus::Files => "Tab diff · Enter fold · h/l scroll · [/] resize · ? help",
-            Focus::Drafts => "Tab diff · Enter edit · Space stage · s preview · ? help",
+            Focus::Content
+                if app.current_anchor().is_none_or(|a| {
+                    app.pr.as_ref().is_none_or(|pr| !pr.allows_review_anchor(a))
+                }) =>
+            {
+                "`Tab` files · `p` description · `d` changes · `P` discussion"
+            }
+            Focus::Content => "`Tab` files · `c` comment · `J/K` file · `z` reveal · `?` help",
+            Focus::Files => "`Tab` diff · `Enter` open/fold · `h/l` scroll · `[/]` resize",
+            Focus::Drafts => "`Tab` diff · `Enter` edit · `Space` stage · `s` preview",
         }
     };
     frame.render_widget(
-        Paragraph::new(format!(
-            "{}{}",
-            safe_text(&app.status),
-            if app.view_error.is_some() {
-                " · View preferences warning (i)"
-            } else {
-                ""
-            }
-        ))
-        .style(
-            Style::default().fg(if app.unsaved || app.draft_error.is_some() {
+        Paragraph::new(status_line(app, &theme)).style(Style::default().fg(
+            if app.unsaved || app.draft_error.is_some() {
                 rgb(theme.removed)
             } else {
                 muted
-            }),
-        ),
+            },
+        )),
         Rect::new(layout[2].x, layout[2].y, layout[2].width, 1),
     );
     let safety_width = Line::raw(&safety).width().min(size.width as usize) as u16;
     frame.render_widget(
-        Paragraph::new(hints).style(Style::default().fg(muted)),
+        Paragraph::new(hints(&theme, controls)).style(Style::default().fg(muted)),
         Rect::new(
             0,
             layout[2].y + 1,
@@ -193,7 +304,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         geometry.content = inner;
         frame.render_widget(pane, layout[1]);
         if app.prs.is_empty() {
-            frame.render_widget(Paragraph::new(if app.busy {"Loading pull requests…"}else{"No open pull requests loaded. Ctrl+r retries. You can also launch with --pr NUMBER."}).wrap(Wrap{trim:false}),inner);
+            frame.render_widget(Paragraph::new(hints(&theme, if app.busy {"Loading pull requests…"}else{"No open pull requests loaded. `Ctrl+r` retries. You can also launch with --pr NUMBER."})).wrap(Wrap{trim:false}),inner);
         } else {
             let items: Vec<_> = app
                 .prs
@@ -236,15 +347,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         .split(layout[1]);
         let drafts = app.focus == Focus::Drafts;
         let side_block = pane(
-            if drafts {
-                " Drafts · Enter edit · Space ± "
-            } else {
-                if app.prefs.tree {
-                    " Files · tree · f flat "
+            hints(
+                &theme,
+                if drafts {
+                    " Drafts · `Enter` edit · `Space` ± "
                 } else {
-                    " Files · flat · f tree "
-                }
-            },
+                    if app.prefs.tree {
+                        " Files · tree · `f` flat "
+                    } else {
+                        " Files · flat · `f` tree "
+                    }
+                },
+            ),
             app.focus != Focus::Content,
             &theme,
             true,
@@ -254,22 +368,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         geometry.sidebar = side_block.inner(columns[0]);
         frame.render_widget(side_block, columns[0]);
         geometry.sidebar_start = draw_sidebar(frame, app, geometry.sidebar, &theme);
-        let content_title = app.current_anchor().map_or_else(
-            || " PR page · d jump to changes · / search ".to_string(),
+        let mut content_title = app.current_anchor().map_or_else(
+            || hints(&theme, " PR page · `d` changes · `/` search "),
             |anchor| {
-                format!(
-                    " Diff · {:?}:{}{} · / search ",
-                    anchor.side(),
-                    anchor.line(),
-                    if app.content_view.contains(app.cursor) {
-                        ""
-                    } else {
-                        " (offscreen · z)"
-                    }
-                )
+                let mut title = Line::raw(format!(" Diff · {:?}:{}", anchor.side(), anchor.line()));
+                if !app.content_view.contains(app.cursor) {
+                    title
+                        .spans
+                        .extend(hints(&theme, " (offscreen · `z`)").spans);
+                }
+                title.spans.extend(hints(&theme, " · `/` search ").spans);
+                title
             },
         );
-        let content_block = pane(&content_title, app.focus == Focus::Content, &theme, false);
+        if canonical_keys_available(app) && app.action_file().is_some() {
+            content_title
+                .spans
+                .extend(hints(&theme, " · `F` fold · `V` reviewed").spans);
+        }
+        let content_block = pane(content_title, app.focus == Focus::Content, &theme, false);
         geometry.content = content_block.inner(columns[1]);
         app.set_prose_width(geometry.content.width as usize);
         let code_width = if app.prefs.layout == DiffLayout::Split {
@@ -340,6 +457,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 &theme,
                 &mut colors,
             );
+            if canonical_keys_available(app)
+                && app.horizontal == 0
+                && matches!(row.band, Some(crate::document::Band::Gap { .. }))
+            {
+                let (hint, compact) = if !app.local.enabled {
+                    ("`o` context · Git disabled", "Git off")
+                } else if app.local.paused {
+                    ("Git paused · `Ctrl+g` resume", "Git paused")
+                } else if app.local.failed {
+                    ("Git failed · `Ctrl+g` retry", "Git failed")
+                } else if app.local.qualified {
+                    ("`o` +30 lines / full file", "`o` context")
+                } else {
+                    ("`o` context · Git not ready", "Git waiting")
+                };
+                paint_gap_hint(frame, row, rect, &theme, hint, compact);
+            }
         }
         if let Some(row) = inline_row {
             let space = Rect::new(
@@ -357,11 +491,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 .side();
             let half = space.width.saturating_sub(1) / 2;
             geometry.editor = if app.prefs.layout == DiffLayout::Split && half >= 28 {
-                frame.render_widget(
-                    Paragraph::new(vec![Line::raw("│"); space.height as usize])
-                        .style(Style::default().fg(rgb(theme.separator())).bg(bg)),
-                    Rect::new(space.x + half, space.y, 1, space.height),
-                );
                 if side == Side::Left {
                     Rect::new(space.x, space.y, half, space.height)
                 } else {
@@ -380,9 +509,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     if let Some(query) = &app.search {
         frame.render_widget(Clear, layout[2]);
         frame.render_widget(
-            Paragraph::new(format!(
-                "/ {query}\nSearch current loaded PR page/file only · Enter search · Esc cancel"
-            ))
+            Paragraph::new(vec![
+                Line::raw(format!("/ {query}")),
+                hints(
+                    &theme,
+                    "Loaded page/file only · `Enter` search · `Esc` cancel",
+                ),
+            ])
             .style(Style::default().fg(accent).bg(bg)),
             layout[2],
         );
@@ -417,19 +550,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             area.width.saturating_sub(2) as usize,
             Style::default().fg(accent),
         );
-        let controls = if area.width >= 38 {
+        let controls = if area.width >= 50 {
             if editor.anchor.is_some() {
-                " Esc save · ^S stage · ^X export "
+                "`Esc` save · `Ctrl+s` stage · `Ctrl+x` export"
             } else {
-                " Esc save · ^S save · ^X export "
+                "`Esc` save · `Ctrl+s` save · `Ctrl+x` export"
             }
         } else {
-            " Esc save · ^S · ^X "
+            "`Esc` save · `^S` · `^X`"
         };
         let border = block("", true, &theme)
             .border_type(BorderType::Rounded)
             .title_top(title)
-            .title_bottom(controls)
+            .title_bottom(hints(&theme, controls))
             .style(Style::default().fg(fg).bg(rgb(theme.panel)));
         editor.text.set_block(border);
         editor
@@ -458,12 +591,30 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 comment.path, comment.side, comment.line, comment.body
             ));
         }
-        body.push_str(if app.demo {"DEMO: publishing is disabled."} else {"y CONFIRM AND PUBLISH · Esc cancel · a approve / c comment / r request changes\nUp/Down/PgUp/PgDn scroll this preview. No other drafts/replies are included."});
+        body.push_str(if app.demo {
+            "DEMO: publishing is disabled."
+        } else {
+            "No other drafts/replies are included."
+        });
         let inner_width = area.width.saturating_sub(2).max(1) as usize;
-        let lines: Vec<Line> = textwrap::wrap(&safe_text(&body), inner_width)
+        let mut lines: Vec<Line> = textwrap::wrap(&safe_text(&body), inner_width)
             .into_iter()
             .map(|s| Line::raw(s.into_owned()))
             .collect();
+        if app.busy {
+            lines.push(Line::raw(
+                "Sending review. Await the outcome before further actions.",
+            ));
+        } else if !app.demo {
+            lines.push(hints(&theme, "`y` CONFIRM AND PUBLISH"));
+        }
+        if !app.busy {
+            lines.push(hints(
+                &theme,
+                "`a` approve · `c` comment · `r` request changes",
+            ));
+            lines.push(hints(&theme, "`↑↓` / `PgUp/PgDn` scroll · `Esc` cancel"));
+        }
         dialog.scroll = dialog.scroll.min(
             lines
                 .len()
@@ -478,7 +629,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             Paragraph::new(visible)
                 .style(Style::default().fg(fg).bg(bg))
                 .block(block(
-                    " Review preview · y publish · Esc cancel · a/c/r decision · ↑↓ scroll ",
+                    hints(
+                        &theme,
+                        if app.busy {
+                            " Sending review · awaiting outcome "
+                        } else if app.demo {
+                            " Review preview · DEMO · `Esc` back · `a/c/r` decision "
+                        } else {
+                            " Review preview · `y` publish · `Esc` cancel · `a/c/r` decision "
+                        },
+                    ),
                     true,
                     &theme,
                 )),
@@ -486,7 +646,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         );
     }
     if let Some(picker) = &app.theme_picker {
-        let area = centered(layout[1], 90, 95);
+        let area = Rect::new(
+            layout[1].x + 1,
+            layout[1].y,
+            43.min(layout[1].width.saturating_sub(2)),
+            14.min(layout[1].height),
+        );
+        geometry.theme_picker = area;
         frame.render_widget(Clear, area);
         let items: Vec<_> = app
             .themes
@@ -496,11 +662,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         let mut state = ListState::default().with_selected(Some(picker.selected));
         frame.render_stateful_widget(
             List::new(items)
-                .block(block(
-                    " Themes · j/k preview · Enter save · Esc cancel ",
-                    true,
-                    &theme,
-                ))
+                .block(
+                    block(" Themes ", true, &theme)
+                        .title_bottom(hints(&theme, "`↑↓` preview · `Enter` save · `Esc` back")),
+                )
                 .style(Style::default().fg(fg).bg(bg))
                 .highlight_style(Style::default().bg(select))
                 .highlight_symbol("› "),
@@ -512,30 +677,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         let area = centered(layout[1], 90, 95);
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new(concat!(
-                "READ · Ctrl+p menus · i scrollable diagnostics\n",
-                "Enter opens PR · Esc back · Ctrl+r refresh · q quit\n",
-                "j/k or ↑↓ move selection; viewport follows only at edges\n",
-                "Wheel scrolls the view, not selection · z reveals source\n",
-                "Tab files ↔ diff · d selected file · J/K next/previous file\n",
-                "h/l or Alt+←/→ (also Shift+arrows) horizontal · 0 reset\n",
-                "PgUp/PgDn page · g/G top/bottom · / search · n/N matches\n\n",
-                "VIEW\n1 unified · 2 split · ←/→ choose source side\n",
-                "v all/per-file · m Markdown/raw · t themes · f tree/flat\n",
-                "Enter/Space folds folder · [/] or drag resizes sidebar\n",
-                "‹/› marks overflow · Shift+wheel scrolls horizontally\n\n",
-                "REVIEW\nr overall review · c selected visible source comment\n",
-                "Editor: Enter newline · Esc save/back · Ctrl+s stage inline\n",
-                "D drafts · Enter/e edit · Space stage/unstage\n",
-                "s preview · A approval preview · a/c/r decision\n",
-                "Only y inside preview publishes. Demo never publishes.\n",
-                "x export · Ctrl+x in editor · ? closes help\n\n",
-                "Patch-only syntax resets at gaps; oversized input stays plain.\n",
-                "LOCAL GIT · o context/full-file/back · Ctrl+f repository search\n",
-                "B local reviewed-head checkpoint · b changes since checkpoint\n",
-                "Ctrl+g pause/resume/retry Git · local views are read-only\n",
-                "No thread replies, CI logs, or browser yet. Any key closes."
-            ))
+            Paragraph::new(
+                concat!(
+                    "READ · `Ctrl+p` menus · `i` diagnostics\n",
+                    "`Enter` opens PR · `Esc` back · `Ctrl+r` refresh · `q` quit\n",
+                    "`j/k` or `↑↓` selection; viewport follows only at edges\n",
+                    "Wheel scrolls the view, not selection · `z` reveals source\n",
+                    "`p` description · `P` grouped discussion · `d` changes\n",
+                    "`Tab` files ↔ diff · `J/K` next/previous file\n",
+                    "`h/l` or `Alt+←/→` / `Shift+arrows` horizontal · `0` reset\n",
+                    "`PgUp/PgDn` page · `g/G` top/bottom · `/` search · `n/N` matches\n\n",
+                    "VIEW\n`1` unified · `2` split · `←/→` choose source side\n",
+                    "`v` all/per-file · `m` Markdown/raw · `t` themes · `f` tree/flat\n",
+                    "`F` fold/unfold file · `V` toggle locally reviewed (exact revision)\n",
+                    "`Enter/Space` folds folder · `[/]` or drag resizes sidebar\n",
+                    "‹/› marks overflow · `Shift+wheel` horizontal\n\n",
+                    "REVIEW\n`r` overall review · `c` visible API source comment\n",
+                    "Editor: `Enter` newline · `Esc` save/back · `Ctrl+s` stage\n",
+                    "`D` drafts · `Enter/e` edit · `Space` stage/unstage\n",
+                    "`s` preview · `A` approval preview · `a/c/r` decision\n",
+                    "Only `y` inside preview publishes. Demo never publishes.\n",
+                    "`x` export · `Ctrl+x` in editor · `?` closes help\n\n",
+                    "Patch-only syntax resets at gaps; oversized input stays plain.\n",
+                    "LOCAL GIT · `o` context/full-file/back · `Ctrl+f` repository search\n",
+                    "`B` local checkpoint · `b` changes since checkpoint\n",
+                    "`Ctrl+g` pause/resume/retry Git · local views are read-only\n",
+                    "No thread replies, CI logs, or browser yet. Any key closes."
+                )
+                .split('\n')
+                .map(|line| hints(&theme, line))
+                .collect::<Vec<_>>(),
+            )
             .wrap(Wrap { trim: false })
             .style(Style::default().fg(fg).bg(bg))
             .block(block(" Help ", true, &theme)),
@@ -546,7 +718,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         let area = centered(layout[1], 96, 96);
         frame.render_widget(Clear, area);
         let mut body = format!(
-            "{}\n\nProfile: {}\nAccount: @{}\nTheme: {}\nComparison: {}\n{}\n\nEsc returns.",
+            "{}\n\nProfile: {}\nAccount: @{}\nTheme: {}\nComparison: {}\n{}",
             safe_text(&app.status),
             safe_text(&app.state_path()),
             safe_text(&app.account),
@@ -584,6 +756,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 body.push_str(&format!("\n{}\n", safe_text(detail)));
             }
         }
+        if let Some(error) = &app.progress_error {
+            body.push_str(&format!(
+                "\nLocal review progress blocked: {}\n",
+                safe_text(error)
+            ));
+        }
         let lines = textwrap::wrap(&body, area.width.saturating_sub(2).max(1) as usize)
             .into_iter()
             .map(|l| Line::raw(l.into_owned()))
@@ -602,7 +780,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                     .collect::<Vec<_>>(),
             )
             .style(Style::default().fg(fg).bg(bg))
-            .block(block(" Diagnostics · ↑↓ scroll · Esc back ", true, &theme)),
+            .block(block(
+                hints(&theme, " Diagnostics · `↑↓` scroll · `Esc` back "),
+                true,
+                &theme,
+            )),
             area,
         );
         app.diagnostics = Some(scroll);
@@ -623,7 +805,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         geometry.menu_start = start;
         frame.render_widget(Clear, area);
         frame.render_widget(
-            block(" ↑↓ choose · ←→ menu ", true, &theme)
+            block(hints(&theme, " `↑↓` choose · `←→` menu "), true, &theme)
                 .style(Style::default().fg(fg).bg(rgb(theme.panel))),
             area,
         );
@@ -635,7 +817,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 rgb(theme.panel)
             });
             frame.render_widget(
-                Paragraph::new(format!("{:<27}{:>8}", item.label, item.shortcut)).style(style),
+                Paragraph::new(Line::from(vec![
+                    Span::raw(format!(
+                        "{:<width$}",
+                        item.label,
+                        width = (width as usize).saturating_sub(item.shortcut.len() + 4)
+                    )),
+                    key(&theme, item.shortcut),
+                ]))
+                .style(style),
                 Rect::new(area.x + 1, y, width - 2, 1),
             );
         }
@@ -654,9 +844,19 @@ fn draw_local(
     colors: &mut PaintColors,
 ) -> Rect {
     use crate::reading::Pane;
+    let context_hint = app.local.context.as_ref().map(|(_, size)| {
+        if *size == crate::local::ContextSize::Expanded {
+            "`o` full file"
+        } else {
+            "`o` original diff"
+        }
+    });
     frame.render_widget(Clear, area);
     let pane = block(
-        " Local Git · read-only · Esc back · Ctrl+g cancel ",
+        hints(
+            theme,
+            " Local Git · read-only · `Esc` back · `Ctrl+g` cancel ",
+        ),
         true,
         theme,
     )
@@ -665,9 +865,16 @@ fn draw_local(
     frame.render_widget(pane, area);
     match app.local.pane.as_mut().unwrap() {
         Pane::Query(query) => {
-            frame.render_widget(Paragraph::new(format!(
-                "Repository search at PR head (literal, case-sensitive)\n> {query}\nEnter search · Esc back\nSearch prepares missing blobs; binary files/submodules excluded."
-            )).wrap(Wrap { trim: false }), inner);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::raw("Repository search at PR head (literal, case-sensitive)"),
+                    Line::raw(format!("> {query}")),
+                    hints(theme, "`Enter` search · `Esc` back"),
+                    Line::raw("Search prepares missing blobs; binary files/submodules excluded."),
+                ])
+                .wrap(Wrap { trim: false }),
+                inner,
+            );
         }
         Pane::Waiting(message) | Pane::Error(message) => {
             frame.render_widget(
@@ -677,7 +884,7 @@ fn draw_local(
         }
         Pane::Search(search) => {
             let title = format!(
-                "{} matches{} for {:?} · Enter opens · / new query",
+                "{} matches{} for {:?}",
                 search.result.hits.len(),
                 if search.result.limited {
                     " (first 500; limited)"
@@ -686,8 +893,12 @@ fn draw_local(
                 },
                 search.result.query
             );
+            let mut title = Line::raw(safe_text(&title));
+            title
+                .spans
+                .extend(hints(theme, " · `Enter` opens · `/` new query").spans);
             frame.render_widget(
-                Paragraph::new(safe_text(&title)),
+                Paragraph::new(title),
                 Rect::new(inner.x, inner.y, inner.width, 1),
             );
             search.view.resize(
@@ -792,6 +1003,24 @@ fn draw_local(
                     theme,
                     colors,
                 );
+                if doc.horizontal == 0
+                    && matches!(row.band, Some(crate::document::Band::Gap { .. }))
+                    && let Some(hint) = context_hint
+                {
+                    paint_gap_hint(
+                        frame,
+                        row,
+                        Rect::new(
+                            inner.x,
+                            inner.y + 1 + (i - doc.view.top) as u16,
+                            inner.width,
+                            1,
+                        ),
+                        theme,
+                        hint,
+                        "`o`",
+                    );
+                }
             }
         }
     }
@@ -825,13 +1054,18 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         x += rect.width + 1;
     }
     if area.width > 85 {
+        let mut label = if canonical_keys_available(app) {
+            hints(theme, "`Ctrl+p` menus · ")
+        } else {
+            Line::default()
+        };
+        label.spans.push(Span::raw(format!(
+            "{}{}",
+            theme.id,
+            if app.demo { " · DEMO" } else { "" }
+        )));
         frame.render_widget(
-            Paragraph::new(format!(
-                "Ctrl+p menus  ·  {}{}",
-                theme.id,
-                if app.demo { "  ·  DEMO" } else { "" }
-            ))
-            .style(muted),
+            Paragraph::new(label).style(muted),
             Rect::new(x + 2, area.y, area.width.saturating_sub(x + 2), 1),
         );
     }
@@ -839,21 +1073,55 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         && app.page == Page::Review
     {
         let context = &pr.context;
-        let totals = match (context.changed_files, context.additions, context.deletions) {
-            (Some(n), Some(a), Some(d)) => format!("{n} files  +{a} −{d}"),
-            _ if app.diff_pending => "Loading diff…".into(),
-            _ => format!(
-                "{} loaded  +{} −{}",
-                pr.files.len(),
-                pr.files
-                    .iter()
-                    .fold(0u64, |s, f| s.saturating_add(f.additions)),
-                pr.files
-                    .iter()
-                    .fold(0u64, |s, f| s.saturating_add(f.deletions))
+        let total = context
+            .changed_files
+            .unwrap_or(pr.files.len() as u64)
+            .max(pr.files.len() as u64);
+        let reviewed = app.reviewed_count();
+        let additions = context.additions.unwrap_or_else(|| {
+            pr.files
+                .iter()
+                .fold(0u64, |s, f| s.saturating_add(f.additions))
+        });
+        let deletions = context.deletions.unwrap_or_else(|| {
+            pr.files
+                .iter()
+                .fold(0u64, |s, f| s.saturating_add(f.deletions))
+        });
+        let mut totals = Line::from(vec![
+            Span::raw(format!("{total} files ")),
+            Span::styled(
+                format!("+{additions}"),
+                Style::default().fg(rgb(theme.added)),
             ),
-        };
-        let stats_width = (totals.len() as u16).min(area.width / 2);
+            Span::raw(" "),
+            Span::styled(
+                format!("−{deletions}"),
+                Style::default().fg(rgb(theme.removed)),
+            ),
+            Span::raw(" · "),
+        ]);
+        if area.width >= 100 {
+            let filled = (reviewed as u128 * 6 / u128::from(total.max(1))).min(6) as usize;
+            totals.spans.push(Span::styled(
+                format!("{}{} ", "▰".repeat(filled), "▱".repeat(6 - filled)),
+                Style::default().fg(rgb(theme.accent)),
+            ));
+        }
+        totals
+            .spans
+            .push(Span::raw(format!("{reviewed}/{total} local")));
+        if app.progress_error.is_some() {
+            totals.spans.push(Span::raw(" !"));
+        }
+        if app.diff_pending
+            && (context.changed_files.is_none()
+                || context.additions.is_none()
+                || context.deletions.is_none())
+        {
+            totals = Line::raw("Loading diff… · local progress pending");
+        }
+        let stats_width = (totals.width() as u16).min(area.width.saturating_sub(10));
         let state_color = match context.state {
             crate::domain::PrState::Open => theme.added,
             crate::domain::PrState::Closed => theme.removed,
@@ -888,21 +1156,38 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
             Paragraph::new(totals).style(muted),
             Rect::new(area.right() - stats_width, area.y + 1, stats_width, 1),
         );
-        let modes = format!(
-            "{:?} · {} · {}",
-            app.prefs.layout,
-            if app.prefs.all_files {
-                "all files"
+        // Auxiliary documents do not own the canonical layout shortcuts.
+        let mut modes = if canonical_keys_available(app) {
+            let mut line = hints(theme, "`1` Unified · `2` Split");
+            let active = if app.prefs.layout == DiffLayout::Unified {
+                1
             } else {
-                "per file"
-            },
-            if app.prefs.markdown {
-                "Markdown"
-            } else {
-                "raw"
-            }
-        );
-        let mode_width = (Line::raw(&modes).width() as u16).min(area.width / 2);
+                3
+            };
+            line.spans[active].style = line.spans[active]
+                .style
+                .fg(rgb(theme.accent))
+                .add_modifier(Modifier::UNDERLINED);
+            line
+        } else {
+            Line::raw(format!("{:?}", app.prefs.layout))
+        };
+        if area.width >= 110 {
+            modes.spans.push(Span::raw(format!(
+                " · {} · {}",
+                if app.prefs.all_files {
+                    "all files"
+                } else {
+                    "per file"
+                },
+                if app.prefs.markdown {
+                    "Markdown"
+                } else {
+                    "raw"
+                }
+            )));
+        }
+        let mode_width = (modes.width() as u16).min(area.width.saturating_sub(10));
         let branch = format!(
             " {}  ·  {} ← {}  ·  @{}",
             app.repo,
@@ -931,11 +1216,15 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         );
     } else {
         frame.render_widget(
-            Paragraph::new(format!(
-                " {} · Open pull requests\n @{} · Enter opens a PR · Ctrl+r retries",
-                app.repo,
-                safe_text(&app.account)
-            ))
+            Paragraph::new(vec![
+                Line::raw(format!(" {} · Open pull requests", app.repo)),
+                {
+                    let mut line = Line::raw(format!(" @{}", safe_text(&app.account)));
+                    line.spans
+                        .extend(hints(theme, " · `Enter` opens a PR · `Ctrl+r` retries").spans);
+                    line
+                },
+            ])
             .style(muted),
             Rect::new(area.x, area.y + 1, area.width, 2),
         );
@@ -1004,7 +1293,10 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
     } else {
         app.sidebar_entries
             .iter()
-            .map(|e| unicode_width::UnicodeWidthStr::width(e.label.as_str()))
+            .map(|e| {
+                unicode_width::UnicodeWidthStr::width(e.label.as_str())
+                    + unicode_width::UnicodeWidthStr::width(sidebar_prefix(app, e))
+            })
             .max()
             .unwrap_or(0)
     }
@@ -1047,11 +1339,40 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
             }
         } else {
             let entry = &app.sidebar_entries[i];
+            if let Some(section) = entry.section {
+                let shortcut = if section == crate::document::Section::Description {
+                    "p"
+                } else {
+                    "P"
+                };
+                let cap = if canonical_keys_available(app) {
+                    key(theme, shortcut)
+                } else {
+                    Span::raw("   ")
+                };
+                let label_width = area.width.saturating_sub(cap.width() as u16 + 3);
+                frame.render_widget(
+                    Paragraph::new(viewport::window(
+                        &Line::raw(&entry.label),
+                        0,
+                        label_width as usize,
+                        base,
+                    ))
+                    .style(base.add_modifier(Modifier::BOLD)),
+                    Rect::new(area.x + 2, y, label_width, 1),
+                );
+                frame.render_widget(Paragraph::new(cap), Rect::new(area.right() - 4, y, 3, 1));
+                continue;
+            }
             let file = entry
                 .file
                 .and_then(|index| app.pr.as_ref()?.files.get(index));
             let x = area.x + 2;
-            let label = Line::raw(safe_text(&entry.label));
+            let label = Line::raw(format!(
+                "{}{}",
+                sidebar_prefix(app, entry),
+                safe_text(&entry.label)
+            ));
             frame.render_widget(
                 Paragraph::new(viewport::window(
                     &label,
@@ -1063,6 +1384,13 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                 Rect::new(x, y, path_width as u16, 1),
             );
             if let Some(file) = file {
+                if app.reviewed(&file.path) {
+                    frame.render_widget(
+                        Paragraph::new("✓")
+                            .style(base.fg(rgb(theme.added)).add_modifier(Modifier::BOLD)),
+                        Rect::new(area.right().saturating_sub(stats_width as u16 + 3), y, 1, 1),
+                    );
+                }
                 if file.coverage.is_unavailable() {
                     frame.render_widget(
                         Paragraph::new("!").style(base.fg(rgb(theme.removed))),
@@ -1096,6 +1424,17 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
         }
     }
     top
+}
+fn sidebar_prefix(app: &App, entry: &crate::sidebar::Entry) -> &'static str {
+    if entry
+        .file
+        .and_then(|i| app.pr.as_ref()?.files.get(i))
+        .is_some_and(|f| app.folded.contains(&f.path))
+    {
+        "▸ "
+    } else {
+        ""
+    }
 }
 fn row_colors(kind: LineKind, theme: &Theme) -> (Color, Color) {
     match kind {
@@ -1199,7 +1538,7 @@ fn paint_row(
         let left_width = area.width.saturating_sub(1) / 2;
         let right_x = area.x + left_width + 1;
         frame.render_widget(
-            Paragraph::new("│").style(Style::default().fg(rgb(theme.separator())).bg(bg)),
+            Paragraph::new(" ").style(Style::default().bg(rgb(theme.bg))),
             Rect::new(area.x + left_width, area.y, 1, 1),
         );
         for (cell, side, rect) in [
@@ -1471,11 +1810,13 @@ pub fn mouse(
                     MouseEventKind::Down(MouseButton::Left) if mouse.row > geometry.local.y => {
                         let row = doc.view.top + (mouse.row - geometry.local.y - 1) as usize;
                         if row < doc.rows.len() {
-                            doc.cursor = row;
                             if doc.layout == DiffLayout::Split {
                                 let divider =
                                     geometry.local.x + geometry.local.width.saturating_sub(1) / 2;
-                                if mouse.column != divider {
+                                if mouse.column == divider {
+                                    return None;
+                                }
+                                {
                                     doc.side = if mouse.column < divider {
                                         Side::Left
                                     } else {
@@ -1483,6 +1824,7 @@ pub fn mouse(
                                     };
                                 }
                             }
+                            doc.cursor = row;
                         }
                     }
                     _ => {}
@@ -1659,10 +2001,10 @@ pub fn mouse(
                 } else {
                     None
                 };
-                app.select_content(
-                    geometry.content_start + (mouse.row - geometry.content.y) as usize,
-                    side,
-                );
+                let index = geometry.content_start + (mouse.row - geometry.content.y) as usize;
+                if index < app.rows.len() {
+                    app.select_content(index, side);
+                }
             }
         }
         _ => {}
@@ -1670,6 +2012,9 @@ pub fn mouse(
     None
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/discoverability.rs"]
+mod discoverability_tests;
 #[cfg(test)]
 #[path = "../tests/unit/inline_editor.rs"]
 mod inline_editor_tests;

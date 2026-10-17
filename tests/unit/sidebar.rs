@@ -11,5 +11,5 @@ fn collapsed_tree_keeps_original_file_identity_and_flat_view_restores_all() {
     let visible = entries(&files, true, &collapsed);
     assert!(!visible.iter().any(|e| e.file == Some(0)));
     assert!(visible.iter().any(|e| e.file == Some(1)));
-    assert_eq!(entries(&files, false, &collapsed).len(), 2);
+    assert_eq!(entries(&files, false, &collapsed).len(), 4);
 }

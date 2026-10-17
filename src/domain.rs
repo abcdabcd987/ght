@@ -539,7 +539,8 @@ pub fn line_anchor_on_side(
 
 /// Repository/API text is data, never terminal controls. Preserve newlines/tabs.
 pub fn safe_text(text: &str) -> String {
-    text.chars()
+    text.replace("\r\n", "\n")
+        .chars()
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' {
                 '\u{fffd}'

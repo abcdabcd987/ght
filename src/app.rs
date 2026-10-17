@@ -58,6 +58,9 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub folded: std::collections::BTreeSet<String>,
+    pub progress: Option<crate::progress::Progress>,
+    pub progress_error: Option<String>,
     pub local: crate::reading::LocalState,
     pub repo: Repo,
     pub account: String,
@@ -131,6 +134,9 @@ impl App {
             }
         };
         Self {
+            folded: Default::default(),
+            progress: None,
+            progress_error: None,
             local: Default::default(),
             repo,
             account,
@@ -145,7 +151,10 @@ impl App {
             rows: Vec::new(),
             projection_generation: 0,
             cursor: 0,
-            content_view: Default::default(),
+            content_view: crate::viewport::Scroll {
+                trailing_space: true,
+                ..Default::default()
+            },
             sidebar_view: Default::default(),
             draft_view: Default::default(),
             list_view: Default::default(),
@@ -284,6 +293,7 @@ impl App {
                         || old.base_sha != pr.base_sha
                 }) {
                     self.local.reset();
+                    self.folded.clear();
                 }
                 if !same {
                     self.file = 0;
@@ -298,6 +308,20 @@ impl App {
                 let head = pr.summary.head_sha.clone();
                 let base = pr.base_sha.clone();
                 self.pr = Some(pr);
+                match crate::progress::Progress::load(
+                    self.store.root(),
+                    &self.repo,
+                    self.pr.as_ref().unwrap(),
+                ) {
+                    Ok(progress) => {
+                        self.progress = Some(progress);
+                        self.progress_error = None;
+                    }
+                    Err(e) => {
+                        self.progress = None;
+                        self.progress_error = Some(e.to_string());
+                    }
+                }
                 self.syntax.clear();
                 self.page = Page::Review;
                 self.focus = Focus::Content;
@@ -441,7 +465,8 @@ impl App {
                 self.sidebar_cursor = i;
                 self.sidebar_view.reveal(i, self.sidebar_entries.len());
             }
-            if changed_file && !self.prefs.all_files {
+            let unfolded = self.folded.remove(anchor.path());
+            if unfolded || (changed_file && !self.prefs.all_files) {
                 self.rebuild_rows();
             }
             if let Some(row) = self.rows.iter().position(|r| r.contains_anchor(anchor)) {
@@ -521,13 +546,14 @@ impl App {
             .pr
             .as_ref()
             .map(|pr| {
-                document::build(
+                document::build_folded(
                     pr,
                     self.file,
                     &self.prefs,
                     self.prose_width,
                     &self.themes[self.theme_index],
                     &mut self.syntax,
+                    &self.folded,
                 )
             })
             .unwrap_or_default();
@@ -541,6 +567,7 @@ impl App {
             prefs: self.prefs.clone(),
             width: self.prose_width,
             theme: self.theme().clone(),
+            folded: self.folded.clone(),
         }
     }
     fn install_rows(&mut self, rows: Vec<DocRow>, source: usize, band: usize) {
@@ -944,6 +971,10 @@ impl App {
         self.save_preferences()
     }
     pub fn rebuild_sidebar(&mut self) {
+        let section = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .and_then(|e| e.section);
         let directory = self
             .sidebar_entries
             .get(self.sidebar_cursor)
@@ -954,8 +985,16 @@ impl App {
         self.sidebar_cursor = self
             .sidebar_entries
             .iter()
-            .position(|e| directory.is_some() && e.directory == directory)
+            .position(|e| section.is_some() && e.section == section)
             .or_else(|| {
+                self.sidebar_entries
+                    .iter()
+                    .position(|e| directory.is_some() && e.directory == directory)
+            })
+            .or_else(|| {
+                if self.cursor == 0 && section.is_none() && directory.is_none() {
+                    return Some(0);
+                }
                 self.sidebar_entries
                     .iter()
                     .position(|e| e.file == Some(self.file))
@@ -969,6 +1008,15 @@ impl App {
         self.sidebar_cursor = index.min(self.sidebar_entries.len().saturating_sub(1));
         self.sidebar_view
             .reveal(self.sidebar_cursor, self.sidebar_entries.len());
+        if let Some(section) = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .and_then(|e| e.section)
+        {
+            self.jump_section(section);
+            self.focus = Focus::Files;
+            return;
+        }
         if let Some(file) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
@@ -983,6 +1031,15 @@ impl App {
         }
     }
     pub fn toggle_directory(&mut self) {
+        if let Some(section) = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .and_then(|e| e.section)
+        {
+            self.jump_section(section);
+            self.focus = Focus::Files;
+            return;
+        }
         if let Some(path) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
@@ -997,15 +1054,44 @@ impl App {
     pub fn set_sidebar_width(&mut self, width: u16) {
         self.prefs.sidebar_width = width.clamp(16, 200);
     }
+    pub fn jump_section(&mut self, section: document::Section) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::Section(section)))
+        {
+            self.cursor = index;
+            self.content_view.top = index;
+            self.content_view
+                .resize(self.content_view.height, self.rows.len());
+            self.horizontal = 0;
+            self.focus = Focus::Content;
+            if let Some(index) = self
+                .sidebar_entries
+                .iter()
+                .position(|e| e.section == Some(section))
+            {
+                self.sidebar_cursor = index;
+                self.sidebar_view.reveal(index, self.sidebar_entries.len());
+            }
+        }
+    }
     pub fn select_content(&mut self, index: usize, side: Option<Side>) {
         self.cursor = index.min(self.rows.len().saturating_sub(1));
         self.content_view.reveal(self.cursor, self.rows.len());
         if let Some(side) = side {
             self.side = side;
         }
-        if self.prefs.all_files
-            && let Some(file) = self.rows.get(self.cursor).and_then(|r| r.file)
+        if let Some(document::Band::Section(section)) =
+            self.rows.get(self.cursor).and_then(|r| r.band)
+            && let Some(i) = self
+                .sidebar_entries
+                .iter()
+                .position(|e| e.section == Some(section))
         {
+            self.sidebar_cursor = i;
+        }
+        if let Some(file) = self.rows.get(self.cursor).and_then(|r| r.file) {
             self.file = file;
             if let Some(i) = self
                 .sidebar_entries
@@ -1062,6 +1148,14 @@ impl App {
         }
     }
     pub fn jump_diff(&mut self) {
+        if let Some(index) = self
+            .sidebar_entries
+            .iter()
+            .position(|e| e.file == Some(self.file))
+        {
+            self.sidebar_cursor = index;
+            self.sidebar_view.reveal(index, self.sidebar_entries.len());
+        }
         self.cursor = self
             .rows
             .iter()
@@ -1076,7 +1170,81 @@ impl App {
             };
         }
         self.focus = Focus::Content;
-        self.content_view.center(self.cursor, self.rows.len());
+        self.content_view.top = self
+            .rows
+            .iter()
+            .position(|r| r.file == Some(self.file) && r.band == Some(document::Band::File))
+            .unwrap_or(self.cursor);
+    }
+    pub fn action_file(&self) -> Option<usize> {
+        match self.focus {
+            Focus::Files => self
+                .sidebar_entries
+                .get(self.sidebar_cursor)
+                .and_then(|e| e.file),
+            Focus::Content => self.rows.get(self.cursor).and_then(|r| r.file),
+            Focus::Drafts => None,
+        }
+    }
+    pub fn reviewed(&self, path: &str) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(|p| p.reviewed.contains(path))
+    }
+    pub fn reviewed_count(&self) -> usize {
+        self.pr.as_ref().map_or(0, |pr| {
+            pr.files.iter().filter(|f| self.reviewed(&f.path)).count()
+        })
+    }
+    fn toggle_fold(&mut self) -> Result<()> {
+        let file = self.action_file().context("Select a file to fold/unfold")?;
+        let path = self.pr.as_ref().unwrap().files[file].path.clone();
+        if !self.folded.remove(&path) {
+            self.folded.insert(path);
+        }
+        self.rebuild_rows();
+        if let Some(row) = self
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::File) && r.file == Some(file))
+        {
+            self.cursor = row;
+            self.content_view.reveal(row, self.rows.len());
+        }
+        Ok(())
+    }
+    fn toggle_reviewed(&mut self) -> Result<()> {
+        let file = self
+            .action_file()
+            .context("Select a file to mark locally reviewed")?;
+        ensure!(
+            self.progress_error.is_none(),
+            "Local review progress blocked: {}",
+            self.progress_error.as_deref().unwrap_or("")
+        );
+        let pr = self.pr.as_ref().unwrap();
+        let path = &pr.files[file].path;
+        let mut candidate = self
+            .progress
+            .clone()
+            .context("Local review progress unavailable")?;
+        let marked = if candidate.reviewed.remove(path) {
+            false
+        } else {
+            candidate.reviewed.insert(path.clone());
+            true
+        };
+        candidate
+            .save(self.store.root(), &self.repo, pr.summary.number)
+            .context("Could not save local review progress; marker unchanged")?;
+        self.progress = Some(candidate);
+        self.status = if marked {
+            "Marked locally reviewed; no GitHub review was sent."
+        } else {
+            "Local reviewed marker removed."
+        }
+        .into();
+        Ok(())
     }
     fn find(&mut self, backwards: bool) {
         if self.last_search.is_empty() {
@@ -1431,6 +1599,10 @@ impl App {
                 );
             }
             KeyCode::Char('d') => self.jump_diff(),
+            KeyCode::Char('p') => self.jump_section(document::Section::Description),
+            KeyCode::Char('P') => self.jump_section(document::Section::Discussion),
+            KeyCode::Char('F') => self.toggle_fold()?,
+            KeyCode::Char('V') => self.toggle_reviewed()?,
             KeyCode::Char('z') => self.content_view.center(self.cursor, self.rows.len()),
             KeyCode::Char('J') => self.jump_file(1),
             KeyCode::Char('K') => self.jump_file(-1),

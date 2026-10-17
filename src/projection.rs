@@ -13,6 +13,7 @@ pub struct ViewSpec {
     pub prefs: Preferences,
     pub width: usize,
     pub theme: Theme,
+    pub folded: std::collections::BTreeSet<String>,
 }
 pub struct PreparedView {
     pub generation: u64,
@@ -24,13 +25,14 @@ pub struct PreparedView {
 impl PreparedView {
     pub fn build(pr: &PullRequest, spec: ViewSpec) -> Self {
         let mut syntax = Syntax::default();
-        let rows = document::build(
+        let rows = document::build_folded(
             pr,
             spec.selected,
             &spec.prefs,
             spec.width,
             &spec.theme,
             &mut syntax,
+            &spec.folded,
         );
         let (source_width, band_width) = widths(&rows, spec.prefs.layout);
         Self {

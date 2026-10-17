@@ -20,8 +20,14 @@ pub struct Cell {
     source_index: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Description,
+    Changes,
+    Discussion,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Band {
-    Section,
+    Section(Section),
     File,
     Hunk,
     Gap { old: u32, new: u32 },
@@ -53,18 +59,14 @@ impl DocRow {
             gutter_digits: 4,
         }
     }
-    fn divider(text: String, file: Option<usize>) -> Self {
+    fn divider(text: String, file: Option<usize>, band: Band) -> Self {
         let mut row = Self::prose(Line::raw(text));
-        row.band = Some(if file.is_some() {
-            Band::File
-        } else {
-            Band::Section
-        });
+        row.band = Some(band);
         row.file = file;
         row
     }
     pub fn is_divider(&self) -> bool {
-        matches!(self.band, Some(Band::Section | Band::File))
+        matches!(self.band, Some(Band::Section(_) | Band::File))
     }
     pub fn unified_gutter(&self) -> String {
         let old = self
@@ -170,6 +172,54 @@ fn prose(rows: &mut Vec<DocRow>, text: &str, width: usize) {
 }
 fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
     let input = safe_text(text);
+    let options = pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_TASKLISTS;
+    if pulldown_cmark::Parser::new_ext(&input, options).any(|e| {
+        matches!(
+            e,
+            pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_)
+        )
+    }) {
+        // Convert mixed Markdown/HTML through real parsers. Fenced and inline
+        // code is escaped by pulldown; html2text never executes or fetches content.
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(
+            &mut html,
+            pulldown_cmark::Parser::new_ext(&input, options),
+        );
+        if let Ok(rendered) = html2text::config::rich()
+            .min_wrap_width(1)
+            .lines_from_read(html.as_bytes(), width.max(1))
+        {
+            use html2text::render::RichAnnotation as A;
+            for line in rendered {
+                let spans = line
+                    .tagged_strings()
+                    .map(|s| {
+                        let mut style = Style::default();
+                        for tag in &s.tag {
+                            style = match tag {
+                                A::Strong => style.add_modifier(Modifier::BOLD),
+                                A::Emphasis => style.add_modifier(Modifier::ITALIC),
+                                A::Strikeout => style.add_modifier(Modifier::CROSSED_OUT),
+                                A::Code | A::Preformat(_) => style.bg(rgb(theme.panel)),
+                                A::Link(_) | A::Image(_) => style.fg(rgb(theme.accent)),
+                                _ => style,
+                            };
+                        }
+                        // Entity decoding is another terminal-control boundary.
+                        Span::styled(safe_text(&s.s), style)
+                    })
+                    .collect::<Vec<_>>();
+                rows.extend(wrap_line(Line::from(spans), width));
+            }
+            return;
+        }
+        // A failed HTML layout retains visible raw content rather than omission.
+        prose(rows, &input, width);
+        return;
+    }
     let options = tui_markdown::Options::default().table_width(width.min(u16::MAX as usize) as u16);
     let rendered = tui_markdown::from_str_with_options(&input, &options);
     for line in rendered.lines {
@@ -193,7 +243,7 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
                 if source.bg.is_some() {
                     style = style.bg(rgb(theme.panel));
                 }
-                Span::styled(span.content.into_owned(), style)
+                Span::styled(safe_text(&span.content), style)
             })
             .collect::<Vec<_>>();
         rows.extend(wrap_line(Line::from(spans), width));
@@ -310,10 +360,30 @@ pub fn build(
     theme: &Theme,
     syntax: &mut Syntax,
 ) -> Vec<DocRow> {
+    build_folded(
+        pr,
+        selected,
+        prefs,
+        width,
+        theme,
+        syntax,
+        &Default::default(),
+    )
+}
+pub fn build_folded(
+    pr: &PullRequest,
+    selected: usize,
+    prefs: &Preferences,
+    width: usize,
+    theme: &Theme,
+    syntax: &mut Syntax,
+    folded: &std::collections::BTreeSet<String>,
+) -> Vec<DocRow> {
     let mut rows = Vec::new();
     rows.push(DocRow::divider(
         format!("DESCRIPTION · @{}", safe_text(&pr.summary.author)),
         None,
+        Band::Section(Section::Description),
     ));
     if prefs.markdown {
         markdown(&mut rows, &pr.summary.body, width, theme);
@@ -336,13 +406,14 @@ pub fn build(
             prefs.layout
         ),
         None,
+        Band::Section(Section::Changes),
     ));
     if let Some(summary) = pr.coverage_summary() {
-        prose(
-            &mut rows,
-            &format!("{summary} ! marks unavailable patches; i details."),
-            width,
+        let mut line = Line::raw(summary);
+        line.spans.extend(
+            crate::shortcuts::hints(theme, " ! marks unavailable patches; `i` details.").spans,
         );
+        rows.extend(wrap_line(line, width));
     }
     let indices = if prefs.all_files {
         if prefs.tree {
@@ -375,9 +446,16 @@ pub fn build(
                 }
             ),
             Some(index),
+            Band::File,
         );
         header.statistics = Some((file.additions, file.deletions));
+        if folded.contains(&file.path) {
+            header.text.push_str(" · folded");
+        }
         rows.push(header);
+        if folded.contains(&file.path) {
+            continue;
+        }
         if let Some(previous) = &file.previous_path {
             let start = rows.len();
             prose(
@@ -485,6 +563,7 @@ pub fn build(
     rows.push(DocRow::divider(
         "DISCUSSION (conversation, reviews, inline; not chronological)".into(),
         None,
+        Band::Section(Section::Discussion),
     ));
     for entry in &pr.discussion {
         prose(
