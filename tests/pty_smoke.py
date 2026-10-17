@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
         # Actual activity and Help page/scroll decoding, without activating the
         # same number/global keys in the reading pane behind the popup.
         os.write(master, b"P")
-        output += wait_for(master, b"2026-10-15 02:12 -07:00")
+        output += wait_for(master, b"2026-10-15 02:12 PDT")
         # Select exact activity through the sidebar, with nonselectable divider
         # rows still occupying real terminal geometry.
         for key in [b"\t", b"j", b"j", b"\r"]:

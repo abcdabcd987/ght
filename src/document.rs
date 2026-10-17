@@ -141,10 +141,6 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<DocRow> {
     if text.is_empty() {
         return vec![DocRow::prose(line)];
     }
-    // Tables already perform cell-aware wrapping inside the Markdown library.
-    if text.starts_with(['│', '┌', '├', '└']) {
-        return vec![DocRow::prose(line)];
-    }
     let mut offset = 0;
     let mut out = Vec::new();
     for part in textwrap::wrap(&text, width.max(1)) {
@@ -174,6 +170,21 @@ fn prose(rows: &mut Vec<DocRow>, text: &str, width: usize) {
         rows.extend(wrap_line(Line::raw(line.to_string()), width));
     }
 }
+// Tables have a bounded readability budget independent of the 88-cell prose
+// measure. The viewport clips/scrolls these complete rows, never rewraps them.
+const TABLE_WIDTH: usize = 128;
+#[derive(Clone)]
+struct MarkdownStyles;
+impl tui_markdown::StyleSheet for MarkdownStyles {
+    fn table_border(&self) -> markdown_core::style::Style {
+        // The library exposes styled lines, not block identities. Mark only its
+        // authored table borders at this adapter boundary; remove the marker
+        // before producing any visible style. Remote text cannot set this bit.
+        markdown_core::style::Style::default()
+            .fg(markdown_core::style::Color::DarkGray)
+            .add_modifier(markdown_core::style::Modifier::HIDDEN)
+    }
+}
 fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
     let input = safe_text(text);
     let options = pulldown_cmark::Options::ENABLE_TABLES
@@ -193,8 +204,9 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
             pulldown_cmark::Parser::new_ext(&input, options),
         );
         if let Ok(rendered) = html2text::config::rich()
-            .min_wrap_width(1)
-            .lines_from_read(html.as_bytes(), width.max(1))
+            .max_wrap_width(width.max(1))
+            .min_wrap_width(24)
+            .lines_from_read(html.as_bytes(), TABLE_WIDTH)
         {
             use html2text::render::RichAnnotation as A;
             for line in rendered {
@@ -216,7 +228,9 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
                         Span::styled(safe_text(&s.s), style)
                     })
                     .collect::<Vec<_>>();
-                rows.extend(wrap_line(Line::from(spans), width));
+                // html2text already wraps prose to max_wrap_width. Rewrapping
+                // here would destroy wide tables and split their column rules.
+                rows.push(DocRow::prose(Line::from(spans)));
             }
             return;
         }
@@ -224,9 +238,14 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
         prose(rows, &input, width);
         return;
     }
-    let options = tui_markdown::Options::default().table_width(width.min(u16::MAX as usize) as u16);
+    let options = tui_markdown::Options::new(MarkdownStyles).table_width(TABLE_WIDTH as u16);
     let rendered = tui_markdown::from_str_with_options(&input, &options);
     for line in rendered.lines {
+        let table = line.spans.iter().any(|span| {
+            span.style
+                .add_modifier
+                .contains(markdown_core::style::Modifier::HIDDEN)
+        });
         let spans = line
             .spans
             .into_iter()
@@ -235,8 +254,14 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
                 // Adapter between the Markdown library's ratatui-core and our pinned
                 // textarea-compatible Ratatui. Keep decorations, use our RGB palette.
                 let mut style = Style::default()
-                    .add_modifier(Modifier::from_bits_truncate(source.add_modifier.bits()))
-                    .remove_modifier(Modifier::from_bits_truncate(source.sub_modifier.bits()));
+                    .add_modifier(
+                        Modifier::from_bits_truncate(source.add_modifier.bits())
+                            .difference(Modifier::HIDDEN),
+                    )
+                    .remove_modifier(
+                        Modifier::from_bits_truncate(source.sub_modifier.bits())
+                            .difference(Modifier::HIDDEN),
+                    );
                 if let Some(color) = source.fg {
                     style = style.fg(rgb(match color {
                         markdown_core::style::Color::DarkGray
@@ -250,7 +275,12 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
                 Span::styled(safe_text(&span.content), style)
             })
             .collect::<Vec<_>>();
-        rows.extend(wrap_line(Line::from(spans), width));
+        let line = Line::from(spans);
+        if table {
+            rows.push(DocRow::prose(line));
+        } else {
+            rows.extend(wrap_line(line, width));
+        }
     }
 }
 fn cell(
@@ -421,7 +451,7 @@ pub fn build_folded(
     }
     let indices = if prefs.all_files {
         if prefs.tree {
-            crate::sidebar::entries(pr, true, &Default::default())
+            crate::sidebar::files(&pr.files, true, &Default::default())
                 .iter()
                 .filter_map(|e| e.file())
                 .collect()
@@ -615,6 +645,9 @@ pub fn build_folded(
         let mut band = DocRow::divider(header.to_string(), None, Band::Activity(entry.key(index)));
         band.rich = Some(header);
         rows.push(band);
+        if let DiscussionKind::Inline(location) = &entry.kind {
+            recorded_context(&mut rows, location, theme, width);
+        }
         if entry.body.trim().is_empty() {
             rows.push(DocRow::prose(Line::styled(
                 "(No message)",
@@ -630,6 +663,114 @@ pub fn build_folded(
         }
     }
     rows
+}
+fn recorded_context(
+    rows: &mut Vec<DocRow>,
+    location: &InlineLocation,
+    theme: &Theme,
+    width: usize,
+) {
+    let note = |text: &str| {
+        wrap_line(
+            Line::styled(text.to_owned(), Style::default().fg(rgb(theme.muted))),
+            width,
+        )
+    };
+    let Some(patch) = location
+        .diff_hunk
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        rows.extend(note("Recorded diff context unavailable."));
+        return;
+    };
+    // Reject before parsing/allocation; an oversized historical hunk is not
+    // permission to silently substitute the current file's source.
+    if patch.len() > 64 * 1024 || patch.lines().take(4097).count() > 4096 {
+        rows.extend(note("Recorded diff context exceeds preview limits."));
+        return;
+    }
+    let Ok((lines, complete)) = parse_recorded_patch(patch) else {
+        rows.extend(note("Recorded diff context unavailable: malformed hunk."));
+        return;
+    };
+    let source: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.old_line.is_some() || line.new_line.is_some())
+        .collect();
+    if source.is_empty() {
+        rows.extend(note("Recorded diff context unavailable: no source lines."));
+        return;
+    }
+    let target = location.original_line.or(location.line).and_then(|line| {
+        source.iter().position(|(_, r)| match location.side {
+            Some(Side::Left) => r.old_line == Some(line),
+            Some(Side::Right) => r.new_line == Some(line),
+            None => false,
+        })
+    });
+    let center = target.unwrap_or(source.len() - 1);
+    let end = (center + 4).min(source.len());
+    let start = end.saturating_sub(9);
+    rows.extend(note(&format!(
+        "Recorded comment diff · old → new{}{}",
+        if location.line.is_none() {
+            " · current line unavailable"
+        } else {
+            ""
+        },
+        if complete { "" } else { " · partial hunk" },
+    )));
+    if start > 0 {
+        rows.extend(note(&format!("… {start} earlier context lines omitted")));
+    }
+    let mut previous_hunk = None;
+    for (i, (line_index, line)) in source.iter().enumerate().take(end).skip(start) {
+        if let Some((hunk_index, hunk)) = lines[..*line_index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, r)| r.kind == LineKind::Hunk)
+            && previous_hunk != Some(hunk_index)
+        {
+            let mut caption = DocRow::prose(Line::styled(
+                safe_text(&hunk.text),
+                Style::default().fg(rgb(theme.muted)),
+            ));
+            caption.kind = LineKind::Hunk;
+            rows.push(caption);
+            previous_hunk = Some(hunk_index);
+        }
+        let (color, background) = match line.kind {
+            LineKind::Added => (theme.added, theme.added_bg),
+            LineKind::Removed => (theme.removed, theme.removed_bg),
+            _ => (theme.muted, theme.bg),
+        };
+        let label = format!(
+            "{} {:>5} {:>5} ",
+            if target == Some(i) { "▶" } else { " " },
+            line.old_line.map_or_else(String::new, |n| n.to_string()),
+            line.new_line.map_or_else(String::new, |n| n.to_string()),
+        );
+        let mut row = DocRow::prose(Line::from(vec![
+            Span::styled(label, Style::default().fg(rgb(color))),
+            Span::styled(
+                safe_text(&line.text).replace('\t', "    "),
+                Style::default().fg(rgb(theme.fg)).bg(rgb(background)),
+            ),
+        ]));
+        // Diff-colored presentation only: no anchors/cells/file/band.
+        row.kind = line.kind;
+        rows.push(row);
+    }
+    if end < source.len() {
+        rows.extend(note(&format!(
+            "… {} later context lines omitted",
+            source.len() - end
+        )));
+    }
+    rows.extend(note(""));
 }
 /// Color completion changes only presentation. Keep source, layout, prose,
 /// selection and viewport intact instead of rebuilding the whole document.
@@ -655,6 +796,9 @@ pub fn recolor(rows: &mut [DocRow], pr: &PullRequest, syntax: &Syntax) {
         }
     }
 }
+#[cfg(test)]
+#[path = "../tests/unit/document_tables.rs"]
+mod table_tests;
 #[cfg(test)]
 #[path = "../tests/unit/document.rs"]
 mod tests;

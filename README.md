@@ -56,7 +56,7 @@ ght OWNER/REPO --pr 123 --no-local-git
   the original markup. CRLF prose is normalized without enabling terminal controls.
 - Separated activity entries for conversation comments, reviews, and inline
   comments/replies, ordered by posting time. Dates use the machine's local
-  timezone with a numeric UTC offset, on the same header line as the username
+  timezone with its abbreviation (for example PDT/PST), on the same header line as the username
   and available location/ID metadata (horizontal scrolling reveals long headers).
   Review decisions are
   bold and colored; empty review messages still retain their decision.
@@ -77,6 +77,8 @@ ght OWNER/REPO --pr 123 --no-local-git
 - Selectable PR Description and individual Activity destinations, with sidebar
   dividers separating description, changed files and activity. Known activity
   IDs survive refresh; missing destinations return to Activity rather than code.
+  Activity cards group three lines: local date/time, username + event type, and a
+  message preview. Every line of a card selects the same event.
   Uniform bold
   keycap hints, a blank split seam, and a compact preview-friendly theme picker.
 - Foldable diff files and manually toggled **local reviewed** marks with M/N
@@ -392,6 +394,19 @@ Keep archives until you have verified the outcome.
 - Activity shows the three loaded comment/review feeds, not commit/push events,
   resolved-thread state, or aggregate review status. It is not inserted into
   source hunks. No CI status/logs, issues, or reply publishing yet.
+- Inline-comment activity includes a small unified excerpt of GitHub's recorded
+  `diff_hunk`, with old/new line numbers and added/removed coloring. It is not
+  today's file and cannot create new review comments. Partial/outdated, missing,
+  malformed and over-budget context are labeled explicitly; previews show at most
+  nine source lines from recorded hunks within 64 KiB / 4,096-line limits.
+  Timezone labels follow the event's DST state; a zone name is used when its tzdb
+  abbreviation is numeric. Failed local-zone discovery is labeled, with UTC as
+  an explicit fallback rather than guessing an abbreviation.
+- Markdown tables can extend past the prose measure: a bounded 128-column
+  layout preserves short columns and gives the remaining room to long cells.
+  Use `h/l` to read wider tables. Mixed HTML tables reserve readable text widths
+  before distributing remaining space; complex HTML retains the parser's
+  fallback rather than claiming browser/CSS layout parity.
 - No source-aware clipboard, images, remote reviewed marks, or per-PR resume store.
 - `/` searches the loaded PR page, not the draft overview; `Ctrl+f` searches the
   exact head tree.

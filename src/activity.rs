@@ -20,6 +20,95 @@ pub fn sidebar_label(entry: &DiscussionEntry) -> String {
         entry.id.map_or_else(String::new, |id| format!(" #{id}"))
     )
 }
+pub fn date(entry: &DiscussionEntry) -> String {
+    let Some(date) = entry.posted_at else {
+        return "Date unavailable".into();
+    };
+    if let (Ok(zone), Ok(instant)) = (
+        jiff::tz::TimeZone::try_system(),
+        jiff::Timestamp::new(date.timestamp(), date.timestamp_subsec_nanos() as i32),
+    ) {
+        let info = zone.to_offset_info(instant);
+        let name = info.abbreviation();
+        // Some tzdb abbreviations are themselves numeric. Prefer the actual
+        // zone name in that case, rather than disguising an offset as a name.
+        let name = if name.starts_with(['+', '-']) || name.is_empty() {
+            zone.iana_name().unwrap_or("local")
+        } else {
+            name
+        };
+        return format!(
+            "{} {}",
+            instant.to_zoned(zone.clone()).strftime("%Y-%m-%d %H:%M"),
+            label(name)
+        );
+    }
+    format!(
+        "{} UTC · local zone unavailable",
+        date.format("%Y-%m-%d %H:%M")
+    )
+}
+
+/// A bounded one-line teaser; full raw/Markdown text remains in the main view.
+pub fn preview(body: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let raw: String = body.chars().take(2048).collect();
+    let input = safe_text(&raw);
+    let mut text = String::new();
+    let html = pulldown_cmark::Parser::new(&input).any(|e| {
+        matches!(
+            e,
+            pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_)
+        )
+    });
+    if html {
+        let mut markup = String::new();
+        pulldown_cmark::html::push_html(&mut markup, pulldown_cmark::Parser::new(&input));
+        if let Ok(lines) = html2text::config::rich()
+            .min_wrap_width(1)
+            .lines_from_read(markup.as_bytes(), 256)
+        {
+            for line in lines {
+                for fragment in line.tagged_strings() {
+                    text.push_str(&fragment.s);
+                }
+                text.push(' ');
+                if text.len() >= 512 {
+                    break;
+                }
+            }
+        }
+    } else {
+        for event in pulldown_cmark::Parser::new(&input) {
+            use pulldown_cmark::Event;
+            match event {
+                Event::Text(s) | Event::Code(s) => text.push_str(&s),
+                Event::SoftBreak | Event::HardBreak | Event::End(_) => text.push(' '),
+                _ => {}
+            }
+            if text.len() >= 512 {
+                break;
+            }
+        }
+    }
+    let text = safe_text(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        if body.trim().is_empty() {
+            "(No message)".into()
+        } else {
+            "(Open to read message)".into()
+        }
+    } else {
+        let mut preview: String = text.graphemes(true).take(256).collect();
+        if preview.len() < text.len() || raw.len() < body.len() {
+            preview.push('…');
+        }
+        preview
+    }
+}
 pub fn appearance(entry: &DiscussionEntry, theme: &Theme) -> (&'static str, [u8; 3]) {
     match &entry.kind {
         DiscussionKind::Conversation => ("COMMENT", theme.accent),
@@ -43,14 +132,7 @@ pub fn appearance(entry: &DiscussionEntry, theme: &Theme) -> (&'static str, [u8;
     }
 }
 pub fn metadata(entry: &DiscussionEntry) -> String {
-    let mut text = entry.posted_at.map_or_else(
-        || "Date unavailable".into(),
-        |date| {
-            date.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M %:z")
-                .to_string()
-        },
-    );
+    let mut text = date(entry);
     if let Some(id) = entry.id {
         text.push_str(&format!(" · #{id}"));
     }

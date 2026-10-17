@@ -404,6 +404,7 @@ fn parse_activity(value: &Value, feed: &str) -> DiscussionEntry {
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0),
             in_reply_to: value["in_reply_to_id"].as_u64().filter(|&id| id > 0),
+            diff_hunk: value["diff_hunk"].as_str().map(str::to_owned),
         }),
         _ => DiscussionKind::Conversation,
     };

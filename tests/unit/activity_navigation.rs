@@ -78,7 +78,9 @@ fn click(app: &mut App, g: Geometry, index: usize) {
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: g.sidebar.x + 3,
-                row: g.sidebar.y + (index - g.sidebar_start) as u16,
+                row: g.sidebar.y
+                    + (crate::sidebar::row_range(&app.sidebar_entries, index).start
+                        - g.sidebar_start) as u16,
                 modifiers: KeyModifiers::NONE,
             }
         )
@@ -245,18 +247,31 @@ fn visible_sidebar_activity_stays_visible_when_tree_rows_change() {
     let key = ActivityKey::Remote(ActivitySource::Conversation, 1);
     select_activity(&mut app, key);
     draw_app(&mut t, &mut app);
-    assert!(app.sidebar_view.contains(app.sidebar_cursor));
+    assert!(crate::sidebar::visible(
+        &app.sidebar_entries,
+        app.sidebar_cursor,
+        app.sidebar_view
+    ));
     press(&mut app, KeyCode::Char('f'));
     let g = draw_app(&mut t, &mut app);
     assert_activity(&app, key);
-    assert!(app.sidebar_view.contains(app.sidebar_cursor));
-    let y = g.sidebar.y + (app.sidebar_cursor - g.sidebar_start) as u16;
+    assert!(crate::sidebar::visible(
+        &app.sidebar_entries,
+        app.sidebar_cursor,
+        app.sidebar_view
+    ));
+    let row = crate::sidebar::row_range(&app.sidebar_entries, app.sidebar_cursor).start;
+    let y = g.sidebar.y + (row - g.sidebar_start) as u16;
     assert_eq!(t.backend().buffer()[(g.sidebar.x, y)].symbol(), "▌");
-    assert!(text(&t, Rect::new(g.sidebar.x, y, g.sidebar.width, 1)).contains("@person-1"));
+    assert!(text(&t, Rect::new(g.sidebar.x, y + 1, g.sidebar.width, 1)).contains("@person-1"));
     // Rebuild must not recenter an intentionally scrolled-away selection.
-    app.sidebar_view.top = app.sidebar_cursor + 10;
+    app.sidebar_view.top = row + 10;
     let top = app.sidebar_view.top;
-    assert!(!app.sidebar_view.contains(app.sidebar_cursor));
+    assert!(!crate::sidebar::visible(
+        &app.sidebar_entries,
+        app.sidebar_cursor,
+        app.sidebar_view
+    ));
     app.rebuild_sidebar();
     draw_app(&mut t, &mut app);
     assert_eq!(app.sidebar_view.top, top);
@@ -455,23 +470,35 @@ fn git_status_precedes_bottom_shortcuts_and_save_state() {
 fn timestamps_use_process_local_timezone_with_dst_and_date_rollover() {
     if let Ok(zone) = std::env::var("GHT_TIMEZONE_CHILD") {
         let expected = match zone.as_str() {
-            "America/Los_Angeles" => [
-                "2026-10-15 02:12 -07:00",
-                "2026-01-14 17:30 -08:00",
-                "2026-11-01 01:30 -07:00",
-                "2026-11-01 01:30 -08:00",
+            "America/Los_Angeles" | "PST8PDT,M3.2.0,M11.1.0" => [
+                "2026-10-15 02:12 PDT",
+                "2026-01-14 17:30 PST",
+                "2026-11-01 01:30 PDT",
+                "2026-11-01 01:30 PST",
             ],
             "Asia/Kolkata" => [
-                "2026-10-15 14:42 +05:30",
-                "2026-01-15 07:00 +05:30",
-                "2026-11-01 14:00 +05:30",
-                "2026-11-01 15:00 +05:30",
+                "2026-10-15 14:42 IST",
+                "2026-01-15 07:00 IST",
+                "2026-11-01 14:00 IST",
+                "2026-11-01 15:00 IST",
+            ],
+            "Pacific/Honolulu" => [
+                "2026-10-14 23:12 HST",
+                "2026-01-14 15:30 HST",
+                "2026-10-31 22:30 HST",
+                "2026-10-31 23:30 HST",
+            ],
+            "Etc/GMT+8" => [
+                "2026-10-15 01:12 Etc/GMT+8",
+                "2026-01-14 17:30 Etc/GMT+8",
+                "2026-11-01 00:30 Etc/GMT+8",
+                "2026-11-01 01:30 Etc/GMT+8",
             ],
             _ => [
-                "2026-10-15 09:12 +00:00",
-                "2026-01-15 01:30 +00:00",
-                "2026-11-01 08:30 +00:00",
-                "2026-11-01 09:30 +00:00",
+                "2026-10-15 09:12 UTC",
+                "2026-01-15 01:30 UTC",
+                "2026-11-01 08:30 UTC",
+                "2026-11-01 09:30 UTC",
             ],
         };
         for (time, expected) in [
@@ -491,7 +518,14 @@ fn timestamps_use_process_local_timezone_with_dst_and_date_rollover() {
         }
         return;
     }
-    for zone in ["UTC", "America/Los_Angeles", "Asia/Kolkata"] {
+    for zone in [
+        "UTC",
+        "America/Los_Angeles",
+        "Asia/Kolkata",
+        "Pacific/Honolulu",
+        "PST8PDT,M3.2.0,M11.1.0",
+        "Etc/GMT+8",
+    ] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ui::activity_navigation_tests::timestamps_use_process_local_timezone_with_dst_and_date_rollover", "--nocapture"])
             .env("TZ",zone).env("GHT_TIMEZONE_CHILD",zone).output().unwrap();

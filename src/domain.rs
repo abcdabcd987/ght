@@ -367,6 +367,9 @@ pub struct InlineLocation {
     pub side: Option<Side>,
     pub original_line: Option<u32>,
     pub in_reply_to: Option<u64>,
+    /// Recorded GitHub comment context, never canonical review source.
+    #[serde(default)]
+    pub diff_hunk: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub enum DiscussionKind {
@@ -505,6 +508,16 @@ impl ReviewRequest {
 
 /// Parse GitHub's per-file unified patch, preserving source coordinates.
 pub fn parse_patch(patch: &str) -> anyhow::Result<Vec<DiffLine>> {
+    parse_patch_lines(patch, true).map(|(lines, _)| lines)
+}
+
+/// GitHub's recorded comment hunk may end early. This read-only parser shares
+/// syntax/coordinate validation, but reports final incompleteness explicitly.
+/// Canonical patch parsing above still rejects incomplete content.
+pub(crate) fn parse_recorded_patch(patch: &str) -> anyhow::Result<(Vec<DiffLine>, bool)> {
+    parse_patch_lines(patch, false)
+}
+fn parse_patch_lines(patch: &str, require_complete: bool) -> anyhow::Result<(Vec<DiffLine>, bool)> {
     let mut result = Vec::new();
     let (mut old, mut new, mut old_left, mut new_left) = (0u32, 0u32, 0u32, 0u32);
     let mut hunk = false;
@@ -574,8 +587,9 @@ pub fn parse_patch(patch: &str) -> anyhow::Result<Vec<DiffLine>> {
             text: text.into(),
         });
     }
-    anyhow::ensure!(old_left == 0 && new_left == 0, "incomplete final hunk");
-    Ok(result)
+    let complete = old_left == 0 && new_left == 0;
+    anyhow::ensure!(!require_complete || complete, "incomplete final hunk");
+    Ok((result, complete))
 }
 
 /// No anchor exists for hunk headers, metadata, or missing content.

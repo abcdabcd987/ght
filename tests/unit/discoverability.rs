@@ -269,7 +269,9 @@ fn per_file_source_traversal_and_search_leave_section_selection() {
         );
         press(&mut app, section);
         press(&mut app, '/');
-        app.paste("expires_at");
+        // Search unique canonical source, not the recorded inline-comment
+        // excerpt that legitimately also contains expires_at.
+        app.paste("pub fn len");
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.current_anchor().is_some());
         assert_eq!(

@@ -529,7 +529,7 @@ impl App {
                 .position(|e| e.file() == Some(file))
             {
                 self.sidebar_cursor = i;
-                self.sidebar_view.reveal(i, self.sidebar_entries.len());
+                sidebar::reveal(&self.sidebar_entries, i, &mut self.sidebar_view);
             }
             let unfolded = self.folded.remove(anchor.path());
             if unfolded || (changed_file && !self.prefs.all_files) {
@@ -987,7 +987,7 @@ impl App {
             let len = if self.focus == Focus::Drafts {
                 1 + self.draft.as_ref().map_or(0, |d| d.comments.len())
             } else {
-                self.sidebar_entries.len()
+                sidebar::row_count(&self.sidebar_entries)
             };
             if self.focus == Focus::Drafts {
                 self.draft_view.scroll(amount, len)
@@ -1001,7 +1001,7 @@ impl App {
             .pr
             .as_ref()
             .map(|pr| {
-                sidebar::entries(pr, self.prefs.tree, &Default::default())
+                sidebar::files(&pr.files, self.prefs.tree, &Default::default())
                     .into_iter()
                     .filter_map(|entry| entry.file())
                     .collect()
@@ -1035,8 +1035,11 @@ impl App {
             .iter()
             .position(|e| e.file() == Some(self.file))
             .unwrap_or(0);
-        self.sidebar_view
-            .reveal(self.sidebar_cursor, self.sidebar_entries.len());
+        sidebar::reveal(
+            &self.sidebar_entries,
+            self.sidebar_cursor,
+            &mut self.sidebar_view,
+        );
         self.jump_diff();
     }
     fn restore_anchor(&mut self, anchor: Option<LineAnchor>) {
@@ -1067,7 +1070,11 @@ impl App {
         self.save_preferences()
     }
     pub fn rebuild_sidebar(&mut self) {
-        let selection_visible = self.sidebar_view.contains(self.sidebar_cursor);
+        let selection_visible = sidebar::visible(
+            &self.sidebar_entries,
+            self.sidebar_cursor,
+            self.sidebar_view,
+        );
         let target = self
             .sidebar_entries
             .get(self.sidebar_cursor)
@@ -1098,8 +1105,11 @@ impl App {
             })
             .unwrap_or(0);
         if selection_visible {
-            self.sidebar_view
-                .reveal(self.sidebar_cursor, self.sidebar_entries.len());
+            sidebar::reveal(
+                &self.sidebar_entries,
+                self.sidebar_cursor,
+                &mut self.sidebar_view,
+            );
         }
     }
     /// Returns false for separators/unpainted rows; callers must not activate
@@ -1113,8 +1123,11 @@ impl App {
             return false;
         }
         self.sidebar_cursor = index;
-        self.sidebar_view
-            .reveal(self.sidebar_cursor, self.sidebar_entries.len());
+        sidebar::reveal(
+            &self.sidebar_entries,
+            self.sidebar_cursor,
+            &mut self.sidebar_view,
+        );
         if let Some(key) = self.sidebar_entries[index].activity() {
             self.jump_activity(key);
             self.focus = Focus::Files;
@@ -1237,7 +1250,7 @@ impl App {
                 .position(|e| e.activity() == Some(key))
             {
                 self.sidebar_cursor = index;
-                self.sidebar_view.reveal(index, self.sidebar_entries.len());
+                sidebar::reveal(&self.sidebar_entries, index, &mut self.sidebar_view);
             }
         }
     }
@@ -1259,7 +1272,7 @@ impl App {
                 .position(|e| e.section() == Some(section))
             {
                 self.sidebar_cursor = index;
-                self.sidebar_view.reveal(index, self.sidebar_entries.len());
+                sidebar::reveal(&self.sidebar_entries, index, &mut self.sidebar_view);
             }
         }
     }
@@ -1359,7 +1372,7 @@ impl App {
             .position(|e| e.file() == Some(self.file))
         {
             self.sidebar_cursor = index;
-            self.sidebar_view.reveal(index, self.sidebar_entries.len());
+            sidebar::reveal(&self.sidebar_entries, index, &mut self.sidebar_view);
         }
         self.cursor = self
             .rows

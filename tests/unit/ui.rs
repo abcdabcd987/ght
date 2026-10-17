@@ -442,6 +442,8 @@ fn resizing_wraps_prose_but_keeps_source_anchor() {
         app.rows
             .iter()
             .filter(|r| r.anchor.is_none() && r.kind == LineKind::Meta && !r.is_divider())
+            // Authored demo table rows intentionally exceed prose width.
+            .filter(|r| !r.text.starts_with(['┌', '│', '├', '└']))
             .all(|r| r.text.chars().count() <= geometry.content.width as usize)
     );
 }

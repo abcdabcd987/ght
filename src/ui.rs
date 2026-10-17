@@ -1331,7 +1331,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
     let len = if drafts {
         draft_lines.len()
     } else {
-        app.sidebar_entries.len()
+        crate::sidebar::row_count(&app.sidebar_entries)
     };
     let view = if drafts {
         &mut app.draft_view
@@ -1368,10 +1368,14 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
             .iter()
             .filter(|e| e.file().is_some() || e.directory().is_some() || e.activity().is_some())
             .map(|e| {
-                (unicode_width::UnicodeWidthStr::width(e.label.as_str())
+                (e.lines()
+                    .iter()
+                    .map(|line| unicode_width::UnicodeWidthStr::width(line.as_str()))
+                    .max()
+                    .unwrap_or(0)
                     + unicode_width::UnicodeWidthStr::width(sidebar_prefix(app, e)))
                 .saturating_sub(if e.activity().is_some() {
-                    area.width as usize - 4
+                    area.width.saturating_sub(6) as usize
                 } else {
                     path_width.saturating_sub(2)
                 })
@@ -1380,16 +1384,42 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
             .unwrap_or(0)
     };
     app.sidebar_horizontal = app.sidebar_horizontal.min(app.sidebar_horizontal_limit);
-    for i in top..len.min(top + area.height as usize / row_height) {
-        let y = area.y + ((i - top) * row_height) as u16;
+    let visible: Vec<_> = if drafts {
+        (top..len.min(top + area.height as usize / row_height))
+            .map(|i| (i, (i - top) * row_height, 0, row_height))
+            .collect()
+    } else {
+        let mut start = 0;
+        app.sidebar_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let end = start + entry.height();
+                let first = start.max(top);
+                let last = end.min(top + area.height as usize);
+                let visible = (first < last).then_some((
+                    i,
+                    first.saturating_sub(top),
+                    first.saturating_sub(start),
+                    last.saturating_sub(start),
+                ));
+                start = end;
+                visible
+            })
+            .collect()
+    };
+    for (i, screen_row, first_line, end_line) in visible {
+        let y = area.y + screen_row as u16;
         let base = Style::default().fg(rgb(theme.fg)).bg(rgb(if i == selected {
             theme.active_panel()
+        } else if !drafts && app.sidebar_entries[i].activity().is_some() {
+            crate::theme::blend(theme.panel, theme.fg, 4)
         } else {
             theme.panel
         }));
         frame.render_widget(
             Block::default().style(base),
-            Rect::new(area.x, y, area.width, row_height as u16),
+            Rect::new(area.x, y, area.width, (end_line - first_line) as u16),
         );
         if i == selected {
             frame.render_widget(
@@ -1418,10 +1448,10 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
         } else {
             let entry = &app.sidebar_entries[i];
             if !entry.selectable() {
-                let rule = Line::raw(if entry.label.is_empty() {
+                let rule = Line::raw(if entry.label().is_empty() {
                     "─".repeat(area.width as usize)
                 } else {
-                    format!("─ {} {}", entry.label, "─".repeat(area.width as usize))
+                    format!("─ {} {}", entry.label(), "─".repeat(area.width as usize))
                 });
                 frame.render_widget(
                     Paragraph::new(rule).style(base.fg(rgb(theme.separator()))),
@@ -1441,16 +1471,38 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                             .map(|(_, event)| crate::activity::appearance(event, theme).1)
                     })
                     .unwrap_or(theme.muted);
-                frame.render_widget(
-                    Paragraph::new(viewport::window(
-                        &Line::raw(&entry.label),
-                        app.sidebar_horizontal,
-                        area.width.saturating_sub(2) as usize,
-                        base,
-                    ))
-                    .style(base.fg(rgb(color))),
-                    Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1),
-                );
+                for line_index in first_line..end_line {
+                    let y = y + (line_index - first_line) as u16;
+                    let rail = ["╭", "│", "╰"][line_index];
+                    let cue = base.fg(rgb(if i == selected {
+                        theme.accent
+                    } else {
+                        theme.separator()
+                    }));
+                    frame.render_widget(
+                        Paragraph::new(if i == selected { "▌" } else { " " }).style(cue),
+                        Rect::new(area.x, y, 1, 1),
+                    );
+                    frame.render_widget(
+                        Paragraph::new(rail).style(cue),
+                        Rect::new(area.x + 1, y, 1, 1),
+                    );
+                    let style = match line_index {
+                        0 => base.fg(rgb(theme.muted)),
+                        1 => base.fg(rgb(color)).add_modifier(Modifier::BOLD),
+                        _ => base,
+                    };
+                    frame.render_widget(
+                        Paragraph::new(viewport::window(
+                            &Line::raw(&entry.lines()[line_index]),
+                            app.sidebar_horizontal,
+                            area.width.saturating_sub(4) as usize,
+                            style,
+                        ))
+                        .style(style),
+                        Rect::new(area.x + 3, y, area.width.saturating_sub(4), 1),
+                    );
+                }
                 continue;
             }
             if let Some(section) = entry.section() {
@@ -1467,7 +1519,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                 let label_width = area.width.saturating_sub(cap.width() as u16 + 3);
                 frame.render_widget(
                     Paragraph::new(viewport::window(
-                        &Line::raw(&entry.label),
+                        &Line::raw(entry.label()),
                         0,
                         label_width as usize,
                         base,
@@ -1485,7 +1537,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
             let label = Line::raw(format!(
                 "{}{}",
                 sidebar_prefix(app, entry),
-                safe_text(&entry.label)
+                safe_text(entry.label())
             ));
             frame.render_widget(
                 Paragraph::new(viewport::window(
@@ -2091,7 +2143,13 @@ pub fn mouse(
         && mouse.kind == MouseEventKind::Down(MouseButton::Left)
         && app
             .sidebar_entries
-            .get(geometry.sidebar_start + (mouse.row - geometry.sidebar.y) as usize)
+            .get(
+                crate::sidebar::entry_at_row(
+                    &app.sidebar_entries,
+                    geometry.sidebar_start + (mouse.row - geometry.sidebar.y) as usize,
+                )
+                .unwrap_or(usize::MAX),
+            )
             .is_none_or(|entry| !entry.selectable())
     {
         return None;
@@ -2153,8 +2211,11 @@ pub fn mouse(
                     app.selected_draft = index;
                     app.draft_preview_scroll = 0;
                 } else {
-                    let index = geometry.sidebar_start + row;
-                    if app.select_sidebar(index) {
+                    if let Some(index) = crate::sidebar::entry_at_row(
+                        &app.sidebar_entries,
+                        geometry.sidebar_start + row,
+                    ) && app.select_sidebar(index)
+                    {
                         app.toggle_directory();
                     }
                 }
@@ -2183,6 +2244,9 @@ pub fn mouse(
     None
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/activity_cards.rs"]
+mod activity_cards_tests;
 #[cfg(test)]
 #[path = "../tests/unit/activity_navigation.rs"]
 mod activity_navigation_tests;

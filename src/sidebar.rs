@@ -12,10 +12,30 @@ pub enum Target {
 }
 #[derive(Clone, Debug)]
 pub struct Entry {
-    pub label: String,
+    pub content: Content,
     pub target: Target,
 }
+#[derive(Clone, Debug)]
+pub enum Content {
+    Label(String),
+    Activity([String; 3]),
+}
 impl Entry {
+    pub fn label(&self) -> &str {
+        match &self.content {
+            Content::Label(s) => s,
+            Content::Activity(lines) => &lines[1],
+        }
+    }
+    pub fn lines(&self) -> &[String] {
+        match &self.content {
+            Content::Label(s) => std::slice::from_ref(s),
+            Content::Activity(lines) => lines,
+        }
+    }
+    pub fn height(&self) -> usize {
+        self.lines().len()
+    }
     pub fn file(&self) -> Option<usize> {
         match self.target {
             Target::File(i) => Some(i),
@@ -44,30 +64,48 @@ impl Entry {
         self.target != Target::Divider
     }
 }
+pub fn row_count(entries: &[Entry]) -> usize {
+    entries.iter().map(Entry::height).sum()
+}
+pub fn row_range(entries: &[Entry], index: usize) -> std::ops::Range<usize> {
+    let start = entries.iter().take(index).map(Entry::height).sum();
+    start..start + entries.get(index).map_or(0, Entry::height)
+}
+pub fn entry_at_row(entries: &[Entry], row: usize) -> Option<usize> {
+    let mut start = 0;
+    entries.iter().position(|entry| {
+        start += entry.height();
+        row < start
+    })
+}
+pub fn visible(entries: &[Entry], index: usize, view: crate::viewport::Scroll) -> bool {
+    let range = row_range(entries, index);
+    view.height == 0 || (range.start < view.top.saturating_add(view.height) && range.end > view.top)
+}
+pub fn reveal(entries: &[Entry], index: usize, view: &mut crate::viewport::Scroll) {
+    let range = row_range(entries, index);
+    let len = row_count(entries);
+    if range.is_empty() {
+        return;
+    }
+    view.reveal(range.end - 1, len);
+    view.reveal(range.start, len);
+}
 #[derive(Default)]
 struct Node {
     file: Option<usize>,
     children: BTreeMap<String, Node>,
 }
-pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Vec<Entry> {
-    let mut out = vec![
-        Entry {
-            label: "PR Description".into(),
-            target: Target::Section(Section::Description),
-        },
-        Entry {
-            label: "Changed files".into(),
-            target: Target::Divider,
-        },
-    ];
+pub fn files(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) -> Vec<Entry> {
+    let mut out = Vec::new();
     if !tree {
-        out.extend(pr.files.iter().enumerate().map(|(i, f)| Entry {
-            label: f.path.clone(),
+        out.extend(files.iter().enumerate().map(|(i, f)| Entry {
+            content: Content::Label(f.path.clone()),
             target: Target::File(i),
         }));
     } else {
         let mut root = Node::default();
-        for (i, file) in pr.files.iter().enumerate() {
+        for (i, file) in files.iter().enumerate() {
             let mut node = &mut root;
             for part in file.path.split('/') {
                 node = node.children.entry(part.into()).or_default();
@@ -89,7 +127,7 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
                 };
                 if !child.children.is_empty() {
                     out.push(Entry {
-                        label: format!(
+                        content: Content::Label(format!(
                             "{}{} {name}/",
                             "  ".repeat(depth),
                             if collapsed.contains(&path) {
@@ -97,7 +135,7 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
                             } else {
                                 "▾"
                             }
-                        ),
+                        )),
                         target: Target::Directory(path.clone()),
                     });
                     if !collapsed.contains(&path) {
@@ -106,7 +144,7 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
                 }
                 if let Some(file) = child.file {
                     out.push(Entry {
-                        label: format!("{}  {name}", "  ".repeat(depth)),
+                        content: Content::Label(format!("{}  {name}", "  ".repeat(depth))),
                         target: Target::File(file),
                     });
                 }
@@ -114,17 +152,35 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
         }
         visit(&root, "", 0, collapsed, &mut out);
     }
+    out
+}
+pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Vec<Entry> {
+    let mut out = vec![
+        Entry {
+            content: Content::Label("PR Description".into()),
+            target: Target::Section(Section::Description),
+        },
+        Entry {
+            content: Content::Label("Changed files".into()),
+            target: Target::Divider,
+        },
+    ];
+    out.extend(files(&pr.files, tree, collapsed));
     out.push(Entry {
-        label: String::new(),
+        content: Content::Label(String::new()),
         target: Target::Divider,
     });
     out.push(Entry {
-        label: "Activity".into(),
+        content: Content::Label("Activity".into()),
         target: Target::Section(Section::Discussion),
     });
     for (index, entry) in pr.discussion.iter().enumerate() {
         out.push(Entry {
-            label: crate::activity::sidebar_label(entry),
+            content: Content::Activity([
+                crate::activity::date(entry),
+                crate::activity::sidebar_label(entry),
+                crate::activity::preview(&entry.body),
+            ]),
             target: Target::Activity(entry.key(index)),
         });
     }
