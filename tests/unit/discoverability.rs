@@ -165,7 +165,7 @@ fn keycaps_are_consistent_but_source_and_remote_error_backticks_are_literal() {
     let g = render(&mut t, &mut app);
     let screen = text(&t, Rect::new(0, 0, 120, 30));
     assert!(screen.contains("Unified") && screen.contains("Split"));
-    assert!(screen.contains("PR Description") && screen.contains("Discussion"));
+    assert!(screen.contains("PR Description") && screen.contains("Activity"));
     assert!(screen.contains("path `p` with literal `Ctrl+s`"));
     let cap = key(app.theme(), "p").style;
     let sidebar_p = &t.backend().buffer()[(g.sidebar.right() - 3, g.sidebar.y)];

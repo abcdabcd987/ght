@@ -26,6 +26,7 @@ unicode-width = "0.2"
 similar = { version = "3.2", features = ["unicode"] }
 pulldown-cmark = "0.13"
 html2text = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

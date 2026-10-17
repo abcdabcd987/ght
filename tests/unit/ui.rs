@@ -624,7 +624,10 @@ fn dividers_fill_the_view_separate_files_and_never_acquire_source_anchors() {
         .filter(|(_, r)| r.is_divider())
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(dividers.len(), 5); // description, changes, two files, discussion
+    assert_eq!(
+        dividers.len(),
+        5 + app.pr.as_ref().unwrap().discussion.len()
+    );
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     for index in dividers {
         let row = &app.rows[index];

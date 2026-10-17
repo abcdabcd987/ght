@@ -139,6 +139,7 @@ impl ReadDocument {
             base_sha: original.base_sha.clone(),
             files: document.files,
             discussion: Vec::new(),
+            discussion_state: crate::domain::DiscussionState::Complete,
             warnings: Vec::new(),
         };
         // Source-index caches cannot cross context size, file or snapshot changes.

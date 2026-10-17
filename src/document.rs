@@ -31,6 +31,7 @@ pub enum Band {
     File,
     Hunk,
     Gap { old: u32, new: u32 },
+    Activity(ActivitySource, Option<u64>),
 }
 pub struct DocRow {
     pub text: String,
@@ -66,7 +67,10 @@ impl DocRow {
         row
     }
     pub fn is_divider(&self) -> bool {
-        matches!(self.band, Some(Band::Section(_) | Band::File))
+        matches!(
+            self.band,
+            Some(Band::Section(_) | Band::File | Band::Activity(..))
+        )
     }
     pub fn unified_gutter(&self) -> String {
         let old = self
@@ -561,16 +565,124 @@ pub fn build_folded(
         prose(&mut rows, "No changed files loaded yet.", width);
     }
     rows.push(DocRow::divider(
-        "DISCUSSION (conversation, reviews, inline; not chronological)".into(),
+        "ACTIVITY · comments, reviews & inline discussion".into(),
         None,
         Band::Section(Section::Discussion),
     ));
-    for entry in &pr.discussion {
+    prose(
+        &mut rows,
+        match pr.discussion_state {
+            DiscussionState::Loading => "Loading activity… Available entries appear below.",
+            DiscussionState::Partial => "PARTIAL activity · some feeds are unavailable or limited.",
+            DiscussionState::Complete => {
+                "Posted-time order · undated last · not the complete GitHub event timeline."
+            }
+        },
+        width,
+    );
+    for warning in pr.warnings.iter().filter(|w| w.contains("discussion")) {
+        prose(&mut rows, &format!("! {warning}"), width);
+    }
+    if pr.discussion.is_empty() && pr.discussion_state == DiscussionState::Complete {
         prose(
             &mut rows,
-            &format!("\n@{} · {}", entry.author, entry.kind),
+            "No comments or reviews in the available feeds.",
             width,
         );
+    }
+    for entry in &pr.discussion {
+        rows.push(DocRow::prose(Line::raw("")));
+        let (label, color) = match &entry.kind {
+            DiscussionKind::Conversation => ("COMMENT", theme.accent),
+            DiscussionKind::Inline(location) => (
+                if location.in_reply_to.is_some() {
+                    "INLINE REPLY"
+                } else {
+                    "INLINE COMMENT"
+                },
+                theme.accent,
+            ),
+            DiscussionKind::Review(state) => (
+                state.label(),
+                match state {
+                    PublishedReviewState::Approved => theme.added,
+                    PublishedReviewState::ChangesRequested => theme.removed,
+                    PublishedReviewState::Commented => theme.accent,
+                    _ => theme.muted,
+                },
+            ),
+        };
+        let header = Line::from(vec![
+            Span::styled(
+                format!("{label}  "),
+                Style::default().fg(rgb(color)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("@{}", safe_text(&entry.author)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        let mut band = DocRow::divider(
+            header.to_string(),
+            None,
+            Band::Activity(entry.kind.source(), entry.id),
+        );
+        band.rich = Some(header);
+        rows.push(band);
+        let date = entry.posted_at.map_or_else(
+            || "Date unavailable".into(),
+            |d| d.format("%Y-%m-%d %H:%M UTC").to_string(),
+        );
+        let identity = entry.id.map_or_else(String::new, |id| format!(" · #{id}"));
+        for row in wrap_line(
+            Line::styled(
+                format!("{date}{identity}"),
+                Style::default().fg(rgb(theme.muted)),
+            ),
+            width,
+        ) {
+            rows.push(row);
+        }
+        if let DiscussionKind::Inline(location) = &entry.kind {
+            let line = location.line.map_or_else(
+                || {
+                    format!(
+                        "Outdated / current line unavailable{}",
+                        location
+                            .original_line
+                            .map_or_else(String::new, |n| format!(" · originally line {n}"))
+                    )
+                },
+                |n| match location.side {
+                    Some(Side::Left) => format!("L{n}"),
+                    Some(Side::Right) => format!("R{n}"),
+                    None => format!("Line {n} · side unavailable"),
+                },
+            );
+            prose(
+                &mut rows,
+                &format!(
+                    "{line} · {}",
+                    location.path.as_deref().unwrap_or("Path unavailable")
+                ),
+                width,
+            );
+            if let Some(parent) = location.in_reply_to {
+                prose(
+                    &mut rows,
+                    &format!("Reply to inline comment #{parent}"),
+                    width,
+                );
+            }
+        }
+        if entry.body.trim().is_empty() {
+            rows.push(DocRow::prose(Line::styled(
+                "(No message)",
+                Style::default()
+                    .fg(rgb(theme.muted))
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        }
         if prefs.markdown {
             markdown(&mut rows, &entry.body, width, theme);
         } else {

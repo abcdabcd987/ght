@@ -412,7 +412,8 @@ fn late_discussion_preserves_unsaved_editor_and_source_cursor() {
             entries: vec![DiscussionEntry {
                 author: "reviewer".into(),
                 body: "arrived".into(),
-                kind: "review".into(),
+                kind: DiscussionKind::Review(PublishedReviewState::Commented),
+                ..Default::default()
             }],
             warnings: vec!["some feed failed".into()],
         })),

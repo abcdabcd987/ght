@@ -88,6 +88,47 @@ fn main() -> anyhow::Result<()> {
             );
             app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         }
+        for (surface, key) in [
+            ("Help", '?'),
+            ("overall composer", 'r'),
+            ("draft overview", 'D'),
+            ("exact review preview", 's'),
+        ] {
+            app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            if key == 'r' {
+                app.paste("Check the expiration boundary.\nKeep this overall review message.");
+            }
+            anyhow::ensure!(
+                match key {
+                    '?' => app.help,
+                    'r' => app.editor.is_some(),
+                    'D' => app.focus == ght::app::Focus::Drafts,
+                    's' => app.review_dialog.is_some(),
+                    _ => false,
+                },
+                "benchmark surface {surface} did not open"
+            );
+            terminal.draw(|f| {
+                ui::draw(f, &mut app);
+            })?;
+            let mut micros = Vec::new();
+            for _ in 0..1000 {
+                let start = Instant::now();
+                terminal.draw(|f| {
+                    ui::draw(f, &mut app);
+                })?;
+                micros.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            micros.sort_by(f64::total_cmp);
+            println!(
+                "120x36 TestBackend, {theme}, {surface}, demo-only 1000 draw frames (no save/network): p50={:.1}us p95={:.1}us p99={:.1}us",
+                micros[500], micros[950], micros[990]
+            );
+            if key != 'D' {
+                app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
+        }
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     }
     Ok(())
 }

@@ -54,7 +54,11 @@ ght OWNER/REPO --pr 123 --no-local-git
   expanded details/summary) uses an inert HTML parser. No CSS/JavaScript, image
   downloads or browser layout. Fenced/inline code stays literal; raw mode retains
   the original markup. CRLF prose is normalized without enabling terminal controls.
-- Conversation comments, reviews, and inline comments, grouped by category.
+- Separated activity entries for conversation comments, reviews, and inline
+  comments/replies, ordered by posting time with UTC dates. Review decisions are
+  bold and colored; empty review messages still retain their decision.
+  Undated entries are last, and failed/limited feeds remain visibly partial.
+  This is not the complete GitHub event timeline or a resolved-thread view.
 - Unified or side-by-side patches, source line numbers, full-width line cursor,
   syntax highlighting, and selected-file or continuous all-files reading.
 - Persistent PR state/title/branch comparison and aggregate totals; compact menus
@@ -67,7 +71,7 @@ ght OWNER/REPO --pr 123 --no-local-git
   Unicode-aware clipping, and fixed source gutters.
 - Tree/flat file sidebar with status letters, aligned counts, collapsible folders
   and keyboard/drag resizing. Fresh profiles start wider; saved widths are retained.
-- Selectable PR Description and grouped Discussion destinations, uniform bold
+- Selectable PR Description and Activity destinations, uniform bold
   keycap hints, a blank split seam, and a compact preview-friendly theme picker.
 - Foldable diff files and manually toggled **local reviewed** marks with M/N
   progress. Marks persist per profile/repository/PR and exact base/head; changed
@@ -81,6 +85,10 @@ ght OWNER/REPO --pr 123 --no-local-git
 - Source-anchored inline-comment composers below the selected line, with
   independent multiline drafts, autosave, explicit staging and restart recovery.
   Overall review messages use a separate composer.
+- A staged-review overview separates the always-included overall message,
+  staged inline comments, excluded unstaged drafts, and blocked/old drafts.
+  Compact raised dialogs preserve the safety footer; paged Help uses aligned
+  key/action rows instead of a wall of shortcuts.
 - Comment, approve, or request changes with a preview and explicit `y`
   confirmation. Only the overall message and staged inline comments are sent.
 - Account/base/head rechecks, durable send intent, and conservative handling of
@@ -99,7 +107,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `Tab` / `Shift+Tab` | Switch directly between files and diff; from drafts, return to diff |
 | `PgUp` / `PgDn`, `g` / `G` | Page; first/last |
 | `d` | Jump to selected file's diff |
-| `p` / `P` | Jump to PR Description / grouped Discussion (also selectable in sidebar) |
+| `p` / `P` | Jump to PR Description / Activity (also selectable in sidebar) |
 | `J` / `K` | Next / previous file; align its header at the top and reveal its tree entry |
 | `F` | Fold/unfold selected file's diff, independently of sidebar folder folding |
 | `V` | Toggle selected file's local reviewed marker; atomic save before changing progress |
@@ -114,7 +122,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `Enter` / `Space` on folder | Collapse / expand |
 | `[` / `]`; drag divider | Shrink / grow sidebar |
 | `t` | Theme picker: `j`/`k` preview, `Enter` save, `Esc` cancel |
-| `/`, `n` / `N` | Search the displayed document (all files when enabled); next/previous match |
+| `/`, `n` / `N` | Search the loaded PR page (all files when enabled, not draft text); next/previous match |
 | `o` / `O` | Local comparison with 30 context lines; again for full-file context; again or Esc returns |
 | `Ctrl+f` | Literal repository search at the exact PR head, including unchanged files; Enter opens a hit |
 | `Esc` in local reads | Source hit → prior results/query selection → original PR view |
@@ -123,7 +131,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `b` | Show the net old-head → current-head changes since that checkpoint |
 | `c` | Compose/edit a comment on the selected source line |
 | `r` | Compose overall review message |
-| `D` | Show/focus drafts; `Space` stages/unstages an inline draft |
+| `D` | Drafts + staged-review overview; `Space` stages/unstages inline drafts; `PgUp/PgDn` or wheel over the preview scrolls its text |
 | `Esc` in editor | Save text and return; never publish |
 | `Ctrl+s` in editor | Save; also stage an inline comment |
 | `s` | Preview a comment review (needs text or staged comments) |
@@ -132,11 +140,16 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `y` in preview | Confirm and publish |
 | `Ctrl+r` | Refresh/retry current request |
 | `x`; `Ctrl+x` in editor | Export private draft recovery JSON |
-| `?`, `Esc`, `q` | Help; back; quit |
+| `?` | Compact Help: `1`–`4` or `←/→` selects a page; arrows/PageUp/PageDown/wheel scroll; `Esc`/`?` closes |
+| `Esc`, `q` | Back; quit (inside Help, `q` only closes Help) |
 
 Enter inside an editor inserts a newline. Review text is not a conversation
 reply. Thread reply publication is not implemented. The preview can be scrolled
-with arrows/PageUp/PageDown; it shows exactly which staged comments are included.
+with arrows/PageUp/PageDown or the wheel; it shows the checked decision, exact
+base/head, literal overall message, each included inline comment and its
+path/side/line, and the excluded unstaged count. Empty approval is valid; request
+changes requires a message. Published review badges in Activity describe past
+events, not an aggregate current approval/blocking status.
 An inline composer occupies its source side in split view and reserves matching
 space on the opposite side. It grows to eight text rows, then scrolls internally;
 arrows/PageUp/PageDown or the wheel inside the editor move through its text.
@@ -212,7 +225,11 @@ theme-accent focus markers and stronger neutral separators distinguish panes.
 The cursor blends each row's background 20% toward the theme foreground, retaining
 added/removed tints and changed-fragment emphasis rather than replacing them with
 flat gray. Sidebar/menu selection has a separate accent-tinted surface.
-Composer and dialog borders explicitly paint their theme background.
+Composer and dialog borders explicitly paint their theme background. Blocking
+popups use capped dimensions, a panel surface and clipped drop shadow with a
+dimmed reading pane; the operational/safety footer stays visible. Theme preview
+keeps the underlying theme undimmed. Attached inline composers remain embedded,
+not floating dialogs.
 Hunk's dynamic terminal-palette probing,
 automatic light/dark switching, and custom theme extensions are not implemented.
 
@@ -365,10 +382,12 @@ Keep archives until you have verified the outcome.
   a missing-patch error; this does not establish byte-identical file contents.
   Parsed patch counts must match GitHub's added/deleted counts. A warning
   is not evidence that every API omission has been detected.
-- Discussion is grouped rather than chronological and not inserted into source
-  hunks. No commits timeline, CI status/logs, issues, or conversation replies yet.
+- Activity shows the three loaded comment/review feeds, not commit/push events,
+  resolved-thread state, or aggregate review status. It is not inserted into
+  source hunks. No CI status/logs, issues, or reply publishing yet.
 - No source-aware clipboard, images, remote reviewed marks, or per-PR resume store.
-- `/` searches the displayed document; `Ctrl+f` searches the exact head tree.
+- `/` searches the loaded PR page, not the draft overview; `Ctrl+f` searches the
+  exact head tree.
 - API commands have a 45-second timeout and a 64 MiB output limit. Unix process-group
   cancellation also terminates pipe-holding CLI descendants. No blind write
   retries. Description/diff reading does not wait for discussion feeds; diff

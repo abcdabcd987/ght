@@ -60,6 +60,20 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     process, master, slave, before = launch(root)
     try:
         output = wait_for(master, b"Loaded")
+        # Actual activity and Help page/scroll decoding, without activating the
+        # same number/global keys in the reading pane behind the popup.
+        os.write(master, b"P")
+        output += wait_for(master, b"2026-10-15")
+        os.write(master, b"?")
+        output += wait_for(master, b"Move selection")
+        for key in [b"4", b"\x1b[F"]:
+            os.write(master, key)
+            output += drain(master)
+        os.write(master, b"q")  # closes only Help
+        output += drain(master)
+        assert process.poll() is None
+        os.write(master, b"d")
+        output += drain(master)
         # Native menu decoding delegates into the same layout command; diagnostics
         # accepts scrolling keys without passing them through to source navigation.
         for key in [b"\x10", b"\x1b[C", b"\x1b[B", b"\r", b"i", b"\x1b[B", b"\x1b"]:
@@ -80,6 +94,8 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
                     b"r", b"\x1b[200~Overall review\x1b[201~", b"\x1b"]:
             os.write(master, key)
             output += drain(master)
+        os.write(master, b"D")
+        output += wait_for(master, b"1 staged")
         os.write(master, b"s")
         output += wait_for(master, b"Review preview")
         os.write(master, b"y")
@@ -146,4 +162,4 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     assert len(progress["reviewed"]) == 1
     saved_again = json.loads(paths[0].read_text())
     assert saved_again == saved, "navigation/progress changed review draft"
-print("PTY PASS: menus/diagnostics, section/file navigation, folds/local reviewed persistence, compact theme cancellation, split/tree/resize/raw controls, inline source binding/staging, Unicode, demo publication guard, restart recovery and terminal restoration")
+print("PTY PASS: dated activity, compact paged Help/modal decoding, staged overview/exact preview, menus/diagnostics, section/file navigation, folds/local reviewed persistence, compact theme cancellation, split/tree/resize/raw controls, inline source binding/staging, Unicode, demo publication guard, restart recovery and terminal restoration")

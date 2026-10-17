@@ -214,6 +214,11 @@ fn main() -> Result<()> {
                 pr.base_sha.clone(),
             );
             pr.discussion = update.entries;
+            pr.discussion_state = if update.warnings.is_empty() {
+                ght::domain::DiscussionState::Complete
+            } else {
+                ght::domain::DiscussionState::Partial
+            };
             pr.warnings.extend(update.warnings);
             timings.push(format!(
                 "discussion complete: {:.1} ms",

@@ -109,6 +109,8 @@ pub struct PullRequest {
     pub base_sha: String,
     pub files: Vec<ChangedFile>,
     pub discussion: Vec<DiscussionEntry>,
+    #[serde(default)]
+    pub discussion_state: DiscussionState,
     /// PR-wide notices (file coverage belongs to each ChangedFile).
     pub warnings: Vec<String>,
 }
@@ -294,6 +296,9 @@ impl LineAnchor {
     pub fn head_sha(&self) -> &str {
         &self.head_sha
     }
+    pub fn base_sha(&self) -> &str {
+        &self.base_sha
+    }
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -313,11 +318,73 @@ impl LineAnchor {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiscussionState {
+    #[default]
+    Loading,
+    Complete,
+    Partial,
+}
+/// Endpoint-qualified identity. IDs from different REST feeds can collide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ActivitySource {
+    Conversation,
+    Review,
+    Inline,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublishedReviewState {
+    Approved,
+    Commented,
+    ChangesRequested,
+    Dismissed,
+    Pending,
+    Unknown,
+}
+impl PublishedReviewState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Approved => "APPROVED",
+            Self::Commented => "COMMENTED",
+            Self::ChangesRequested => "CHANGES REQUESTED",
+            Self::Dismissed => "DISMISSED",
+            Self::Pending => "PENDING",
+            Self::Unknown => "UNKNOWN REVIEW",
+        }
+    }
+}
+/// Remote display metadata, deliberately not a LineAnchor.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InlineLocation {
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub side: Option<Side>,
+    pub original_line: Option<u32>,
+    pub in_reply_to: Option<u64>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub enum DiscussionKind {
+    #[default]
+    Conversation,
+    Review(PublishedReviewState),
+    Inline(InlineLocation),
+}
+impl DiscussionKind {
+    pub fn source(&self) -> ActivitySource {
+        match self {
+            Self::Conversation => ActivitySource::Conversation,
+            Self::Review(_) => ActivitySource::Review,
+            Self::Inline(_) => ActivitySource::Inline,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiscussionEntry {
+    pub id: Option<u64>,
     pub author: String,
     pub body: String,
-    pub kind: String,
+    pub kind: DiscussionKind,
+    pub posted_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

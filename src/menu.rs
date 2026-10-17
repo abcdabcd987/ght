@@ -55,7 +55,7 @@ pub fn items(category: usize) -> &'static [Item] {
             item("Files / diff focus", "Tab", Tab),
             item("Selected file changes", "d", Char('d')),
             item("PR description", "p", Char('p')),
-            item("Discussion (grouped)", "P", Char('P')),
+            item("Activity / discussion", "P", Char('P')),
             item("Fold/unfold selected file", "F", Char('F')),
             item("Toggle locally reviewed", "V", Char('V')),
             item("Next file", "J", Char('J')),

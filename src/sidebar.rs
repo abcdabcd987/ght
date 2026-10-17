@@ -28,7 +28,7 @@ pub fn entries(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) 
             directory: None,
             section: None,
         }));
-        out.push(section("Discussion", Section::Discussion));
+        out.push(section("Activity", Section::Discussion));
         return out;
     }
     let mut root = Node::default();
@@ -82,7 +82,7 @@ pub fn entries(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) 
         }
     }
     visit(&root, "", 0, collapsed, &mut out);
-    out.push(section("Discussion", Section::Discussion));
+    out.push(section("Activity", Section::Discussion));
     out
 }
 #[cfg(test)]

@@ -306,8 +306,8 @@ fn inline_failed_save_survives_reflow_late_color_and_discussion_with_immutable_t
             base_sha: pr.base_sha.clone(),
             entries: vec![crate::domain::DiscussionEntry {
                 author: "reviewer".into(),
-                kind: "conversation".into(),
                 body: "late discussion".into(),
+                ..Default::default()
             }],
             warnings: vec!["late warning".into()],
         })),

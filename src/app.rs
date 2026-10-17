@@ -55,6 +55,7 @@ pub enum Response {
 pub struct ReviewDialog {
     pub request: ReviewRequest,
     pub scroll: usize,
+    pub excluded: usize,
 }
 
 pub struct App {
@@ -87,12 +88,15 @@ pub struct App {
     pub paint_colors: theme::PaintColors,
     syntax: crate::syntax::Syntax,
     pub selected_draft: usize,
+    pub draft_preview_scroll: usize,
     pub draft: Option<ReviewDraft>,
     pub editor: Option<Editor>,
     pub review_dialog: Option<ReviewDialog>,
     pub search: Option<String>,
     pub last_search: String,
     pub help: bool,
+    pub help_page: usize,
+    pub help_scroll: usize,
     pub diagnostics: Option<usize>,
     pub menu: Option<crate::menu::Menu>,
     pub status: String,
@@ -167,12 +171,15 @@ impl App {
             paint_colors: Default::default(),
             syntax: Default::default(),
             selected_draft: 0,
+            draft_preview_scroll: 0,
             draft: None,
             editor: None,
             review_dialog: None,
             search: None,
             last_search: String::new(),
             help: false,
+            help_page: 0,
+            help_scroll: 0,
             diagnostics: None,
             menu: None,
             status: "Ready".into(),
@@ -261,6 +268,11 @@ impl App {
                     && pr.base_sha == update.base_sha
                 {
                     pr.discussion = update.entries;
+                    pr.discussion_state = if update.warnings.is_empty() {
+                        DiscussionState::Complete
+                    } else {
+                        DiscussionState::Partial
+                    };
                     pr.warnings.extend(update.warnings);
                     self.rebuild_rows();
                     if !self.unsaved && self.editor.is_none() && self.draft_error.is_none() {
@@ -287,6 +299,11 @@ impl App {
                     .pr
                     .as_ref()
                     .is_some_and(|old| old.summary.number == pr.summary.number);
+                let selected_inline = if same {
+                    self.selected_inline_id()
+                } else {
+                    None
+                };
                 if self.pr.as_ref().is_none_or(|old| {
                     old.summary.number != pr.summary.number
                         || old.summary.head_sha != pr.summary.head_sha
@@ -339,6 +356,7 @@ impl App {
                     }
                 }
                 self.unsaved = false;
+                self.restore_draft_selection(selected_inline);
                 self.diff_pending = false;
                 self.local.revision += 1;
                 self.local.needs_recovery = true;
@@ -358,6 +376,7 @@ impl App {
                 };
             }
             Ok(Response::Submitted(receipt)) => {
+                let selected_inline = self.selected_inline_id();
                 let result = (|| -> Result<()> {
                     let request = &self
                         .review_dialog
@@ -369,6 +388,7 @@ impl App {
                     next.confirmed(request, receipt.clone())?;
                     self.store.save(&self.repo, request.number(), &next)?;
                     self.draft = Some(next);
+                    self.restore_draft_selection(selected_inline);
                     Ok(())
                 })();
                 self.review_dialog = None;
@@ -381,6 +401,28 @@ impl App {
                 };
             }
         }
+    }
+    fn selected_inline_id(&self) -> Option<u64> {
+        self.selected_draft
+            .checked_sub(1)
+            .and_then(|i| self.draft.as_ref()?.comments.get(i))
+            .map(|c| c.id)
+    }
+    fn restore_draft_selection(&mut self, id: Option<u64>) {
+        self.selected_draft = id
+            .and_then(|id| {
+                self.draft
+                    .as_ref()?
+                    .comments
+                    .iter()
+                    .position(|c| c.id == id)
+            })
+            .map_or(0, |i| i + 1);
+        self.draft_preview_scroll = 0;
+        self.draft_view.reveal(
+            self.selected_draft,
+            self.draft.as_ref().map_or(1, |d| d.comments.len() + 1),
+        );
     }
     fn save(&mut self) -> Result<()> {
         if let (Some(pr), Some(draft)) = (&self.pr, &self.draft) {
@@ -615,7 +657,11 @@ impl App {
             && let Some(i) = self.rows.iter().position(|r| {
                 r.band == band
                     && r.file == file
-                    && (r.text == text || band == Some(document::Band::File))
+                    && (r.text == text
+                        || matches!(
+                            band,
+                            Some(document::Band::File | document::Band::Activity(_, Some(_)))
+                        ))
             })
         {
             self.content_view.top = i;
@@ -630,7 +676,11 @@ impl App {
             && let Some(i) = self.rows.iter().position(|r| {
                 r.band == band
                     && r.file == file
-                    && (r.text == text || band == Some(document::Band::File))
+                    && (r.text == text
+                        || matches!(
+                            band,
+                            Some(document::Band::File | document::Band::Activity(_, Some(_)))
+                        ))
             })
         {
             self.cursor = i;
@@ -1129,6 +1179,7 @@ impl App {
                     ));
                 }
                 Focus::Drafts => {
+                    self.draft_preview_scroll = 0;
                     self.selected_draft = bounded(
                         self.selected_draft,
                         amount,
@@ -1349,7 +1400,32 @@ impl App {
             return Ok(None);
         }
         if self.help {
-            self.help = false;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?' | 'q') => self.help = false,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.help_scroll = self.help_scroll.saturating_add(1)
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1)
+                }
+                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::Home => self.help_scroll = 0,
+                KeyCode::End => self.help_scroll = usize::MAX,
+                KeyCode::Left | KeyCode::BackTab => {
+                    self.help_page = (self.help_page + 3) % 4;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    self.help_page = (self.help_page + 1) % 4;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char(c @ '1'..='4') => {
+                    self.help_page = (c as u8 - b'1') as usize;
+                    self.help_scroll = 0;
+                }
+                _ => {}
+            }
             return Ok(None);
         }
         if let Some(picker) = &mut self.theme_picker {
@@ -1412,6 +1488,10 @@ impl App {
                             .context("draft unavailable")?
                             .prepare(self.pr.as_ref().unwrap(), decision)?,
                         scroll: 0,
+                        excluded: self
+                            .draft
+                            .as_ref()
+                            .map_or(0, |d| d.comments.iter().filter(|c| !c.staged).count()),
                     });
                 }
                 KeyCode::Down | KeyCode::PageDown => {
@@ -1527,6 +1607,12 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
+            KeyCode::PageDown if self.focus == Focus::Drafts => {
+                self.draft_preview_scroll = self.draft_preview_scroll.saturating_add(10)
+            }
+            KeyCode::PageUp if self.focus == Focus::Drafts => {
+                self.draft_preview_scroll = self.draft_preview_scroll.saturating_sub(10)
+            }
             KeyCode::PageDown => self.move_by(15),
             KeyCode::PageUp => self.move_by(-15),
             KeyCode::Home | KeyCode::Char('g') => self.move_by(-(isize::MAX)),
@@ -1714,7 +1800,14 @@ impl App {
                     .context("draft unavailable")?
                     .prepare(self.pr.as_ref().context("no PR")?, ReviewDecision::Comment);
                 let request = request?;
-                self.review_dialog = Some(ReviewDialog { request, scroll: 0 });
+                self.review_dialog = Some(ReviewDialog {
+                    request,
+                    scroll: 0,
+                    excluded: self
+                        .draft
+                        .as_ref()
+                        .map_or(0, |d| d.comments.iter().filter(|c| !c.staged).count()),
+                });
             }
             KeyCode::Char('A') => {
                 ensure!(
@@ -1726,7 +1819,14 @@ impl App {
                     .as_ref()
                     .context("draft unavailable")?
                     .prepare(self.pr.as_ref().context("no PR")?, ReviewDecision::Approve)?;
-                self.review_dialog = Some(ReviewDialog { request, scroll: 0 });
+                self.review_dialog = Some(ReviewDialog {
+                    request,
+                    scroll: 0,
+                    excluded: self
+                        .draft
+                        .as_ref()
+                        .map_or(0, |d| d.comments.iter().filter(|c| !c.staged).count()),
+                });
             }
             KeyCode::Char('x') => self.export()?,
             _ => {}

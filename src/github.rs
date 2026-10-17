@@ -161,6 +161,7 @@ impl<T: Api> GitHub<T> {
                     base_sha,
                     files: Vec::new(),
                     discussion: Vec::new(),
+                    discussion_state: DiscussionState::Loading,
                     warnings: Vec::new(),
                 },
                 total_files: remote["changedFiles"].as_u64(),
@@ -196,6 +197,7 @@ impl<T: Api> GitHub<T> {
                 base_sha,
                 files: Vec::new(),
                 discussion: Vec::new(),
+                discussion_state: DiscussionState::Loading,
                 warnings: Vec::new(),
             },
             total_files,
@@ -248,6 +250,11 @@ impl<T: Api> GitHub<T> {
         let discussion =
             self.load_discussion(number, pr.summary.head_sha.clone(), pr.base_sha.clone());
         pr.discussion = discussion.entries;
+        pr.discussion_state = if discussion.warnings.is_empty() {
+            DiscussionState::Complete
+        } else {
+            DiscussionState::Partial
+        };
         pr.warnings.extend(discussion.warnings);
         Ok(pr)
     }
@@ -302,30 +309,21 @@ impl<T: Api> GitHub<T> {
                     if !complete {
                         warnings.push(format!("{kind} discussion limited to 300 entries."));
                     }
-                    for item in items {
-                        let body = item["body"].as_str().unwrap_or("");
-                        let location = if kind == "inline" {
-                            format!(
-                                "{}:{} · ",
-                                item["path"].as_str().unwrap_or("?"),
-                                item["line"]
-                                    .as_u64()
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "outdated".into())
-                            )
-                        } else {
-                            String::new()
-                        };
-                        discussion.push(DiscussionEntry {
-                            author: item["user"]["login"].as_str().unwrap_or("deleted").into(),
-                            body: format!("{location}{body}"),
-                            kind: format!("{kind} {}", item["state"].as_str().unwrap_or("")),
-                        });
-                    }
+                    discussion.extend(items.iter().map(|item| parse_activity(item, kind)));
                 }
                 Err(e) => warnings.push(format!("{kind} discussion unavailable: {e}")),
             }
         }
+        // Stable sort leaves undated events last; endpoint identity breaks ties
+        // without conflating IDs shared by separate GitHub feeds.
+        discussion.sort_by_key(|entry| {
+            (
+                entry.posted_at.is_none(),
+                entry.posted_at,
+                entry.kind.source(),
+                entry.id,
+            )
+        });
         DiscussionUpdate {
             number,
             head_sha,
@@ -375,6 +373,53 @@ impl<T: Api> GitHub<T> {
                 .context("review response missing URL; outcome uncertain")?
                 .into(),
         })
+    }
+}
+fn parse_activity(value: &Value, feed: &str) -> DiscussionEntry {
+    let kind = match feed {
+        "review" => DiscussionKind::Review(match value["state"].as_str() {
+            Some("APPROVED") => PublishedReviewState::Approved,
+            Some("COMMENTED") => PublishedReviewState::Commented,
+            Some("CHANGES_REQUESTED") => PublishedReviewState::ChangesRequested,
+            Some("DISMISSED") => PublishedReviewState::Dismissed,
+            Some("PENDING") => PublishedReviewState::Pending,
+            _ => PublishedReviewState::Unknown,
+        }),
+        "inline" => DiscussionKind::Inline(InlineLocation {
+            path: value["path"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+            line: value["line"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0),
+            side: match value["side"].as_str() {
+                Some("LEFT") => Some(Side::Left),
+                Some("RIGHT") => Some(Side::Right),
+                _ => None,
+            },
+            original_line: value["original_line"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0),
+            in_reply_to: value["in_reply_to_id"].as_u64().filter(|&id| id > 0),
+        }),
+        _ => DiscussionKind::Conversation,
+    };
+    DiscussionEntry {
+        id: value["id"].as_u64().filter(|&id| id > 0),
+        author: value["user"]["login"].as_str().unwrap_or("deleted").into(),
+        body: value["body"].as_str().unwrap_or("").into(),
+        kind,
+        posted_at: value[if feed == "review" {
+            "submitted_at"
+        } else {
+            "created_at"
+        }]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.to_utc()),
     }
 }
 fn account_login(value: &Value) -> Result<String> {
