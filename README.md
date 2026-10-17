@@ -77,8 +77,8 @@ ght OWNER/REPO --pr 123 --no-local-git
 - Selectable PR Description and individual Activity destinations, with sidebar
   dividers separating description, changed files and activity. Known activity
   IDs survive refresh; missing destinations return to Activity rather than code.
-  Activity cards group three lines: local date/time, username + event type, and a
-  message preview. Every line of a card selects the same event.
+  Activity cards group three lines: bold username + event type, right-aligned
+  local date/time, and a message preview. Every line selects the same event.
   Uniform bold
   keycap hints, a blank split seam, and a compact preview-friendly theme picker.
 - Foldable diff files and manually toggled **local reviewed** marks with M/N

@@ -24,7 +24,7 @@ impl Entry {
     pub fn label(&self) -> &str {
         match &self.content {
             Content::Label(s) => s,
-            Content::Activity(lines) => &lines[1],
+            Content::Activity(lines) => &lines[0],
         }
     }
     pub fn lines(&self) -> &[String] {
@@ -177,8 +177,8 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
     for (index, entry) in pr.discussion.iter().enumerate() {
         out.push(Entry {
             content: Content::Activity([
-                crate::activity::date(entry),
                 crate::activity::sidebar_label(entry),
+                crate::activity::date(entry),
                 crate::activity::preview(&entry.body),
             ]),
             target: Target::Activity(entry.key(index)),

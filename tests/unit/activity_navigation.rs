@@ -263,7 +263,7 @@ fn visible_sidebar_activity_stays_visible_when_tree_rows_change() {
     let row = crate::sidebar::row_range(&app.sidebar_entries, app.sidebar_cursor).start;
     let y = g.sidebar.y + (row - g.sidebar_start) as u16;
     assert_eq!(t.backend().buffer()[(g.sidebar.x, y)].symbol(), "▌");
-    assert!(text(&t, Rect::new(g.sidebar.x, y + 1, g.sidebar.width, 1)).contains("@person-1"));
+    assert!(text(&t, Rect::new(g.sidebar.x, y, g.sidebar.width, 1)).contains("@person-1"));
     // Rebuild must not recenter an intentionally scrolled-away selection.
     app.sidebar_view.top = row + 10;
     let top = app.sidebar_view.top;

@@ -130,10 +130,10 @@ fn three_lines_share_a_card_surface_and_all_click_to_the_same_activity() {
             assert_eq!(app.rows[app.cursor].band, Some(Band::Activity(target)));
             assert_eq!(app.focus, Focus::Files);
         }
-        assert!(text(&t, Rect::new(g.sidebar.x, y, g.sidebar.width, 1)).contains("2026-10"));
-        assert!(text(&t, Rect::new(g.sidebar.x, y + 1, g.sidebar.width, 1)).contains("@reader"));
+        assert!(text(&t, Rect::new(g.sidebar.x, y, g.sidebar.width, 1)).contains("@reader"));
+        assert!(text(&t, Rect::new(g.sidebar.x, y + 1, g.sidebar.width, 1)).contains("2026-10"));
         assert!(
-            t.backend().buffer()[(g.sidebar.x + 3, y + 1)]
+            t.backend().buffer()[(g.sidebar.x + 3, y)]
                 .modifier
                 .contains(Modifier::BOLD)
         );
@@ -141,6 +141,81 @@ fn three_lines_share_a_card_surface_and_all_click_to_the_same_activity() {
             text(&t, Rect::new(g.sidebar.x, y + 2, g.sidebar.width, 1)).contains("Please retain")
         );
         assert!(!text(&t, g.sidebar).contains("historical.rs"));
+    }
+}
+
+#[test]
+fn timestamps_are_right_aligned_pinned_when_fitting_and_reachable_in_narrow_cards() {
+    for theme in ["github-light", "github-dark-default"] {
+        let (_dir, mut app, mut t) = fixture();
+        app.set_theme(theme).unwrap();
+        let mut event = demo::pull_request().discussion[0].clone();
+        event.author = format!("{}-name", "long".repeat(30));
+        event.body = format!("{} preview-suffix", "preview ".repeat(30));
+        update(&mut app, vec![event]);
+        let index = app
+            .sidebar_entries
+            .iter()
+            .position(|e| e.activity().is_some())
+            .unwrap();
+        app.select_sidebar(index);
+        app.focus = Focus::Files;
+        for width in [60, 18, 60] {
+            app.set_sidebar_width(width);
+            let g = render(&mut t, &mut app);
+            let range = sidebar::row_range(&app.sidebar_entries, index);
+            let y = g.sidebar.y + (range.start - g.sidebar_start) as u16 + 1;
+            let timestamp = app.sidebar_entries[index].lines()[1].clone();
+            for offset in [0, isize::MAX] {
+                if offset == 0 {
+                    app.sidebar_horizontal = 0;
+                } else {
+                    app.scroll_horizontal(offset);
+                }
+                let g = render(&mut t, &mut app);
+                let area = Rect::new(g.sidebar.x + 3, y, g.sidebar.width - 4, 1);
+                let painted = text(&t, area);
+                if Line::raw(&timestamp).width() <= area.width as usize {
+                    assert!(painted.ends_with(&timestamp), "{painted:?}");
+                    assert_eq!(painted.trim_start(), timestamp);
+                } else if offset == 0 {
+                    assert!(painted.ends_with('›'));
+                } else {
+                    assert!(painted.starts_with('‹'));
+                    let suffix: String = timestamp.chars().rev().take(3).collect();
+                    let suffix: String = suffix.chars().rev().collect();
+                    assert!(painted.ends_with(&suffix), "{painted:?}");
+                    assert!(!painted.contains('›'));
+                }
+                assert_eq!(
+                    t.backend().buffer()[(area.right() - 1, y)].fg,
+                    rgb(app.theme().muted)
+                );
+                assert!(
+                    !t.backend().buffer()[(area.right() - 1, y)]
+                        .modifier
+                        .contains(Modifier::BOLD)
+                );
+                mouse_at(
+                    &mut app,
+                    g,
+                    area.right() - 1,
+                    y,
+                    MouseEventKind::Down(MouseButton::Left),
+                );
+                assert_eq!(app.sidebar_cursor, index);
+                assert!(app.current_anchor().is_none());
+            }
+        }
+        let mut unknown = app.pr.as_ref().unwrap().discussion[0].clone();
+        unknown.posted_at = None;
+        update(&mut app, vec![unknown]);
+        app.scroll_horizontal(isize::MAX);
+        let g = render(&mut t, &mut app);
+        let row = sidebar::row_range(&app.sidebar_entries, index).start;
+        let y = g.sidebar.y + (row - g.sidebar_start) as u16 + 1;
+        let area = Rect::new(g.sidebar.x + 3, y, g.sidebar.width - 4, 1);
+        assert_eq!(text(&t, area).trim_start(), "Date unavailable");
     }
 }
 

@@ -12,7 +12,7 @@ use crate::{
 };
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
@@ -1488,18 +1488,35 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                         Rect::new(area.x + 1, y, 1, 1),
                     );
                     let style = match line_index {
-                        0 => base.fg(rgb(theme.muted)),
-                        1 => base.fg(rgb(color)).add_modifier(Modifier::BOLD),
+                        0 => base.fg(rgb(color)).add_modifier(Modifier::BOLD),
+                        1 => base.fg(rgb(theme.muted)),
                         _ => base,
                     };
+                    let line = Line::raw(&entry.lines()[line_index]);
+                    let width = area.width.saturating_sub(4) as usize;
+                    let timestamp = line_index == 1;
+                    // Keep fitting metadata pinned to the card's right edge
+                    // while the user scrolls a longer commenter/preview line.
+                    // Narrow cards retain a reachable timestamp with the same
+                    // overflow cues, never scroll it past its own final cell.
+                    let offset = if timestamp {
+                        if line.width() <= width {
+                            0
+                        } else {
+                            app.sidebar_horizontal
+                                .min(line.width().saturating_sub(width.saturating_sub(1)))
+                        }
+                    } else {
+                        app.sidebar_horizontal
+                    };
                     frame.render_widget(
-                        Paragraph::new(viewport::window(
-                            &Line::raw(&entry.lines()[line_index]),
-                            app.sidebar_horizontal,
-                            area.width.saturating_sub(4) as usize,
-                            style,
-                        ))
-                        .style(style),
+                        Paragraph::new(viewport::window(&line, offset, width, style))
+                            .style(style)
+                            .alignment(if timestamp {
+                                Alignment::Right
+                            } else {
+                                Alignment::Left
+                            }),
                         Rect::new(area.x + 3, y, area.width.saturating_sub(4), 1),
                     );
                 }
