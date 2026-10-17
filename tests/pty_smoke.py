@@ -56,6 +56,43 @@ def wait_for(master, needle):
     return bytes(output)
 
 
+with tempfile.TemporaryDirectory(prefix="ght-multi-pty-") as root:
+    first = launch(root)
+    second = launch(root)
+    try:
+        wait_for(first[1], b"Loaded")
+        wait_for(second[1], b"Loaded")
+        for child, body in [(first, b"first instance text"), (second, b"second retained text")]:
+            os.write(child[1], b"r")
+            drain(child[1])
+            os.write(child[1], b"\x1b[200~" + body + b"\x1b[201~")
+            if child is first:
+                drain(child[1])
+            else:
+                wait_for(child[1], b"SAVE FAILED")
+        os.write(second[1], b"\x18")  # Ctrl+x recovery export
+        wait_for(second[1], b"Exported private")
+        os.write(second[1], b"\x12")  # explicit Ctrl+r reload after export
+        wait_for(second[1], b"Reloaded saved draft")
+        os.write(first[1], b"\x1b")
+        drain(first[1])
+        for child in [first, second]:
+            os.write(child[1], b"q")
+            drain(child[1])
+            assert child[0].wait(timeout=5) == 0
+            assert termios.tcgetattr(child[2]) == child[3]
+        saved = list(pathlib.Path(root).rglob("42.json"))
+        assert len(saved) == 1
+        assert json.loads(saved[0].read_text())["review_body"] == "first instance text"
+    finally:
+        for process, master, slave, before in [first, second]:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(master)
+            os.close(slave)
+print("MULTI-PTY PASS: simultaneous same-profile/same-PR launch, conflict retention, export/reload and clean exit")
+
 with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     process, master, slave, before = launch(root)
     try:

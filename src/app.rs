@@ -104,6 +104,7 @@ pub struct App {
     pub generation: u64,
     pub unsaved: bool,
     pub draft_error: Option<String>,
+    exported_draft: Option<(Vec<u8>, std::path::PathBuf)>,
     pub quit: bool,
     pub input_suspended: bool,
     pub prefs: Preferences,
@@ -187,6 +188,7 @@ impl App {
             generation: 0,
             unsaved: false,
             draft_error: None,
+            exported_draft: None,
             quit: false,
             input_suspended: false,
             retry_load: None,
@@ -1442,18 +1444,19 @@ impl App {
         );
         let pr = self.pr.as_ref().unwrap();
         let path = &pr.files[file].path;
-        let mut candidate = self
+        let candidate = self
             .progress
             .clone()
             .context("Local review progress unavailable")?;
-        let marked = if candidate.reviewed.remove(path) {
-            false
-        } else {
-            candidate.reviewed.insert(path.clone());
-            true
-        };
-        candidate
-            .save(self.store.root(), &self.repo, pr.summary.number)
+        let marked = !candidate.reviewed.contains(path);
+        let candidate = candidate
+            .set_reviewed(
+                self.store.root(),
+                &self.repo,
+                pr.summary.number,
+                path,
+                marked,
+            )
             .context("Could not save local review progress; marker unchanged")?;
         self.progress = Some(candidate);
         self.status = if marked {
@@ -1491,15 +1494,54 @@ impl App {
     }
     fn export(&mut self) -> Result<()> {
         let draft = self.draft.as_ref().context("no loaded draft")?;
+        let directory = self.store.root().join("recovery");
+        std::fs::create_dir_all(&directory)?;
         let mut file = tempfile::Builder::new()
             .prefix("ght-review-")
             .suffix(".json")
-            .tempfile()?;
-        serde_json::to_writer_pretty(&mut file, draft)?;
+            .tempfile_in(&directory)?;
+        let snapshot = serde_json::to_vec_pretty(draft)?;
+        file.write_all(&snapshot)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
         let (_, path) = file.keep()?;
+        #[cfg(unix)]
+        for parent in [&directory, self.store.root()] {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         self.status = format!("Exported private draft recovery file: {}", path.display());
+        self.exported_draft = Some((snapshot, path));
+        Ok(())
+    }
+    fn reload_exported_draft(&mut self) -> Result<()> {
+        let draft = self.draft.as_ref().context("no loaded draft")?;
+        let (snapshot, path) = self.exported_draft.as_ref().context(
+            "Export the latest text first (Ctrl+x in editor / x outside), then Ctrl+r reloads the saved draft"
+        )?;
+        ensure!(
+            serde_json::to_vec_pretty(draft)? == *snapshot,
+            "Text changed since export; export again before reloading"
+        );
+        ensure!(
+            std::fs::read(path)?.strip_suffix(b"\n") == Some(snapshot.as_slice()),
+            "Recovery export changed or is missing; export again before reloading"
+        );
+        let pr = self.pr.as_ref().context("no loaded PR")?;
+        let next = self
+            .store
+            .load(&self.repo, pr.summary.number)?
+            .unwrap_or_else(|| ReviewDraft::new(pr.summary.head_sha.clone(), pr.base_sha.clone()));
+        let selected = self.selected_inline_id();
+        self.status = format!(
+            "Reloaded saved draft; your prior text is preserved in {}",
+            path.display()
+        );
+        self.draft = Some(next);
+        self.editor = None;
+        self.review_dialog = None;
+        self.unsaved = false;
+        self.restore_draft_selection(selected);
+        self.exported_draft = None;
         Ok(())
     }
     pub fn paste(&mut self, text: &str) {
@@ -1545,7 +1587,9 @@ impl App {
             return Ok(None);
         }
         if self.editor.is_some() {
-            if key.code == KeyCode::Esc {
+            if ctrl && key.code == KeyCode::Char('r') && self.unsaved {
+                self.reload_exported_draft()?;
+            } else if key.code == KeyCode::Esc {
                 self.sync_editor(false)?;
                 self.editor = None;
                 self.status = "Draft saved · D drafts · s review preview".into();
@@ -1686,6 +1730,7 @@ impl App {
                     );
                     draft.submission=SubmissionState::Uncertain {payload:serde_json::to_value(&request)?,message:"Send requested. May have reached GitHub; inspect the PR before any retry.".into()};
                     // A failed local save is NotSent, not an uncertain network outcome.
+                    self.unsaved = true;
                     self.store.save(&self.repo, request.number(), &draft)?;
                     self.draft = Some(draft);
                     self.unsaved = false;
@@ -1742,6 +1787,10 @@ impl App {
             return Ok(None);
         }
         if ctrl && key.code == KeyCode::Char('r') {
+            if self.unsaved {
+                self.reload_exported_draft()?;
+                return Ok(None);
+            }
             ensure!(
                 !self.unsaved,
                 "save/export the unsaved draft before refreshing"

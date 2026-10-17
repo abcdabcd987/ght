@@ -173,6 +173,34 @@ impl GitStore {
     pub fn path(&self) -> &Path {
         &self.root
     }
+    /// Worker-only, cancellable ownership of a complete cache action. The lock
+    /// lives beside (not inside) the directory that init publishes atomically.
+    pub fn action_lock(
+        &self,
+        cancel: &AtomicBool,
+        progress: &Progress,
+    ) -> Result<crate::state::LockGuard> {
+        use fs2::FileExt;
+        private_dirs(self.root.parent().context("missing Git cache parent")?)?;
+        let lock = crate::state::open_lock(&self.root.with_extension("lock"))?;
+        let start = std::time::Instant::now();
+        loop {
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            match lock.try_lock_exclusive() {
+                Ok(()) => return Ok(crate::state::LockGuard::new(lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(120),
+                        "Git cache busy in another instance; retry preparation"
+                    );
+                    *progress.lock().unwrap() =
+                        "Git: waiting for another instance's cache action…".into();
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     pub fn comparison_path(&self, snapshot: &Snapshot) -> PathBuf {
         self.root
             .parent()
@@ -1136,7 +1164,16 @@ fn private_dirs(path: &Path) -> Result<()> {
         }
     }
     for path in missing.into_iter().rev() {
-        fs::create_dir(&path)?;
+        if let Err(e) = fs::create_dir(&path) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "unsafe managed directory"
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

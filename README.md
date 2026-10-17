@@ -342,8 +342,16 @@ PR URLs are GitHub.com-only: they reject other `GH_HOST` destinations, except
 the managed `git-agent-proxy.perplexity.ai` GitHub.com transport, rather than
 silently addressing another instance's same repository/PR number.
 
-One process owns a state root at a time. Atomic replacement and flushes protect
-ordinary saves; Unix account directories are mode 0700 and draft files 0600.
+Multiple processes can share a state root, including viewing the same PR.
+Draft saves compare the last observed file under a short write lock: conflicting
+edits are retained in memory, never silently overwritten or merged. Export the
+latest text (`Ctrl+x` in the editor, `x` outside), then **`Ctrl+r` explicitly
+reloads the saved draft**. Further edits require a fresh export before reload.
+Unchanged instances may refresh normally. A legacy exclusive-lock version must
+be closed before using this version with the same profile.
+Atomic replacement and flushes protect ordinary saves; Unix account directories
+are mode 0700 and draft files 0600. Presentation preferences use last explicit
+writer wins; local progress merges individual marks for the exact comparison.
 Drafts contain private text in plaintext, **not credentials**, and are not a cache.
 This is local persistence, not encrypted storage or cross-device backup.
 
@@ -360,10 +368,11 @@ This is local persistence, not encrypted storage or cross-device backup.
 ### Recover after a changed comparison or uncertain send
 
 1. Export with `x` (or `Ctrl+x` while editing). The status shows the private
-   temporary file. Copy that file somewhere durable if you need a backup.
+   recovery file under your profile's `recovery/` directory. Copy it off-device
+   if you need an independent backup.
 2. For an uncertain send, inspect the PR on GitHub for the review before doing
    anything that could resend it. An error does not prove the POST failed.
-3. Exit ght, then explicitly archive the old active draft:
+3. Close all ght instances using this profile, then explicitly archive the old active draft:
 
    ```sh
    ght OWNER/REPO --pr 123 --archive-draft

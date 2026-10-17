@@ -1,10 +1,12 @@
-//! Private, single-writer, atomic durable state. No disposable-cache operations.
+//! Private atomic state with compare-and-swap saves across concurrent instances.
 use crate::domain::{LineAnchor, PullRequest, Repo, ReviewDecision, ReviewRequest, Submission};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    cell::RefCell,
+    collections::BTreeMap,
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
@@ -100,12 +102,24 @@ impl ReviewDraft {
 
 pub struct DraftStore {
     root: PathBuf,
-    // Holding the descriptor holds the profile lock until this object drops.
-    _lock: File,
+    // Shared with current versions; excludes old exclusive owners/maintenance.
+    _lock: crate::state::LockGuard,
+    maintenance: bool,
+    observed: RefCell<BTreeMap<PathBuf, Observation>>,
+}
+enum Observation {
+    Invalid,
+    Valid(Option<Vec<u8>>),
 }
 
 impl DraftStore {
     pub fn new(root: PathBuf) -> Result<Self> {
+        Self::open(root, false)
+    }
+    pub fn maintenance(root: PathBuf) -> Result<Self> {
+        Self::open(root, true)
+    }
+    fn open(root: PathBuf, maintenance: bool) -> Result<Self> {
         fs::create_dir_all(&root)
             .with_context(|| format!("create state directory {}", root.display()))?;
         #[cfg(unix)]
@@ -118,18 +132,20 @@ impl DraftStore {
                 File::open(directory)?.sync_all()?;
             }
         }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let lock = crate::state::open_lock(&root.join("profile.lock"))?;
+        if maintenance {
+            lock.try_lock_exclusive()
+                .context("Close other ght instances before archiving drafts or send journals")?;
+        } else {
+            FileExt::try_lock_shared(&lock)
+                .context("An older ght instance or archive operation holds this profile exclusively; close it and relaunch")?;
         }
-        let lock = options.open(root.join("profile.lock"))?;
-        lock.try_lock_exclusive().context(
-            "another ght instance owns this state directory; use a separate --state-dir",
-        )?;
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            root,
+            _lock: crate::state::LockGuard::new(lock),
+            maintenance,
+            observed: Default::default(),
+        })
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -143,10 +159,18 @@ impl DraftStore {
     }
     pub fn load(&self, repo: &Repo, number: u64) -> Result<Option<ReviewDraft>> {
         let path = self.path(repo, number);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        // A failed load is not an observation permitting a later overwrite.
+        self.observed
+            .borrow_mut()
+            .insert(path.clone(), Observation::Invalid);
+        let bytes = match crate::state::bytes(&path)? {
+            Some(bytes) => bytes,
+            None => {
+                self.observed
+                    .borrow_mut()
+                    .insert(path, Observation::Valid(None));
+                return Ok(None);
+            }
         };
         let draft: ReviewDraft = serde_json::from_slice(&bytes)
             .with_context(|| format!("draft is unreadable; preserved at {}", path.display()))?;
@@ -156,29 +180,38 @@ impl DraftStore {
             draft.version,
             path.display()
         );
+        self.observed
+            .borrow_mut()
+            .insert(path, Observation::Valid(Some(bytes)));
         Ok(Some(draft))
     }
     pub fn save(&self, repo: &Repo, number: u64, draft: &ReviewDraft) -> Result<()> {
-        use std::io::Write;
+        let _guard = crate::state::write_lock(&self.root)?;
         let path = self.path(repo, number);
-        let parent = path.parent().context("missing draft parent")?;
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut tmp, draft)?;
-        tmp.write_all(b"\n")?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&path)
-            .with_context(|| format!("replace {}", path.display()))?;
-        // Rename, new repository/owner directories, and file data have separate
-        // durability boundaries on Unix. The profile ancestry was synced at open.
-        #[cfg(unix)]
-        for directory in [parent, parent.parent().unwrap(), &self.root] {
-            File::open(directory)?.sync_all()?;
-        }
+        let current = crate::state::bytes(&path)?;
+        let matches = match self.observed.borrow().get(&path) {
+            Some(Observation::Valid(expected)) => expected == &current,
+            Some(Observation::Invalid) => false,
+            None => current.is_none(), // create-only without a prior load
+        };
+        ensure!(
+            matches,
+            "Draft changed in another instance (or could not be read). Text retained; x exports recovery. Reload only after preserving your changes."
+        );
+        let mut bytes = serde_json::to_vec_pretty(draft)?;
+        bytes.push(b'\n');
+        crate::state::replace(&self.root, &path, &bytes)?;
+        self.observed
+            .borrow_mut()
+            .insert(path, Observation::Valid(Some(bytes)));
         Ok(())
     }
     /// Explicit recovery command: preserve all original bytes, including journals.
     pub fn archive(&self, repo: &Repo, number: u64) -> Result<PathBuf> {
+        ensure!(
+            self.maintenance,
+            "Archive requires exclusive maintenance mode; close running ght instances"
+        );
         let path = self.path(repo, number);
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let mut copy = tempfile::Builder::new()

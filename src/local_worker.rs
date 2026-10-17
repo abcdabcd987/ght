@@ -153,6 +153,20 @@ impl Worker {
                         _ => None,
                     };
                     let result = (|| -> Result<Reply> {
+                        if let Action::Context(file, size) = &work.action
+                            && let Some(ready) = ready
+                                .as_ref()
+                                .filter(|r| r.comparison.snapshot == work.snapshot)
+                            && let Some(document) = contexts.get(&ContextKey {
+                                comparison: ready.comparison.clone(),
+                                path: file.path.clone(),
+                                previous_path: file.previous_path.clone(),
+                                size: *size,
+                            })
+                        {
+                            return Ok(Reply::Document(document));
+                        }
+                        let _cache_guard = store.action_lock(&work.cancel, &shared_progress)?;
                         if matches!(work.action, Action::Prepare) {
                             ready = None;
                             contexts.entries.clear();
@@ -216,21 +230,16 @@ impl Worker {
                                     previous_path: file.previous_path.clone(),
                                     size,
                                 };
-                                let document = if let Some(document) = contexts.get(&key) {
-                                    document
-                                } else {
-                                    let document = store.context(
-                                        ready,
-                                        &file,
-                                        size,
-                                        &work.cancel,
-                                        &shared_progress,
-                                    )?;
-                                    if !work.cancel.load(Ordering::Relaxed) {
-                                        contexts.insert(key, &document);
-                                    }
-                                    document
-                                };
+                                let document = store.context(
+                                    ready,
+                                    &file,
+                                    size,
+                                    &work.cancel,
+                                    &shared_progress,
+                                )?;
+                                if !work.cancel.load(Ordering::Relaxed) {
+                                    contexts.insert(key, &document);
+                                }
                                 Reply::Document(document)
                             }
                             Action::Search(query) => Reply::Search(store.search(

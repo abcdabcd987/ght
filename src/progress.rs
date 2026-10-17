@@ -16,6 +16,8 @@ pub struct Progress {
     base: String,
     head: String,
     pub reviewed: BTreeSet<String>,
+    #[serde(skip)]
+    observed: Option<Vec<u8>>,
 }
 impl Progress {
     fn empty(pr: &PullRequest) -> Self {
@@ -24,6 +26,7 @@ impl Progress {
             base: pr.base_sha.clone(),
             head: pr.summary.head_sha.clone(),
             reviewed: BTreeSet::new(),
+            observed: None,
         }
     }
     pub fn path(root: &Path, repo: &Repo, number: u64) -> PathBuf {
@@ -38,18 +41,61 @@ impl Progress {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::empty(pr)),
             Err(e) => return Err(e.into()),
         };
-        let value: Self = serde_json::from_slice(&bytes)
+        let mut value: Self = serde_json::from_slice(&bytes)
             .context("local review progress unreadable; preserved")?;
         ensure!(
             value.version == 1,
             "unknown local review progress version; preserved"
         );
         if value.base != pr.base_sha || value.head != pr.summary.head_sha {
-            return Ok(Self::empty(pr));
+            value = Self::empty(pr);
         }
+        value.observed = Some(bytes);
         Ok(value)
     }
-    pub fn save(&self, root: &Path, repo: &Repo, number: u64) -> Result<()> {
+    pub fn set_reviewed(
+        &self,
+        root: &Path,
+        repo: &Repo,
+        number: u64,
+        path: &str,
+        marked: bool,
+    ) -> Result<Self> {
+        let _guard = crate::state::write_lock(root)?;
+        let current = crate::state::bytes(&Self::path(root, repo, number))?;
+        let mut next = if let Some(bytes) = &current {
+            let value: Self = serde_json::from_slice(bytes)
+                .context("local review progress unreadable; preserved")?;
+            ensure!(
+                value.version == 1,
+                "unknown local review progress version; preserved"
+            );
+            if value.base == self.base && value.head == self.head {
+                value
+            } else {
+                ensure!(
+                    current == self.observed,
+                    "Another instance changed the progress comparison; refresh before marking"
+                );
+                self.clone()
+            }
+        } else {
+            ensure!(
+                self.observed.is_none(),
+                "Progress changed outside this instance; refresh before marking"
+            );
+            self.clone()
+        };
+        if marked {
+            next.reviewed.insert(path.into());
+        } else {
+            next.reviewed.remove(path);
+        }
+        next.save(root, repo, number)?;
+        next.observed = crate::state::bytes(&Self::path(root, repo, number))?;
+        Ok(next)
+    }
+    fn save(&self, root: &Path, repo: &Repo, number: u64) -> Result<()> {
         let path = Self::path(root, repo, number);
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent)?;

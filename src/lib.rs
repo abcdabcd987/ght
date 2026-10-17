@@ -15,6 +15,7 @@ pub mod projection;
 pub mod reading;
 pub mod shortcuts;
 pub mod sidebar;
+mod state;
 pub mod syntax;
 pub mod theme;
 pub mod ui;

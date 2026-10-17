@@ -227,7 +227,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     } else if app.search.is_some() {
         "`Enter` search · `Esc` cancel"
     } else if app.editor.is_some() {
-        "`Ctrl+s` save/stage · `Ctrl+x` export"
+        if app.unsaved {
+            "`Ctrl+x` export · `Ctrl+r` reload exported"
+        } else {
+            "`Ctrl+s` save/stage · `Ctrl+x` export"
+        }
     } else if app.page == Page::List {
         "`Enter` open · `↑↓` select · `Ctrl+r` retry · `Ctrl+p` menu"
     } else if let Some(pane) = &app.local.pane {

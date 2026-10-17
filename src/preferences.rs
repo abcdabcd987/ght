@@ -10,7 +10,7 @@ pub enum DiffLayout {
     Split,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub version: u8,
     pub layout: DiffLayout,
@@ -48,6 +48,10 @@ impl Preferences {
         }
     }
     pub fn save(&self, root: &Path) -> Result<()> {
+        let _guard = crate::state::write_lock(root)?;
+        // Atomic last explicit preference change wins, but never replace an
+        // unreadable/future configuration installed by another running version.
+        Self::load(root)?;
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer_pretty(&mut file, self)?;
         file.write_all(b"\n")?;

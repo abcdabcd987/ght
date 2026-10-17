@@ -3,13 +3,18 @@ fn repo() -> Repo {
     "owner/repo".parse().unwrap()
 }
 #[test]
-fn real_store_roundtrip_and_exclusive_owner() {
+fn real_store_roundtrip_and_concurrent_readers() {
     let tmp = tempfile::tempdir().unwrap();
     let store = DraftStore::new(tmp.path().join("profile")).unwrap();
-    assert!(DraftStore::new(store.root.clone()).is_err());
+    let other = DraftStore::new(store.root.clone()).unwrap();
     let mut draft = ReviewDraft::new("abc".into(), "base".into());
     draft.review_body = "hello\n世界".into();
     store.save(&repo(), 3, &draft).unwrap();
+    assert_eq!(
+        other.load(&repo(), 3).unwrap().unwrap().review_body,
+        draft.review_body
+    );
+    drop(other);
     let root = store.root.clone();
     drop(store);
     let reopened = DraftStore::new(root).unwrap();
@@ -30,7 +35,7 @@ fn corrupt_or_future_schema_is_preserved() {
     assert_eq!(fs::read(&path).unwrap(), b"broken");
     let mut draft = ReviewDraft::new("x".into(), "base".into());
     draft.version = 99;
-    store.save(&repo(), 1, &draft).unwrap();
+    fs::write(&path, serde_json::to_vec(&draft).unwrap()).unwrap();
     assert!(store.load(&repo(), 1).is_err());
 }
 #[test]
@@ -67,6 +72,9 @@ fn case_aliases_and_long_names_share_recoverable_state() {
         .save(&long, 1, &ReviewDraft::new("h".into(), "b".into()))
         .unwrap();
     assert!(store.load(&long, 1).unwrap().is_some());
+    let root = store.root.clone();
+    drop(store);
+    let store = DraftStore::maintenance(root).unwrap();
     let archived = store.archive(&long, 1).unwrap();
     assert!(archived.is_file());
     assert!(store.load(&long, 1).unwrap().is_none());
