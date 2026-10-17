@@ -29,7 +29,7 @@ def launch(root):
         [binary, "--demo", "--state-dir", root],
         stdin=slave, stdout=slave, stderr=slave,
         preexec_fn=child_setup,
-        env={**os.environ, "TERM": "xterm-256color"},
+        env={**os.environ, "TERM": "xterm-256color", "TZ": "America/Los_Angeles"},
     )
     return process, master, slave, before
 
@@ -63,7 +63,14 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
         # Actual activity and Help page/scroll decoding, without activating the
         # same number/global keys in the reading pane behind the popup.
         os.write(master, b"P")
-        output += wait_for(master, b"2026-10-15")
+        output += wait_for(master, b"2026-10-15 02:12 -07:00")
+        # Select exact activity through the sidebar, with nonselectable divider
+        # rows still occupying real terminal geometry.
+        for key in [b"\t", b"j", b"j", b"\r"]:
+            os.write(master, key)
+            output += drain(master)
+        os.write(master, b"\t")
+        output += drain(master)
         os.write(master, b"?")
         output += wait_for(master, b"Move selection")
         for key in [b"4", b"\x1b[F"]:
@@ -162,4 +169,4 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
     assert len(progress["reviewed"]) == 1
     saved_again = json.loads(paths[0].read_text())
     assert saved_again == saved, "navigation/progress changed review draft"
-print("PTY PASS: dated activity, compact paged Help/modal decoding, staged overview/exact preview, menus/diagnostics, section/file navigation, folds/local reviewed persistence, compact theme cancellation, split/tree/resize/raw controls, inline source binding/staging, Unicode, demo publication guard, restart recovery and terminal restoration")
+print("PTY PASS: local-time dated activity and sidebar activation, compact paged Help/modal decoding, staged overview/exact preview, menus/diagnostics, section/file navigation, folds/local reviewed persistence, compact theme cancellation, split/tree/resize/raw controls, inline source binding/staging, Unicode, demo publication guard, restart recovery and terminal restoration")

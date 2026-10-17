@@ -101,7 +101,7 @@ fn many_missing_patches_have_one_summary_local_explanations_and_no_false_rename_
     t.draw(|f| geometry = ui::draw(f, &mut app)).unwrap();
     assert!(text(&t).contains("19 unavailable"));
     for (i, entry) in app.sidebar_entries.iter().enumerate() {
-        let Some(index) = entry.file else { continue };
+        let Some(index) = entry.file() else { continue };
         let cell = &t.backend().buffer()[(geometry.sidebar.x + 1, geometry.sidebar.y + i as u16)];
         assert_eq!(
             cell.symbol() == "!",

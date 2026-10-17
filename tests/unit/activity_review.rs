@@ -194,7 +194,15 @@ fn activity_cards_are_separated_colored_and_never_source_targets() {
                 let cell = &t.backend().buffer()[(g.content.x + 2, g.content.y)];
                 assert_eq!(cell.fg, rgb(app.theme().added));
                 assert!(cell.modifier.contains(Modifier::BOLD));
-                assert!(text(&t, g.content).contains("2026-10-15 08:10 UTC"));
+                let event = app
+                    .pr
+                    .as_ref()
+                    .unwrap()
+                    .discussion
+                    .iter()
+                    .find(|e| e.key(0) == ActivityKey::Remote(ActivitySource::Review, 7))
+                    .unwrap();
+                assert!(painted.contains(&crate::activity::metadata(event)));
             }
             if row.text.starts_with("CHANGES REQUESTED") {
                 assert_eq!(
@@ -223,10 +231,10 @@ fn activity_identity_survives_inserted_events_edited_headers_and_reflow() {
     let mut t = Terminal::new(TestBackend::new(140, 30)).unwrap();
     app.receive(0, Ok(Response::Discussion(update(false))));
     render(&mut t, &mut app);
-    let band = Some(crate::document::Band::Activity(
+    let band = Some(crate::document::Band::Activity(ActivityKey::Remote(
         ActivitySource::Review,
-        Some(7),
-    ));
+        7,
+    )));
     let index = app.rows.iter().position(|r| r.band == band).unwrap();
     app.select_content(index, None);
     app.content_view.top = index;

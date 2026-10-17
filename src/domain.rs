@@ -332,6 +332,12 @@ pub enum ActivitySource {
     Review,
     Inline,
 }
+/// Stable remote identity or an explicitly load-local navigation coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKey {
+    Remote(ActivitySource, u64),
+    Transient(usize),
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PublishedReviewState {
     Approved,
@@ -385,6 +391,13 @@ pub struct DiscussionEntry {
     pub body: String,
     pub kind: DiscussionKind,
     pub posted_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+impl DiscussionEntry {
+    pub fn key(&self, index: usize) -> ActivityKey {
+        self.id.map_or(ActivityKey::Transient(index), |id| {
+            ActivityKey::Remote(self.kind.source(), id)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

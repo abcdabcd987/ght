@@ -42,7 +42,7 @@ fn text(t: &Terminal<TestBackend>, r: Rect) -> String {
 fn assert_section(app: &App, section: Section) {
     assert_eq!(app.rows[app.cursor].band, Some(Band::Section(section)));
     assert_eq!(
-        app.sidebar_entries[app.sidebar_cursor].section,
+        app.sidebar_entries[app.sidebar_cursor].section(),
         Some(section)
     );
     assert!(app.current_anchor().is_none());
@@ -53,7 +53,7 @@ fn semantic_sidebar_destinations_survive_tree_layout_and_source_navigation() {
     let (_dir, mut app) = fixture();
     let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
     render(&mut t, &mut app);
-    assert_eq!(app.sidebar_entries[0].section, Some(Section::Description));
+    assert_eq!(app.sidebar_entries[0].section(), Some(Section::Description));
     for (key, section) in [('p', Section::Description), ('P', Section::Discussion)] {
         press(&mut app, key);
         assert_section(&app, section);
@@ -68,12 +68,12 @@ fn semantic_sidebar_destinations_survive_tree_layout_and_source_navigation() {
         assert!(app.editor.is_none());
         press(&mut app, 'd');
         assert!(app.current_anchor().is_some());
-        assert_eq!(app.sidebar_entries[app.sidebar_cursor].file, Some(file));
+        assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(file));
     }
     press(&mut app, 'p');
     press(&mut app, 'J');
     assert_eq!(app.file, 1);
-    assert!(app.sidebar_entries[app.sidebar_cursor].file.is_some());
+    assert!(app.sidebar_entries[app.sidebar_cursor].file().is_some());
     app.select_sidebar(0);
     assert_section(&app, Section::Description);
 }
@@ -248,7 +248,7 @@ fn final_short_file_stays_at_top_after_jump_move_and_resize() {
     let entry = app
         .sidebar_entries
         .iter()
-        .position(|e| e.file == Some(file))
+        .position(|e| e.file() == Some(file))
         .unwrap();
     app.select_sidebar(entry);
     let g = render(&mut t, &mut app);
@@ -263,13 +263,19 @@ fn per_file_source_traversal_and_search_leave_section_selection() {
         press(&mut app, section);
         let source = app.rows.iter().position(|r| r.anchor.is_some()).unwrap();
         app.select_content(source, None);
-        assert_eq!(app.sidebar_entries[app.sidebar_cursor].file, Some(app.file));
+        assert_eq!(
+            app.sidebar_entries[app.sidebar_cursor].file(),
+            Some(app.file)
+        );
         press(&mut app, section);
         press(&mut app, '/');
         app.paste("expires_at");
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.current_anchor().is_some());
-        assert_eq!(app.sidebar_entries[app.sidebar_cursor].file, Some(app.file));
+        assert_eq!(
+            app.sidebar_entries[app.sidebar_cursor].file(),
+            Some(app.file)
+        );
     }
 }
 
@@ -528,7 +534,7 @@ fn sidebar_section_click_keeps_keyboard_ownership_and_modal_hints_are_passive() 
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Files);
     press(&mut app, 'j');
-    assert_eq!(app.sidebar_entries[app.sidebar_cursor].file, Some(0));
+    assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(0));
     press(&mut app, '/');
     let g = render(&mut t, &mut app);
     assert!(!text(&t, Rect::new(0, 2, 120, 1)).contains("Split"));

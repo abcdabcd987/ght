@@ -256,7 +256,7 @@ fn sidebar_drag_and_tree_hits_use_rendered_geometry_and_persist_width() {
     let directory = app
         .sidebar_entries
         .iter()
-        .position(|e| e.directory.is_some())
+        .position(|e| e.directory().is_some())
         .unwrap();
     let before = app.sidebar_entries.len();
     mouse(
@@ -482,11 +482,11 @@ fn tab_is_two_pane_navigation_and_file_jumps_do_not_visit_drafts() {
     app.sidebar_cursor = app
         .sidebar_entries
         .iter()
-        .position(|e| e.directory.as_deref() == Some("tests"))
+        .position(|e| e.directory() == Some("tests"))
         .unwrap();
     press(&mut app, 'K');
     assert!(!app.collapsed.contains("src"));
-    assert_eq!(app.sidebar_entries[app.sidebar_cursor].file, Some(0));
+    assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(0));
     assert_eq!(app.current_anchor().unwrap().path(), "src/cache.rs");
 }
 
@@ -946,11 +946,11 @@ fn sidebar_has_fixed_aligned_stats_in_tree_and_flat_and_headers_are_right_aligne
             .sidebar_entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.file.is_some())
+            .filter(|(_, e)| e.file().is_some())
         {
             let y = g.sidebar.y + (index - g.sidebar_start) as u16;
             let text = row_text(&terminal, g.sidebar, y);
-            let file = &app.pr.as_ref().unwrap().files[entry.file.unwrap()];
+            let file = &app.pr.as_ref().unwrap().files[entry.file().unwrap()];
             assert!(text.contains(crate::sidebar::status(&file.status)));
             assert!(
                 text.ends_with(&format!("+{} −{}", file.additions, file.deletions)),

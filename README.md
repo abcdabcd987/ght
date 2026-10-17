@@ -55,7 +55,10 @@ ght OWNER/REPO --pr 123 --no-local-git
   downloads or browser layout. Fenced/inline code stays literal; raw mode retains
   the original markup. CRLF prose is normalized without enabling terminal controls.
 - Separated activity entries for conversation comments, reviews, and inline
-  comments/replies, ordered by posting time with UTC dates. Review decisions are
+  comments/replies, ordered by posting time. Dates use the machine's local
+  timezone with a numeric UTC offset, on the same header line as the username
+  and available location/ID metadata (horizontal scrolling reveals long headers).
+  Review decisions are
   bold and colored; empty review messages still retain their decision.
   Undated entries are last, and failed/limited feeds remain visibly partial.
   This is not the complete GitHub event timeline or a resolved-thread view.
@@ -71,7 +74,10 @@ ght OWNER/REPO --pr 123 --no-local-git
   Unicode-aware clipping, and fixed source gutters.
 - Tree/flat file sidebar with status letters, aligned counts, collapsible folders
   and keyboard/drag resizing. Fresh profiles start wider; saved widths are retained.
-- Selectable PR Description and Activity destinations, uniform bold
+- Selectable PR Description and individual Activity destinations, with sidebar
+  dividers separating description, changed files and activity. Known activity
+  IDs survive refresh; missing destinations return to Activity rather than code.
+  Uniform bold
   keycap hints, a blank split seam, and a compact preview-friendly theme picker.
 - Foldable diff files and manually toggled **local reviewed** marks with M/N
   progress. Marks persist per profile/repository/PR and exact base/head; changed
@@ -81,7 +87,8 @@ ght OWNER/REPO --pr 123 --no-local-git
 - Keyboard navigation, mouse file/source selection, and wheel scrolling.
 - Concurrent API and local Git reads: recover missing text patches, expand
   context/full files, search the exact head repository, and compare against an
-  explicit local reviewed-head checkpoint. Git progress has its own footer row.
+  explicit local reviewed-head checkpoint. Git progress has its own footer row
+  above the bottom shortcut and draft-save status bar.
 - Source-anchored inline-comment composers below the selected line, with
   independent multiline drafts, autosave, explicit staging and restart recovery.
   Overall review messages use a separate composer.

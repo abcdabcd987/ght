@@ -262,6 +262,14 @@ impl App {
                 self.busy = true;
             }
             Ok(Response::Discussion(update)) => {
+                if self.pr.as_ref().is_none_or(|pr| {
+                    pr.summary.number != update.number
+                        || pr.summary.head_sha != update.head_sha
+                        || pr.base_sha != update.base_sha
+                }) {
+                    return;
+                }
+                self.reset_transient_activity();
                 if let Some(pr) = &mut self.pr
                     && pr.summary.number == update.number
                     && pr.summary.head_sha == update.head_sha
@@ -274,6 +282,7 @@ impl App {
                         DiscussionState::Partial
                     };
                     pr.warnings.extend(update.warnings);
+                    self.rebuild_sidebar();
                     self.rebuild_rows();
                     if !self.unsaved && self.editor.is_none() && self.draft_error.is_none() {
                         self.status = "Diff and available discussion loaded · ? controls".into();
@@ -289,7 +298,7 @@ impl App {
                     self.prs.len()
                 );
             }
-            Ok(Response::Loaded(pr)) => {
+            Ok(Response::Loaded(mut pr)) => {
                 // Refresh is not permission to overwrite an active or unsaved editor.
                 if self.unsaved || self.editor.is_some() {
                     self.status="Refresh finished but was not applied: finish/save or export your editor first.".into();
@@ -304,6 +313,21 @@ impl App {
                 } else {
                     None
                 };
+                let old_focus = self.focus;
+                let same_comparison = self.pr.as_ref().is_some_and(|old| {
+                    same && old.base_sha == pr.base_sha
+                        && old.summary.head_sha == pr.summary.head_sha
+                });
+                if same_comparison
+                    && pr.discussion_state == DiscussionState::Loading
+                    && pr.discussion.is_empty()
+                {
+                    // Keep current reading identity through progressive refresh,
+                    // not a pending jump that could steal subsequent navigation.
+                    pr.discussion = self.pr.as_ref().unwrap().discussion.clone();
+                } else {
+                    self.reset_transient_activity();
+                }
                 if self.pr.as_ref().is_none_or(|old| {
                     old.summary.number != pr.summary.number
                         || old.summary.head_sha != pr.summary.head_sha
@@ -341,7 +365,7 @@ impl App {
                 }
                 self.syntax.clear();
                 self.page = Page::Review;
-                self.focus = Focus::Content;
+                self.focus = if same { old_focus } else { Focus::Content };
                 // A failed load never replaces on-disk user data with an empty draft.
                 match self.store.load(&self.repo, number) {
                     Ok(draft) => {
@@ -502,7 +526,7 @@ impl App {
             if let Some(i) = self
                 .sidebar_entries
                 .iter()
-                .position(|e| e.file == Some(file))
+                .position(|e| e.file() == Some(file))
             {
                 self.sidebar_cursor = i;
                 self.sidebar_view.reveal(i, self.sidebar_entries.len());
@@ -625,13 +649,13 @@ impl App {
             })
             .cloned();
         let selected_band = self
-            .rows
-            .get(self.cursor)
+            .activity_header(self.cursor)
+            .or_else(|| self.rows.get(self.cursor))
             .filter(|r| r.band.is_some())
             .map(|r| (r.band, r.file, r.text.clone()));
         let top_band = self
-            .rows
-            .get(self.content_view.top)
+            .activity_header(self.content_view.top)
+            .or_else(|| self.rows.get(self.content_view.top))
             .filter(|r| r.band.is_some())
             .map(|r| (r.band, r.file, r.text.clone()));
         let top_anchor = self
@@ -644,6 +668,15 @@ impl App {
                     .or_else(|| row.right.as_ref().map(|c| &c.anchor))
             })
             .cloned();
+        let missing_activity =
+            |landmark: &Option<(Option<document::Band>, Option<usize>, String)>| {
+                landmark.as_ref().is_some_and(|(band, _, _)| {
+                    matches!(band, Some(document::Band::Activity(_)))
+                        && !rows.iter().any(|r| &r.band == band)
+                })
+            };
+        let lost_selected_activity = missing_activity(&selected_band);
+        let lost_top_activity = missing_activity(&top_band);
         self.rows = rows;
         self.row_width = source;
         self.full_row_width = band;
@@ -660,7 +693,10 @@ impl App {
                     && (r.text == text
                         || matches!(
                             band,
-                            Some(document::Band::File | document::Band::Activity(_, Some(_)))
+                            Some(
+                                document::Band::File
+                                    | document::Band::Activity(ActivityKey::Remote(..))
+                            )
                         ))
             })
         {
@@ -679,11 +715,26 @@ impl App {
                     && (r.text == text
                         || matches!(
                             band,
-                            Some(document::Band::File | document::Band::Activity(_, Some(_)))
+                            Some(
+                                document::Band::File
+                                    | document::Band::Activity(ActivityKey::Remote(..))
+                            )
                         ))
             })
         {
             self.cursor = i;
+        }
+        if let Some(section) = self
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::Section(document::Section::Discussion)))
+        {
+            if lost_selected_activity {
+                self.cursor = section;
+            }
+            if lost_top_activity {
+                self.content_view.top = section;
+            }
         }
         self.locate_editor();
     }
@@ -950,9 +1001,9 @@ impl App {
             .pr
             .as_ref()
             .map(|pr| {
-                sidebar::entries(&pr.files, self.prefs.tree, &Default::default())
+                sidebar::entries(pr, self.prefs.tree, &Default::default())
                     .into_iter()
-                    .filter_map(|entry| entry.file)
+                    .filter_map(|entry| entry.file())
                     .collect()
             })
             .unwrap_or_default();
@@ -982,7 +1033,7 @@ impl App {
         self.sidebar_cursor = self
             .sidebar_entries
             .iter()
-            .position(|e| e.file == Some(self.file))
+            .position(|e| e.file() == Some(self.file))
             .unwrap_or(0);
         self.sidebar_view
             .reveal(self.sidebar_cursor, self.sidebar_entries.len());
@@ -1016,56 +1067,72 @@ impl App {
         self.save_preferences()
     }
     pub fn rebuild_sidebar(&mut self) {
-        let section = self
+        let selection_visible = self.sidebar_view.contains(self.sidebar_cursor);
+        let target = self
             .sidebar_entries
             .get(self.sidebar_cursor)
-            .and_then(|e| e.section);
-        let directory = self
-            .sidebar_entries
-            .get(self.sidebar_cursor)
-            .and_then(|e| e.directory.clone());
+            .map(|e| e.target.clone());
         self.sidebar_entries = self.pr.as_ref().map_or_else(Vec::new, |pr| {
-            sidebar::entries(&pr.files, self.prefs.tree, &self.collapsed)
+            sidebar::entries(pr, self.prefs.tree, &self.collapsed)
         });
         self.sidebar_cursor = self
             .sidebar_entries
             .iter()
-            .position(|e| section.is_some() && e.section == section)
+            .position(|e| e.selectable() && Some(&e.target) == target.as_ref())
             .or_else(|| {
-                self.sidebar_entries
-                    .iter()
-                    .position(|e| directory.is_some() && e.directory == directory)
+                matches!(target, Some(sidebar::Target::Activity(_)))
+                    .then(|| {
+                        self.sidebar_entries
+                            .iter()
+                            .position(|e| e.section() == Some(document::Section::Discussion))
+                    })
+                    .flatten()
             })
             .or_else(|| {
-                if self.cursor == 0 && section.is_none() && directory.is_none() {
+                if self.cursor == 0 && target.is_none() {
                     return Some(0);
                 }
                 self.sidebar_entries
                     .iter()
-                    .position(|e| e.file == Some(self.file))
+                    .position(|e| e.file() == Some(self.file))
             })
-            .unwrap_or(
-                self.sidebar_cursor
-                    .min(self.sidebar_entries.len().saturating_sub(1)),
-            );
+            .unwrap_or(0);
+        if selection_visible {
+            self.sidebar_view
+                .reveal(self.sidebar_cursor, self.sidebar_entries.len());
+        }
     }
-    pub fn select_sidebar(&mut self, index: usize) {
-        self.sidebar_cursor = index.min(self.sidebar_entries.len().saturating_sub(1));
+    /// Returns false for separators/unpainted rows; callers must not activate
+    /// the previously selected item when a hit is rejected.
+    pub fn select_sidebar(&mut self, index: usize) -> bool {
+        if self
+            .sidebar_entries
+            .get(index)
+            .is_none_or(|entry| !entry.selectable())
+        {
+            return false;
+        }
+        self.sidebar_cursor = index;
         self.sidebar_view
             .reveal(self.sidebar_cursor, self.sidebar_entries.len());
+        if let Some(key) = self.sidebar_entries[index].activity() {
+            self.jump_activity(key);
+            self.focus = Focus::Files;
+            return true;
+        }
         if let Some(section) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
-            .and_then(|e| e.section)
+            .and_then(|e| e.section())
         {
             self.jump_section(section);
             self.focus = Focus::Files;
-            return;
+            return true;
         }
         if let Some(file) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
-            .and_then(|e| e.file)
+            .and_then(|e| e.file())
         {
             self.file = file;
             if !self.prefs.all_files {
@@ -1074,12 +1141,22 @@ impl App {
             self.jump_diff();
             self.focus = Focus::Files;
         }
+        true
     }
     pub fn toggle_directory(&mut self) {
+        if let Some(key) = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .and_then(|e| e.activity())
+        {
+            self.jump_activity(key);
+            self.focus = Focus::Files;
+            return;
+        }
         if let Some(section) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
-            .and_then(|e| e.section)
+            .and_then(|e| e.section())
         {
             self.jump_section(section);
             self.focus = Focus::Files;
@@ -1088,7 +1165,7 @@ impl App {
         if let Some(path) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
-            .and_then(|e| e.directory.clone())
+            .and_then(|e| e.directory().map(str::to_owned))
         {
             if !self.collapsed.remove(&path) {
                 self.collapsed.insert(path);
@@ -1098,6 +1175,71 @@ impl App {
     }
     pub fn set_sidebar_width(&mut self, width: u16) {
         self.prefs.sidebar_width = width.clamp(16, 200);
+    }
+    /// Non-source activity prose belongs to its typed header, not a numeric
+    /// screen row. Reprojection may return to that header, never to nearby code.
+    fn activity_header(&self, index: usize) -> Option<&DocRow> {
+        let row = self.rows.get(index)?;
+        if row.file.is_some() {
+            return None;
+        }
+        self.rows[..=index]
+            .iter()
+            .rev()
+            .find(|r| r.band.is_some())
+            .filter(|r| matches!(r.band, Some(document::Band::Activity(_))))
+    }
+    fn reset_transient_activity(&mut self) {
+        let section = self
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::Section(document::Section::Discussion)))
+            .unwrap_or(0);
+        for index in [&mut self.cursor, &mut self.content_view.top] {
+            if self
+                .rows
+                .iter()
+                .take(index.saturating_add(1))
+                .rev()
+                .find_map(|r| r.band)
+                .is_some_and(|band| {
+                    matches!(band, document::Band::Activity(ActivityKey::Transient(_)))
+                })
+            {
+                *index = section;
+            }
+        }
+        if self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .is_some_and(|e| matches!(e.activity(), Some(ActivityKey::Transient(_))))
+        {
+            self.sidebar_cursor = self
+                .sidebar_entries
+                .iter()
+                .position(|e| e.section() == Some(document::Section::Discussion))
+                .unwrap_or(0);
+        }
+    }
+    pub fn jump_activity(&mut self, key: ActivityKey) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::Activity(key)))
+        {
+            self.cursor = index;
+            self.content_view.top = index;
+            self.horizontal = 0;
+            self.focus = Focus::Content;
+            if let Some(index) = self
+                .sidebar_entries
+                .iter()
+                .position(|e| e.activity() == Some(key))
+            {
+                self.sidebar_cursor = index;
+                self.sidebar_view.reveal(index, self.sidebar_entries.len());
+            }
+        }
     }
     pub fn jump_section(&mut self, section: document::Section) {
         if let Some(index) = self
@@ -1114,7 +1256,7 @@ impl App {
             if let Some(index) = self
                 .sidebar_entries
                 .iter()
-                .position(|e| e.section == Some(section))
+                .position(|e| e.section() == Some(section))
             {
                 self.sidebar_cursor = index;
                 self.sidebar_view.reveal(index, self.sidebar_entries.len());
@@ -1127,12 +1269,21 @@ impl App {
         if let Some(side) = side {
             self.side = side;
         }
+        if let Some(document::Band::Activity(key)) =
+            self.activity_header(self.cursor).and_then(|r| r.band)
+            && let Some(i) = self
+                .sidebar_entries
+                .iter()
+                .position(|e| e.activity() == Some(key))
+        {
+            self.sidebar_cursor = i;
+        }
         if let Some(document::Band::Section(section)) =
             self.rows.get(self.cursor).and_then(|r| r.band)
             && let Some(i) = self
                 .sidebar_entries
                 .iter()
-                .position(|e| e.section == Some(section))
+                .position(|e| e.section() == Some(section))
         {
             self.sidebar_cursor = i;
         }
@@ -1141,7 +1292,7 @@ impl App {
             if let Some(i) = self
                 .sidebar_entries
                 .iter()
-                .position(|e| e.file == Some(file))
+                .position(|e| e.file() == Some(file))
             {
                 self.sidebar_cursor = i;
             }
@@ -1172,11 +1323,19 @@ impl App {
                     self.select_content(bounded(self.cursor, amount, self.rows.len()), None)
                 }
                 Focus::Files => {
-                    self.select_sidebar(bounded(
-                        self.sidebar_cursor,
-                        amount,
-                        self.sidebar_entries.len(),
-                    ));
+                    let selectable: Vec<_> = self
+                        .sidebar_entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, e)| e.selectable().then_some(i))
+                        .collect();
+                    if !selectable.is_empty() {
+                        let current = selectable
+                            .iter()
+                            .position(|&i| i == self.sidebar_cursor)
+                            .unwrap_or(0);
+                        self.select_sidebar(selectable[bounded(current, amount, selectable.len())]);
+                    }
                 }
                 Focus::Drafts => {
                     self.draft_preview_scroll = 0;
@@ -1197,7 +1356,7 @@ impl App {
         if let Some(index) = self
             .sidebar_entries
             .iter()
-            .position(|e| e.file == Some(self.file))
+            .position(|e| e.file() == Some(self.file))
         {
             self.sidebar_cursor = index;
             self.sidebar_view.reveal(index, self.sidebar_entries.len());
@@ -1227,7 +1386,7 @@ impl App {
             Focus::Files => self
                 .sidebar_entries
                 .get(self.sidebar_cursor)
-                .and_then(|e| e.file),
+                .and_then(|e| e.file()),
             Focus::Content => self.rows.get(self.cursor).and_then(|r| r.file),
             Focus::Drafts => None,
         }
@@ -1630,6 +1789,9 @@ impl App {
             }
             _ if self.page == Page::List => {}
             KeyCode::Char('o' | 'O') => {
+                let selected_file = self
+                    .action_file()
+                    .context("Select a file or diff line for context")?;
                 ensure!(
                     self.local.qualified,
                     "Wait for Git comparison qualification; status bar shows progress"
@@ -1637,7 +1799,7 @@ impl App {
                 let file = self
                     .pr
                     .as_ref()
-                    .and_then(|pr| pr.files.get(self.file))
+                    .and_then(|pr| pr.files.get(selected_file))
                     .context("no selected file")?
                     .clone();
                 self.local.context_cursor = self.current_anchor().map(|a| (a.side(), a.line()));
