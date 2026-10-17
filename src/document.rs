@@ -368,6 +368,8 @@ pub fn build(
                 crate::sidebar::status(&file.status),
                 if file.coverage.is_unavailable() {
                     " · ! patch unavailable"
+                } else if file.coverage == PatchCoverage::Local {
+                    " · local Git · read-only"
                 } else {
                     ""
                 }

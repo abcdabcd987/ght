@@ -6,6 +6,9 @@ For the delivered slice, see [prototype qualification](design/008-prototype-qual
 and the [README](../README.md) for installation, keys, and recovery.
 The subsequent [reading iteration](design/009-reading-iteration.md) adds progressive
 loading, PR URLs, split/continuous diffs, Markdown, themes, and sidebar controls.
+The [local Git iteration](design/013-local-git.md) adds asynchronous missing-patch
+recovery, context/full-file reads, repository search and local review checkpoints,
+with exact-object acquisition and measured limits.
 
 The numbered files below split the existing Project Files documents into repository-owned topics. They preserve earlier requirements, proposals, evidence links, and unanswered questions. Historical research is not fresh verification or approval of a dependency graph. The current milestone documents take precedence over old delivery sequencing and the research-only restriction.
 

@@ -1,0 +1,558 @@
+use super::*;
+use std::{process::Command, sync::Arc};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    repo: PathBuf,
+    store: GitStore,
+    ready: Ready,
+    cancel: AtomicBool,
+    progress: Progress,
+}
+fn git(path: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("origin");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "uploadpack.allowFilter", "true"]);
+    git(&repo, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    fs::write(
+        repo.join("changed.rs"),
+        (1..=100)
+            .map(|i| format!("let value_{i} = {i};\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    fs::write(repo.join("unchanged.txt"), "needle in unchanged file\n").unwrap();
+    fs::write(
+        repo.join("spaces\tand\nnewlines.txt"),
+        "needle unusual path\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let base: Oid = git(&repo, &["rev-parse", "HEAD"]).try_into().unwrap();
+    let text = fs::read_to_string(repo.join("changed.rs"))
+        .unwrap()
+        .replace("let value_50 = 50;", "let value_50 = 500; // needle");
+    fs::write(repo.join("changed.rs"), text).unwrap();
+    fs::write(repo.join("added.txt"), "new source\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "head"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]).try_into().unwrap();
+    let mut store = GitStore::new(
+        &dir.path().join("state"),
+        &"example/repo".parse().unwrap(),
+        "github.com",
+    )
+    .unwrap();
+    store.remote = format!("file://{}", repo.display());
+    store.file_transport = true;
+    let comparison = Comparison {
+        snapshot: Snapshot {
+            number: 7,
+            base: base.clone(),
+            head,
+        },
+        merge_base: base,
+    };
+    let cancel = AtomicBool::new(false);
+    let progress = Arc::new(std::sync::Mutex::new(String::new()));
+    let ready = store.prepare(comparison, &cancel, &progress).unwrap();
+    Fixture {
+        _dir: dir,
+        repo,
+        store,
+        ready,
+        cancel,
+        progress,
+    }
+}
+#[test]
+fn exact_git_recovery_context_search_and_review_checkpoint_roundtrip() {
+    let f = fixture();
+    let promised = f.ready.new["changed.rs"].oid.clone();
+    assert_eq!(
+        f.store
+            .missing(std::slice::from_ref(&promised), &f.cancel, &f.progress)
+            .unwrap(),
+        vec![promised.clone()]
+    );
+    let changed = f
+        .store
+        .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
+        .unwrap();
+    assert!(
+        f.store
+            .missing(&[promised], &f.cancel, &f.progress)
+            .unwrap()
+            .is_empty()
+    );
+    let mut missing = changed.clone();
+    missing.coverage = PatchCoverage::Missing;
+    missing.lines.clear();
+    missing.review_lines = None;
+    let recovery = f
+        .store
+        .recover(&f.ready, &[missing], &f.cancel, &f.progress)
+        .unwrap();
+    assert_eq!(recovery.files.len(), 1);
+    assert_eq!(recovery.files[0].review_lines, Some(Vec::new()));
+    let expanded = f
+        .store
+        .context(
+            &f.ready,
+            &changed,
+            ContextSize::Expanded,
+            &f.cancel,
+            &f.progress,
+        )
+        .unwrap();
+    let full = f
+        .store
+        .context(
+            &f.ready,
+            &changed,
+            ContextSize::Full,
+            &f.cancel,
+            &f.progress,
+        )
+        .unwrap();
+    assert!(expanded.files[0].lines.len() > changed.lines.len());
+    assert!(full.files[0].lines.iter().any(|l| l.new_line == Some(100)));
+    let result = f
+        .store
+        .search(&f.ready, "needle".into(), &f.cancel, &f.progress)
+        .unwrap();
+    assert_eq!(result.hits.len(), 3);
+    let hit = result
+        .hits
+        .iter()
+        .find(|h| h.path == "unchanged.txt")
+        .unwrap();
+    assert!(
+        f.store
+            .open_hit(&f.ready, hit, &f.cancel, &f.progress)
+            .unwrap()
+            .files[0]
+            .lines[0]
+            .text
+            .contains("needle")
+    );
+    assert!(result.hits.iter().any(|h| h.path.contains('\n')));
+    assert!(
+        f.store
+            .search(&f.ready, "no-match".into(), &f.cancel, &f.progress)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    f.store
+        .checkpoint(&f.ready.comparison.snapshot, &f.cancel, &f.progress)
+        .unwrap();
+    assert!(
+        f.store
+            .since(&f.ready, &f.cancel, &f.progress)
+            .unwrap()
+            .files
+            .is_empty()
+    );
+    fs::write(f.repo.join("later.txt"), "later\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-qm", "later"]);
+    let mut next = f.ready.comparison.clone();
+    next.snapshot.head = git(&f.repo, &["rev-parse", "HEAD"]).try_into().unwrap();
+    let ready = f.store.prepare(next, &f.cancel, &f.progress).unwrap();
+    let since = f.store.since(&ready, &f.cancel, &f.progress).unwrap();
+    assert_eq!(since.files.len(), 1);
+    assert_eq!(since.files[0].path, "later.txt");
+}
+#[test]
+fn invalid_identity_historical_merge_and_local_publication_are_rejected() {
+    assert!(Oid::try_from("--upload-pack=evil".to_string()).is_err());
+    let f = fixture();
+    let mut local = f
+        .store
+        .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
+        .unwrap();
+    let line = local
+        .lines
+        .iter()
+        .find(|l| l.kind == LineKind::Added)
+        .unwrap();
+    let mut pr = crate::demo::pull_request();
+    pr.summary.head_sha = f.ready.comparison.snapshot.head.as_str().into();
+    pr.base_sha = f.ready.comparison.snapshot.base.as_str().into();
+    let anchor = line_anchor(&pr.summary.head_sha, &pr.base_sha, &local.path, line).unwrap();
+    pr.files = vec![local.clone()];
+    assert!(
+        ReviewRequest::checked(
+            &pr,
+            &pr.summary.head_sha,
+            &pr.base_sha,
+            "".into(),
+            ReviewDecision::Comment,
+            vec![(anchor.clone(), "text".into())]
+        )
+        .is_err()
+    );
+    local.review_lines = None;
+    pr.files = vec![local.clone()];
+    assert!(!pr.allows_review_anchor(&anchor));
+    local.coverage = PatchCoverage::Complete;
+    pr.files = vec![local.clone()];
+    assert!(
+        ReviewRequest::checked(
+            &pr,
+            &pr.summary.head_sha,
+            &pr.base_sha,
+            "".into(),
+            ReviewDecision::Comment,
+            vec![(anchor, "text".into())]
+        )
+        .is_ok()
+    );
+    let mut wrong = f.ready.clone();
+    wrong.comparison.merge_base = wrong.comparison.snapshot.head.clone();
+    assert!(
+        f.store
+            .recover(&wrong, &[local], &f.cancel, &f.progress)
+            .is_err()
+    );
+}
+#[test]
+fn binary_symlink_and_hostile_cache_configuration_are_not_executed() {
+    let f = fixture();
+    let sentinel = f._dir.path().join("executed");
+    fs::write(
+        f.store.root.join("config"),
+        format!(
+            "{}\n[alias]\n\tcat-file = !touch {}\n",
+            f.store.config(),
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    assert!(
+        f.store
+            .search(&f.ready, "needle".into(), &f.cancel, &f.progress)
+            .is_err()
+    );
+    assert!(!sentinel.exists());
+    fs::write(f.store.root.join("config"), f.store.config()).unwrap();
+    let mut entry = f.ready.new.get("changed.rs").unwrap().clone();
+    entry.mode = "120000".into();
+    assert!(f.store.blob(Some(&entry), &f.cancel, &f.progress).is_err());
+    f.cancel.store(true, Ordering::Relaxed);
+    assert!(
+        f.store
+            .context(
+                &f.ready,
+                &f.store
+                    .file(
+                        &f.ready,
+                        "changed.rs",
+                        None,
+                        3,
+                        &AtomicBool::new(false),
+                        &f.progress
+                    )
+                    .unwrap(),
+                ContextSize::Full,
+                &f.cancel,
+                &f.progress
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn real_owned_worker_prepares_recovers_searches_and_cancels_without_network() {
+    use crate::local_worker::{Action, Reply, Worker};
+    let f = fixture();
+    let mut file = f
+        .store
+        .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
+        .unwrap();
+    file.coverage = PatchCoverage::Missing;
+    file.lines.clear();
+    let snapshot = f.ready.comparison.snapshot.clone();
+    atomic_json(&f.store.comparison_path(&snapshot), &f.ready.comparison).unwrap();
+    let mut worker = Worker::with_store(
+        f.store,
+        "example/repo".parse().unwrap(),
+        "github.com".into(),
+    )
+    .unwrap();
+    worker.set_snapshot(snapshot.clone()).unwrap();
+    let next = |worker: &Worker| {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(event) = worker.poll() {
+                return event;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(matches!(next(&worker).result.unwrap(), Reply::Ready));
+    let mut pr = crate::demo::pull_request();
+    pr.summary.number = snapshot.number;
+    pr.summary.head_sha = snapshot.head.as_str().into();
+    pr.base_sha = snapshot.base.as_str().into();
+    pr.files = vec![file];
+    let spec = crate::projection::ViewSpec {
+        generation: 1,
+        selected: 0,
+        prefs: Default::default(),
+        width: 80,
+        theme: crate::theme::catalog()[0].clone(),
+    };
+    worker
+        .request(0, Action::Recover(5, Box::new(pr), spec))
+        .unwrap();
+    match next(&worker).result.unwrap() {
+        Reply::Recovered(5, result) => assert_eq!(result.files.len(), 1),
+        _ => panic!("wrong worker reply"),
+    }
+    worker.request(9, Action::Search("needle".into())).unwrap();
+    let event = next(&worker);
+    assert_eq!(event.id, 9);
+    assert_eq!(event.snapshot, snapshot);
+    assert!(matches!(event.result.unwrap(), Reply::Search(s) if s.hits.len() == 3));
+    worker.request(19, Action::Search("needle".into())).unwrap();
+    worker.request(0, Action::Mark).unwrap();
+    let until = std::time::Instant::now();
+    while !worker
+        .progress
+        .lock()
+        .unwrap()
+        .contains("local checkpoint saved")
+    {
+        assert!(until.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Serial Mark has started: Search's real completion is already queued.
+    let stale_progress = worker.progress.clone();
+    worker.stop();
+    *stale_progress.lock().unwrap() = "Receiving objects: obsolete".into();
+    assert!(worker.progress.lock().unwrap().contains("paused"));
+    worker.restart().unwrap();
+    *stale_progress.lock().unwrap() = "Receiving objects: obsolete".into();
+    assert!(!worker.progress.lock().unwrap().contains("obsolete"));
+    let event = next(&worker);
+    assert_eq!(event.id, 0);
+    assert!(matches!(event.result.unwrap(), Reply::Ready));
+    worker.stop();
+    assert!(worker.request(10, Action::Since).is_err());
+    let start = std::time::Instant::now();
+    drop(worker);
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn managed_cache_rejects_common_directory_indirection() {
+    let f = fixture();
+    fs::write(
+        f.store.root.join("commondir"),
+        format!("{}\n", f.repo.join(".git").display()),
+    )
+    .unwrap();
+    assert!(
+        f.store
+            .command()
+            .unwrap_err()
+            .to_string()
+            .contains("common directory")
+    );
+}
+#[test]
+fn decoded_budget_counts_repeated_source_even_when_objects_are_shared() {
+    let lines = vec![DiffLine {
+        kind: LineKind::Added,
+        old_line: None,
+        new_line: Some(1),
+        text: "+repeat".into(),
+    }];
+    let mut remaining = (10, 15);
+    assert!(charge(&lines, &mut remaining));
+    assert!(charge(&lines, &mut remaining));
+    assert!(!charge(&lines, &mut remaining));
+    assert_eq!(remaining, (8, 1));
+    let mut remaining = (0, 100);
+    assert!(!charge(&lines, &mut remaining));
+}
+
+#[test]
+fn expanded_context_keeps_left_source_and_search_source_is_neutral() {
+    let f = fixture();
+    let file = f
+        .store
+        .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
+        .unwrap();
+    let mut full = f
+        .store
+        .context(&f.ready, &file, ContextSize::Full, &f.cancel, &f.progress)
+        .unwrap();
+    full.line = Some((Side::Left, 50));
+    let themes = crate::theme::catalog();
+    let theme = &themes[crate::theme::resolve(&themes, "github-dark-default").unwrap()];
+    let prefs = crate::preferences::Preferences {
+        layout: crate::preferences::DiffLayout::Split,
+        ..Default::default()
+    };
+    let original = crate::demo::pull_request();
+    let read = crate::reading::ReadDocument::new(full, &original, &prefs, theme);
+    let anchor = read.rows[read.cursor]
+        .selected_anchor(read.layout, read.side)
+        .unwrap();
+    assert_eq!((anchor.side(), anchor.line()), (Side::Left, 50));
+    let hit = Hit {
+        path: "unchanged.txt".into(),
+        line: 1,
+        text: String::new(),
+    };
+    let source = f
+        .store
+        .open_hit(&f.ready, &hit, &f.cancel, &f.progress)
+        .unwrap();
+    assert!(
+        source.files[0]
+            .lines
+            .iter()
+            .all(|l| l.kind == LineKind::Context && l.text.starts_with(' '))
+    );
+    let read = crate::reading::ReadDocument::new(source, &original, &prefs, theme);
+    assert_eq!(read.layout, crate::preferences::DiffLayout::Unified);
+    assert_eq!(prefs.layout, crate::preferences::DiffLayout::Split);
+    assert!(read.rows.iter().all(|r| r.kind != LineKind::Added));
+}
+
+#[test]
+fn unified_expansion_keeps_right_replacement_not_same_number_left() {
+    let f = fixture();
+    let file = f
+        .store
+        .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
+        .unwrap();
+    let mut full = f
+        .store
+        .context(&f.ready, &file, ContextSize::Full, &f.cancel, &f.progress)
+        .unwrap();
+    full.line = Some((Side::Right, 50));
+    let prefs = crate::preferences::Preferences {
+        layout: crate::preferences::DiffLayout::Unified,
+        ..Default::default()
+    };
+    let themes = crate::theme::catalog();
+    let read =
+        crate::reading::ReadDocument::new(full, &crate::demo::pull_request(), &prefs, &themes[0]);
+    let anchor = read.rows[read.cursor]
+        .selected_anchor(read.layout, read.side)
+        .unwrap();
+    assert_eq!((anchor.side(), anchor.line()), (Side::Right, 50));
+    assert!(
+        read.rows[read.cursor]
+            .right
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("500")
+    );
+}
+
+#[test]
+fn old_path_reads_deletions_renames_and_binary_since_is_explicit_failure() {
+    let f = fixture();
+    f.store
+        .checkpoint(&f.ready.comparison.snapshot, &f.cancel, &f.progress)
+        .unwrap();
+    let saved = fs::read(f.store.state.join("7.json")).unwrap();
+    let mut base_only = f.ready.clone();
+    base_only.comparison.snapshot.base = "c".repeat(40).try_into().unwrap();
+    let same = f.store.since(&base_only, &f.cancel, &f.progress).unwrap();
+    assert!(same.files.is_empty());
+    assert!(same.title.contains("base also changed"));
+    fs::rename(f.repo.join("changed.rs"), f.repo.join("renamed.rs")).unwrap();
+    fs::remove_file(f.repo.join("unchanged.txt")).unwrap();
+    fs::write(f.repo.join("zbinary.bin"), b"binary\0source").unwrap();
+    fs::write(f.repo.join("many.txt"), "match me\n".repeat(510)).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("match me", f.repo.join("link")).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-qm", "rename delete binary"]);
+    let mut comparison = f.ready.comparison.clone();
+    comparison.snapshot.head = git(&f.repo, &["rev-parse", "HEAD"]).try_into().unwrap();
+    let ready = f.store.prepare(comparison, &f.cancel, &f.progress).unwrap();
+    let search = f
+        .store
+        .search(&ready, "match me".into(), &f.cancel, &f.progress)
+        .unwrap();
+    assert!(search.limited);
+    assert_eq!(search.hits.len(), 500);
+    assert!(search.hits.iter().all(|h| h.path == "many.txt"));
+    assert!(
+        f.store
+            .search(&ready, "binary".into(), &f.cancel, &f.progress)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    let renamed = f
+        .store
+        .file(
+            &ready,
+            "renamed.rs",
+            Some("changed.rs"),
+            MAX_ROWS,
+            &f.cancel,
+            &f.progress,
+        )
+        .unwrap();
+    assert_eq!(renamed.previous_path.as_deref(), Some("changed.rs"));
+    assert!(renamed.lines.iter().any(|l| l.old_line == Some(50)));
+    assert!(renamed.lines.iter().any(|l| l.new_line == Some(50)));
+    let deleted = f
+        .store
+        .file(
+            &ready,
+            "unchanged.txt",
+            None,
+            MAX_ROWS,
+            &f.cancel,
+            &f.progress,
+        )
+        .unwrap();
+    assert!(
+        deleted
+            .lines
+            .iter()
+            .any(|l| l.old_line == Some(1) && l.new_line.is_none())
+    );
+    let error = f
+        .store
+        .since(&ready, &f.cancel, &f.progress)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("binary") || error.contains("symlink"));
+    assert_eq!(fs::read(f.store.state.join("7.json")).unwrap(), saved);
+}

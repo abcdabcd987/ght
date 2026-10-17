@@ -26,6 +26,7 @@ pub fn pull_request() -> PullRequest {
                 patch: Some(patch.into()),
                 lines,
                 coverage: PatchCoverage::Complete,
+                review_lines: None,
             }
         })
         .collect();

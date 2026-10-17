@@ -1,4 +1,36 @@
 use super::*;
+
+#[test]
+fn git_progress_has_its_own_row_without_hiding_save_failure_at_minimum_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        "example/demo".parse().unwrap(),
+        "demo".into(),
+        true,
+        crate::drafts::DraftStore::new(dir.path().into()).unwrap(),
+    );
+    app.receive(0, Ok(Response::Loaded(crate::demo::pull_request())));
+    app.local.enabled = true;
+    app.local.status = "Git: Receiving objects: 42%".into();
+    app.status = "SAVE FAILED: preserve these words".into();
+    app.unsaved = true;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(55, 12)).unwrap();
+    terminal
+        .draw(|f| {
+            draw(f, &mut app);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text = buffer
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(text.contains("SAVE FAILED: preserve these words"));
+    assert!(text.contains("Git: Receiving objects: 42%"));
+    assert!(text.contains("UNSAVED"));
+    assert!(!app.input_suspended);
+}
 use crate::{demo, drafts::DraftStore};
 use ratatui::{Terminal, backend::TestBackend};
 fn fixture() -> (tempfile::TempDir, App) {

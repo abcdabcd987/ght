@@ -6,7 +6,8 @@ This is an **iterating prototype**, not the whole [product specification](docs/0
 ## Try it
 
 You need a current Rust toolchain and, for live repositories, the
-[GitHub CLI](https://cli.github.com/) authenticated to GitHub.com.
+[GitHub CLI](https://cli.github.com/) authenticated to GitHub.com. Background
+repository reading also needs system Git (qualified with Git 2.53 on Linux).
 
 ```sh
 git clone https://github.com/abcdabcd987/ght.git
@@ -36,6 +37,10 @@ For a read-only diagnostic without a terminal:
 ```sh
 ght --demo --check
 ght OWNER/REPO --pr 123 --check --timings
+# Also wait for exact-object Git preparation and recovery:
+ght OWNER/REPO --pr 123 --check --check-local
+# Disable background Git, retaining the API-only reader:
+ght OWNER/REPO --pr 123 --no-local-git
 ```
 
 ## What works
@@ -60,6 +65,9 @@ ght OWNER/REPO --pr 123 --check --timings
   and keyboard/drag resizing. Fresh profiles start wider; saved widths are retained.
 - All 65 bundled Hunk theme palettes in true color, with preview and persistence.
 - Keyboard navigation, mouse file/source selection, and wheel scrolling.
+- Concurrent API and local Git reads: recover missing text patches, expand
+  context/full files, search the exact head repository, and compare against an
+  explicit local reviewed-head checkpoint. Git progress has its own footer row.
 - Multiline overall-review and independent inline-comment drafts; autosave,
   explicit staging, and restart recovery.
 - Comment, approve, or request changes with a preview and explicit `y`
@@ -93,6 +101,12 @@ ght OWNER/REPO --pr 123 --check --timings
 | `[` / `]`; drag divider | Shrink / grow sidebar |
 | `t` | Theme picker: `j`/`k` preview, `Enter` save, `Esc` cancel |
 | `/`, `n` / `N` | Search the displayed document (all files when enabled); next/previous match |
+| `o` / `O` | Local comparison with 30 context lines; again for full-file context; again or Esc returns |
+| `Ctrl+f` | Literal repository search at the exact PR head, including unchanged files; Enter opens a hit |
+| `Esc` in local reads | Source hit → prior results/query selection → original PR view |
+| `Ctrl+g` | Pause background Git; resume/retry when paused or failed |
+| `B` | Save an explicit **local** reviewed-head checkpoint; never publish a review |
+| `b` | Show the net old-head → current-head changes since that checkpoint |
 | `c` | Compose/edit a comment on the selected source line |
 | `r` | Compose overall review message |
 | `D` | Show/focus drafts; `Space` stages/unstages an inline draft |
@@ -139,7 +153,7 @@ replacement work beyond 512 KiB per file, retains ordinary row coloring. Each
 pair uses the library's 2 ms approximate-diff deadline; this is not a hard
 worker/thread shutdown guarantee. These limits never remove source text.
 
-Only patch context is available, not whole files. Old/new sides are parsed
+API views start with patch context; local views can expand it. Old/new sides are parsed
 separately; parsing resets at hunk gaps. Unknown syntaxes and parsing errors stay
 plain. Lines over 16 KiB stay plain through the next hunk; after 512 KiB of source
 per file the remainder stays plain. These limits affect colors, not readable
@@ -171,7 +185,72 @@ TYPESCRIPT_PATH=/tmp/ght-theme-tools/node_modules/typescript \
 
 ## Your drafts and safety
 
-The status bar shows the actual state directory. The default comes from your OS
+### Background Git and local reading
+
+API reading never waits for a clone-complete barrier. One separate owned worker
+resolves the exact base/head comparison, fetches blobless shallow commits/trees
+into an app-owned **bare** cache, then explicitly fetches needed blob objects.
+No checkout, branch switching, repository code, hooks, external diff/textconv,
+submodule initialization or LFS materialization is performed.
+
+Recovery checks file identities and every available API source line against the
+proposed old/new objects. Missing text patches must also match GitHub's reported
+added/deleted counts. A historical merged comparison that cannot be qualified
+stays unavailable; an empty local diff is not treated as proof of no PR changes.
+Zero-text-edit rename metadata is still metadata, not verified byte equality.
+
+Recovered patches are automatically shown in the normal document, labeled
+**local Git / read-only**. They do not enlarge inline-publication eligibility:
+only coordinates backed by the canonical API patch can be submitted. Expanded,
+full-file, search-result and since-checkpoint views are read-only auxiliary views.
+They preserve the original PR cursor, viewport, horizontal offset and preferences
+on return. Context expansion retains the selected old/new source coordinate;
+unchanged search hits use a neutral, single-column source view.
+Auxiliary documents currently support `j/k`, Up/Down, PageUp/PageDown,
+Home/End, `h/l/0`, split-side arrows, wheel scrolling, Esc and `Ctrl+g`;
+`o` cycles context/full-file comparisons, not search hits or checkpoint diffs.
+They inherit the layout selected before opening; menus, `/ n/N`, `z`, layout
+toggles and modifier-arrow shortcuts remain canonical-PR-view controls.
+
+Repository search is case-sensitive literal text, not a persistent index. It
+explicitly prepares the head's regular-file blobs before searching. Binary files
+and submodules are excluded; results stop at 500 with a **limited** label.
+Errors/cancellation are never reported as a definitive zero-match result.
+
+`B` advances the checkpoint only when explicitly requested. Opening a PR,
+navigating and sending a GitHub review do not advance it. `b` compares the saved
+head with the current head, not semantic range-diff; a base-only change is
+disclosed even if the head diff is empty. Force-pushed heads are retained in the
+cache when available. Missing old objects fail explicitly. A since-comparison
+containing unsupported binary/symlink/gitlink/oversized content currently fails
+as a whole rather than silently omitting it.
+
+Cache objects and comparison evidence live under
+`<host>/<account>/git-cache/`; durable checkpoint metadata is under
+`<host>/<account>/reviewed/`. Neither is mixed with drafts or `view.json`.
+There is no automatic cache eviction. Removing only the cache while ght is
+closed preserves drafts/checkpoint metadata, but old unreachable objects may
+then be impossible to reacquire.
+
+Bounds: 120 seconds per Git command, 64 MiB command output, 16 MiB per text blob,
+200,000 rows and 64 MiB decoded text per recovered/since result, 128 MiB for API
+source verification, 1,000 files per since-comparison, and a 2 GiB cache threshold.
+Disk is checked before/after commands and periodically during them; this is not a
+byte-exact network-transfer cap. Preparation requires at least 512 MiB free.
+Unsupported filtering fails rather than falling back to an unbounded full clone.
+`Ctrl+g` cancels the owned process group. Work queues are bounded at four requests
+and four replies; exact revisions, view/query identities and cancellation epochs
+guard late results. Git status cannot replace save/send/export errors.
+
+Large recovery projections use the same document builder on the Git worker.
+Acceptance preserves the *current* source/landmark, not a request-time cursor.
+If presentation changed meanwhile, current-state reprojection is still
+synchronous; large auxiliary views and subsequent layout/reflow also remain
+in-memory work. This is not a universal latency or million-line guarantee.
+
+### Durable review drafts
+
+Diagnostics (`i`) shows the actual state directory. The default comes from your OS
 data directory (for example `~/.local/share/ght` on Linux). Override the root with
 `--state-dir PATH`. Files live below
 `<host>/<account>/<owner>/<repo>/<PR>.json`; demo uses a separate account.
@@ -224,8 +303,8 @@ Keep archives until you have verified the outcome.
 ## Deliberate limits
 
 - Terminal only, GitHub.com via authenticated `gh`; Enterprise is unqualified.
-- API-only reads: no background clone, general cache, full-file completion,
-  or million-line performance claim. The all-files projection is held in memory.
+- No general Git history browser, semantic range-diff or million-line performance
+  claim. The all-files projection is held in memory.
 - File endpoint bounded at 3,000; discussion categories bounded at 300 entries.
   Missing/incomplete patches get a compact coverage summary, `!` sidebar markers
   and file-local explanations; `i` lists details. They cannot be commented on.
@@ -236,8 +315,8 @@ Keep archives until you have verified the outcome.
 - Discussion is grouped rather than chronological and not inserted into source
   hunks. No commits timeline, CI status/logs, issues, or conversation replies yet.
 - No source-aware clipboard, images, remote reviewed marks, or per-PR resume store.
-- Search is the displayed loaded document, not a repository-wide index.
-- A command has a 45-second timeout and a 64 MiB output limit. Unix process-group
+- `/` searches the displayed document; `Ctrl+f` searches the exact head tree.
+- API commands have a 45-second timeout and a 64 MiB output limit. Unix process-group
   cancellation also terminates pipe-holding CLI descendants. No blind write
   retries. Description/diff reading does not wait for discussion feeds; diff
   editing still waits for file pagination and base/head revalidation.
@@ -276,6 +355,20 @@ For the qualified snapshot, all 518 filenames load but 19 changed-file patches
 are absent (97,026 changed lines); 8 additional files expose only zero-text-edit
 rename metadata. See [exact evidence and limits](docs/design/012-large-pr-coverage.md).
 Color completion updates existing cells rather than rebuilding the document.
+
+For real public Git qualification against that captured snapshot (no review
+publication), pass the merge base verified by the public compare endpoint:
+
+```sh
+cargo run --release --example local_stress -- \
+  /tmp/ght-6584/header.json /tmp/ght-6584/pages.json \
+  6eb3221c969fc681f64bf5b04a34e534abd427e9 /tmp/ght-local-6584
+# Append --view for native inspection, or --search 'literal text'.
+```
+
+This second harness uses the production owned Git lane and event driver.
+Its profile persists cache/checkpoints for cold/warm comparisons; API publication
+is disabled. See [local-Git evidence and limits](docs/design/013-local-git.md).
 
 Rust test bodies live in separate files: `tests/unit/` for private component
 contracts, `tests/review_contract.rs` for composition. Real filesystem and

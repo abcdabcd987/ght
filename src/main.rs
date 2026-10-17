@@ -8,6 +8,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use ght::local_worker::drive as drive_local;
 use ght::{
     app::*,
     domain::{Repo, Target},
@@ -62,6 +63,12 @@ struct Args {
     /// Print elapsed description/diff/discussion times after terminal exit.
     #[arg(long)]
     timings: bool,
+    /// Keep API-only reading; do not fetch Git objects.
+    #[arg(long)]
+    no_local_git: bool,
+    /// With --check, also prepare Git and attempt missing-patch recovery.
+    #[arg(long, requires = "check", conflicts_with = "no_local_git")]
+    check_local: bool,
 }
 
 /// RAII cleanup also runs during panic unwinding (the default Rust strategy).
@@ -175,7 +182,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let profile = store.root().to_path_buf();
     let mut app = App::new(repo.clone(), account, args.demo, store);
+    app.local.enabled = !args.demo && !args.no_local_git;
     if let Some(id) = &args.theme {
         app.set_theme(id)?;
     }
@@ -218,16 +227,36 @@ fn main() -> Result<()> {
             Response::List(prs) => {
                 println!("Read {} open PRs (first 100) from {}", prs.len(), repo)
             }
-            Response::Loaded(pr) => println!(
-                "Read {} #{}: {} files, {} discussion entries, {} diff rows, {} unavailable patches, {} PR notices",
-                repo,
-                pr.summary.number,
-                pr.files.len(),
-                pr.discussion.len(),
-                pr.files.iter().map(|f| f.lines.len()).sum::<usize>(),
-                pr.unavailable_files(),
-                pr.warnings.len()
-            ),
+            Response::Loaded(mut pr) => {
+                if args.check_local && !args.demo {
+                    app.receive(app.generation, Ok(Response::Loaded(pr)));
+                    let mut worker = ght::local_worker::Worker::new(
+                        profile.clone(),
+                        repo.clone(),
+                        host.clone(),
+                    )?;
+                    loop {
+                        drive_local(&mut app, &mut worker);
+                        if app.local.qualified {
+                            break;
+                        }
+                        ensure!(!app.local.failed, "{}", app.local.status);
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    println!("{}", app.local.status);
+                    pr = app.pr.take().unwrap();
+                }
+                println!(
+                    "Read {} #{}: {} files, {} discussion entries, {} diff rows, {} unavailable patches, {} PR notices",
+                    repo,
+                    pr.summary.number,
+                    pr.files.len(),
+                    pr.discussion.len(),
+                    pr.files.iter().map(|f| f.lines.len()).sum::<usize>(),
+                    pr.unavailable_files(),
+                    pr.warnings.len()
+                );
+            }
             _ => unreachable!("check never writes or returns intermediate events"),
         }
         if args.timings {
@@ -246,6 +275,17 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut pending = Some(first);
     let mut job: Option<Job> = None;
+    let mut local_worker = if app.local.enabled {
+        match ght::local_worker::Worker::new(profile, repo.clone(), host.clone()) {
+            Ok(worker) => Some(worker),
+            Err(e) => {
+                app.local.status = format!("Git unavailable: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let outcome = (|| -> Result<()> {
         loop {
             if let Some(effect) = pending.take() {
@@ -301,6 +341,9 @@ fn main() -> Result<()> {
                 app.receive(generation, response);
             }
             app.poll_syntax();
+            if let Some(worker) = &mut local_worker {
+                drive_local(&mut app, worker);
+            }
             let mut geometry = ui::Geometry::default();
             terminal.draw(|frame| {
                 geometry = ui::draw(frame, &mut app);
@@ -322,6 +365,7 @@ fn main() -> Result<()> {
     if let Some(job) = job {
         job.stop();
     }
+    drop(local_worker);
     terminal.show_cursor()?;
     drop(_guard);
     if args.timings {
@@ -331,6 +375,7 @@ fn main() -> Result<()> {
     }
     outcome
 }
+
 fn resolve_target(args: &Args) -> Result<(Repo, Option<u64>)> {
     ensure!(args.pr != Some(0), "PR number must be positive");
     if args.demo {

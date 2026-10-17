@@ -4,14 +4,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
-    process::{Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::{Duration, Instant},
+    process::Command,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 /// A narrow effect boundary; the real adapter uses a fixed gh subprocess.
@@ -91,6 +86,29 @@ impl<T: Api> GitHub<T> {
     pub fn account(&self) -> Result<String> {
         let value = self.api("user", None)?;
         account_login(&value["login"])
+    }
+    pub fn comparison(&self, snapshot: crate::local::Snapshot) -> Result<crate::local::Comparison> {
+        let value = self.api(
+            &self.endpoint(&format!(
+                "compare/{}...{}?per_page=1",
+                snapshot.base.as_str(),
+                snapshot.head.as_str()
+            )),
+            None,
+        )?;
+        ensure!(
+            value["base_commit"]["sha"].as_str() == Some(snapshot.base.as_str()),
+            "comparison base identity mismatch"
+        );
+        let merge_base = value["merge_base_commit"]["sha"]
+            .as_str()
+            .context("missing authoritative merge base")?
+            .to_string()
+            .try_into()?;
+        Ok(crate::local::Comparison {
+            snapshot,
+            merge_base,
+        })
     }
     /// Direct-PR startup combines identity and description in one read-only query.
     pub fn bootstrap(&self, number: u64) -> Result<(String, PrHeader)> {
@@ -484,6 +502,7 @@ fn parse_file(value: Value) -> Result<ChangedFile> {
         patch,
         lines,
         coverage,
+        review_lines: None,
     })
 }
 
@@ -504,104 +523,13 @@ fn run_gh(
     run_command(command, input, cancel, timeout)
 }
 
-fn terminate(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Command injection is only a process boundary, also exercised with real local
-/// child/descendant processes. Remote content never supplies an executable.
 fn run_command(
-    mut command: Command,
+    command: Command,
     input: Option<&[u8]>,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("could not start gh; install GitHub CLI and run gh auth login")?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    // Concurrent drain prevents deadlock. The cap reports failure, never partial JSON.
-    let read = |stream: Box<dyn Read + Send>, cap: u64| {
-        thread::spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            stream.take(cap + 1).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        })
-    };
-    let out = read(Box::new(stdout), 64 * 1024 * 1024);
-    let err = read(Box::new(stderr), 1024 * 1024);
-    let input = input.map(Vec::from);
-    let writer = child.stdin.take().map(|mut stdin| {
-        thread::spawn(move || stdin.write_all(input.as_deref().unwrap_or_default()))
-    });
-    let start = Instant::now();
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) || start.elapsed() > timeout {
-            terminate(&mut child);
-            let _ = out.join();
-            let _ = err.join();
-            if let Some(w) = writer {
-                let _ = w.join();
-            }
-            bail!("GitHub command cancelled or timed out; a write may have succeeded");
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                terminate(&mut child);
-                let _ = out.join();
-                let _ = err.join();
-                if let Some(w) = writer {
-                    let _ = w.join();
-                }
-                return Err(e.into());
-            }
-        }
-    };
-    // A wrapper can exit while its descendants still hold our pipes. Kill the
-    // owned group before joining readers, including on ordinary completion.
-    terminate(&mut child);
-    if let Some(w) = writer {
-        w.join()
-            .map_err(|_| anyhow::anyhow!("input worker failed"))??;
-    }
-    let bytes = out
-        .join()
-        .map_err(|_| anyhow::anyhow!("output worker failed"))??;
-    let stderr = err
-        .join()
-        .map_err(|_| anyhow::anyhow!("error worker failed"))??;
-    ensure!(
-        bytes.len() <= 64 * 1024 * 1024 && stderr.len() <= 1024 * 1024,
-        "GitHub output exceeds prototype size limit"
-    );
-    if !status.success() {
-        bail!(
-            "gh: {}",
-            safe_text(&String::from_utf8_lossy(&stderr)).trim()
-        );
-    }
-    Ok(bytes)
+    crate::process::run(command, input, cancel, timeout, None, None)
 }
 
 #[cfg(test)]

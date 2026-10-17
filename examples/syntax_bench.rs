@@ -31,6 +31,7 @@ fn main() -> anyhow::Result<()> {
             path: "src/example.rs".into(),
             previous_path: None,
             coverage: ght::domain::PatchCoverage::Complete,
+            review_lines: None,
             status: "added".into(),
             additions: count,
             deletions: 0,

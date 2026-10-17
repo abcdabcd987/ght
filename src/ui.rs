@@ -26,6 +26,7 @@ pub struct Geometry {
     pub menus: [Rect; 5],
     pub menu_popup: Rect,
     pub menu_start: usize,
+    pub local: Rect,
 }
 
 fn block<'a>(title: &'a str, focused: bool, theme: &Theme) -> Block<'a> {
@@ -68,7 +69,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     let layout = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
-        Constraint::Length(2),
+        Constraint::Length(if app.local.enabled { 3 } else { 2 }),
     ])
     .split(size);
     let mut geometry = Geometry::default();
@@ -101,6 +102,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     );
     let hints = if app.page == Page::List {
         "Enter open · ↑↓ select · Ctrl+r retry · Ctrl+p menu"
+    } else if let Some(pane) = &app.local.pane {
+        match pane {
+            crate::reading::Pane::Document(_) if app.local.context.is_some() => {
+                "j/k move · h/l scroll · o expand/full · Esc back"
+            }
+            crate::reading::Pane::Document(_) => "j/k move · h/l scroll · Esc back",
+            crate::reading::Pane::Search(_) => "j/k select · Enter open · / new query · Esc back",
+            crate::reading::Pane::Query(_) => "Enter search · Esc back",
+            _ => "Esc back · Ctrl+g pause Git",
+        }
     } else {
         match app.focus {
             Focus::Content => "Tab files · c comment · J/K file · z reveal · ? help",
@@ -145,6 +156,26 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         })),
         Rect::new(size.width - safety_width, layout[2].y + 1, safety_width, 1),
     );
+    if app.local.enabled {
+        frame.render_widget(
+            Paragraph::new(viewport::window(
+                &Line::raw(safe_text(if app.local.status.is_empty() {
+                    "Git: awaiting PR snapshot"
+                } else {
+                    &app.local.status
+                })),
+                0,
+                size.width as usize,
+                Style::default().fg(muted),
+            ))
+            .style(Style::default().fg(if app.local.failed {
+                rgb(theme.removed)
+            } else {
+                rgb(theme.accent)
+            })),
+            Rect::new(size.x, layout[2].y + 2, size.width, 1),
+        );
+    }
     if app.page == Page::List {
         let pane = block(" Open pull requests · first 100 ", true, &theme);
         let inner = pane.inner(layout[1]);
@@ -264,7 +295,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 row,
                 rect,
                 index == app.cursor && app.focus == Focus::Content,
-                app,
+                RowView {
+                    layout: app.prefs.layout,
+                    horizontal: app.horizontal,
+                    side: app.side,
+                },
                 &theme,
             );
         }
@@ -386,7 +421,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 "Only y inside preview publishes. Demo never publishes.\n",
                 "x export · Ctrl+x in editor · ? closes help\n\n",
                 "Patch-only syntax resets at gaps; oversized input stays plain.\n",
-                "No thread replies, CI logs, clone, or browser yet. Any key closes."
+                "LOCAL GIT · o context/full-file/back · Ctrl+f repository search\n",
+                "B local reviewed-head checkpoint · b changes since checkpoint\n",
+                "Ctrl+g pause/resume/retry Git · local views are read-only\n",
+                "No thread replies, CI logs, or browser yet. Any key closes."
             ))
             .wrap(Wrap { trim: false })
             .style(Style::default().fg(fg).bg(bg))
@@ -425,6 +463,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             }
             for warning in &pr.warnings {
                 body.push_str(&format!("\nNotice: {}\n", safe_text(warning)));
+            }
+        }
+        if app.local.enabled {
+            body.push_str(&format!(
+                "\n\n{}\nLocal views are read-only; API anchors alone authorize inline reviews.\n",
+                safe_text(&app.local.status)
+            ));
+            for detail in &app.local.details {
+                body.push_str(&format!("\n{}\n", safe_text(detail)));
             }
         }
         let lines = textwrap::wrap(&body, area.width.saturating_sub(2).max(1) as usize)
@@ -483,7 +530,154 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             );
         }
     }
+    if app.local.pane.is_some() {
+        geometry.local = draw_local(frame, app, layout[1], &theme);
+    }
     geometry
+}
+fn draw_local(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> Rect {
+    use crate::reading::Pane;
+    frame.render_widget(Clear, area);
+    let pane = block(
+        " Local Git · read-only · Esc back · Ctrl+g cancel ",
+        true,
+        theme,
+    )
+    .style(Style::default().fg(rgb(theme.fg)).bg(rgb(theme.bg)));
+    let inner = pane.inner(area);
+    frame.render_widget(pane, area);
+    match app.local.pane.as_mut().unwrap() {
+        Pane::Query(query) => {
+            frame.render_widget(Paragraph::new(format!(
+                "Repository search at PR head (literal, case-sensitive)\n> {query}\nEnter search · Esc back\nSearch prepares missing blobs; binary files/submodules excluded."
+            )).wrap(Wrap { trim: false }), inner);
+        }
+        Pane::Waiting(message) | Pane::Error(message) => {
+            frame.render_widget(
+                Paragraph::new(safe_text(message)).wrap(Wrap { trim: false }),
+                inner,
+            );
+        }
+        Pane::Search(search) => {
+            let title = format!(
+                "{} matches{} for {:?} · Enter opens · / new query",
+                search.result.hits.len(),
+                if search.result.limited {
+                    " (first 500; limited)"
+                } else {
+                    " in head text files"
+                },
+                search.result.query
+            );
+            frame.render_widget(
+                Paragraph::new(safe_text(&title)),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            search.view.resize(
+                inner.height.saturating_sub(1) as usize,
+                search.result.hits.len(),
+            );
+            search
+                .view
+                .reveal(search.selected, search.result.hits.len());
+            for (i, hit) in search
+                .result
+                .hits
+                .iter()
+                .enumerate()
+                .skip(search.view.top)
+                .take(search.view.height)
+            {
+                let label = Line::raw(format!(
+                    "{} {}:{}  {}",
+                    if i == search.selected { "›" } else { " " },
+                    safe_text(&hit.path),
+                    hit.line,
+                    safe_text(&hit.text)
+                ));
+                frame.render_widget(
+                    Paragraph::new(viewport::window(
+                        &label,
+                        0,
+                        inner.width as usize,
+                        Style::default(),
+                    ))
+                    .style(Style::default().bg(rgb(
+                        if i == search.selected {
+                            theme.selection
+                        } else {
+                            theme.bg
+                        },
+                    ))),
+                    Rect::new(
+                        inner.x,
+                        inner.y + 1 + (i - search.view.top) as u16,
+                        inner.width,
+                        1,
+                    ),
+                );
+            }
+        }
+        Pane::Document(doc) => {
+            frame.render_widget(
+                Paragraph::new(viewport::window(
+                    &Line::raw(safe_text(&doc.title)),
+                    0,
+                    inner.width as usize,
+                    Style::default().fg(rgb(theme.muted)),
+                )),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            let first = doc.view.height == 0;
+            doc.view
+                .resize(inner.height.saturating_sub(1) as usize, doc.rows.len());
+            if first {
+                doc.view.reveal(doc.cursor, doc.rows.len());
+            }
+            let code_width = if doc.layout == DiffLayout::Split {
+                inner.width.saturating_sub(1) as usize / 2
+            } else {
+                inner.width as usize
+            };
+            doc.horizontal_limit = doc
+                .source_width
+                .saturating_sub(code_width)
+                .max(doc.band_width.saturating_sub(inner.width as usize));
+            if doc.horizontal_limit > 0 {
+                doc.horizontal_limit += 2;
+            }
+            doc.horizontal = doc.horizontal.min(doc.horizontal_limit);
+            if doc.rows.is_empty() {
+                frame.render_widget(Paragraph::new("No textual differences between these heads. See the comparison title for base changes."), Rect::new(inner.x, inner.y+1, inner.width, inner.height.saturating_sub(1)));
+            }
+            for (i, row) in doc
+                .rows
+                .iter()
+                .enumerate()
+                .skip(doc.view.top)
+                .take(doc.view.height)
+            {
+                paint_row(
+                    frame,
+                    row,
+                    Rect::new(
+                        inner.x,
+                        inner.y + 1 + (i - doc.view.top) as u16,
+                        inner.width,
+                        1,
+                    ),
+                    i == doc.cursor,
+                    RowView {
+                        layout: doc.layout,
+                        horizontal: doc.horizontal,
+                        side: doc.side,
+                    },
+                    theme,
+                );
+            }
+        }
+    }
+    inner
 }
 fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry, theme: &Theme) {
     let muted = Style::default().fg(rgb(theme.muted));
@@ -797,17 +991,33 @@ fn row_colors(kind: LineKind, theme: &Theme) -> (Color, Color) {
         _ => (rgb(theme.fg), rgb(theme.bg)),
     }
 }
+#[derive(Clone, Copy)]
+struct RowView {
+    layout: DiffLayout,
+    horizontal: usize,
+    side: Side,
+}
+impl From<&App> for RowView {
+    fn from(app: &App) -> Self {
+        Self {
+            layout: app.prefs.layout,
+            horizontal: app.horizontal,
+            side: app.side,
+        }
+    }
+}
 fn paint_row(
     frame: &mut Frame,
     row: &crate::document::DocRow,
     area: Rect,
     selected: bool,
-    app: &App,
+    view: impl Into<RowView>,
     theme: &Theme,
 ) {
+    let view = view.into();
     let (fg, normal_bg) = row_colors(row.kind, theme);
     let split_cells =
-        app.prefs.layout == DiffLayout::Split && (row.left.is_some() || row.right.is_some());
+        view.layout == DiffLayout::Split && (row.left.is_some() || row.right.is_some());
     let bg = if selected {
         rgb(theme.selection)
     } else if split_cells {
@@ -859,7 +1069,7 @@ fn paint_row(
         let label_width =
             area.width
                 .saturating_sub(if stats_width > 0 { stats_width + 2 } else { 0 });
-        let visible = viewport::window(&label, app.horizontal, label_width as usize, style);
+        let visible = viewport::window(&label, view.horizontal, label_width as usize, style);
         let visible_width = visible.width().min(area.width as usize) as u16;
         frame.render_widget(
             Paragraph::new(visible).style(style),
@@ -908,7 +1118,7 @@ fn paint_row(
                 .fg(fg)
                 .bg(if selected { bg } else { normal_bg });
             frame.render_widget(Block::default().style(style), rect);
-            let sign = if selected && app.side == side {
+            let sign = if selected && view.side == side {
                 '›'
             } else {
                 match cell.kind {
@@ -930,7 +1140,7 @@ fn paint_row(
             frame.render_widget(
                 Paragraph::new(viewport::window(
                     &cell.rich,
-                    app.horizontal,
+                    view.horizontal,
                     rect.width.saturating_sub(gutter) as usize,
                     style,
                 ))
@@ -947,7 +1157,7 @@ fn paint_row(
         LineKind::Removed => row.left.as_ref(),
         LineKind::Added => row.right.as_ref(),
         _ => {
-            if app.side == Side::Left {
+            if view.side == Side::Left {
                 row.left.as_ref()
             } else {
                 row.right.as_ref()
@@ -964,7 +1174,7 @@ fn paint_row(
         frame.render_widget(
             Paragraph::new(viewport::window(
                 &cell.rich,
-                app.horizontal,
+                view.horizontal,
                 area.width.saturating_sub(gutter) as usize,
                 style,
             ))
@@ -989,7 +1199,7 @@ fn paint_row(
         frame.render_widget(
             Paragraph::new(viewport::window(
                 &line,
-                app.horizontal,
+                view.horizontal,
                 area.width as usize,
                 Style::default().fg(fg),
             ))
@@ -1016,6 +1226,59 @@ pub fn mouse(
     mouse: crossterm::event::MouseEvent,
 ) -> Option<Effect> {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+    if !app.input_suspended
+        && let Some(pane) = &mut app.local.pane
+    {
+        use crate::reading::Pane;
+        if geometry.local.contains((mouse.column, mouse.row).into()) {
+            match pane {
+                Pane::Document(doc) => match mouse.kind {
+                    MouseEventKind::ScrollDown => doc.view.scroll(3, doc.rows.len()),
+                    MouseEventKind::ScrollUp => doc.view.scroll(-3, doc.rows.len()),
+                    MouseEventKind::ScrollRight => {
+                        doc.horizontal = (doc.horizontal + 4).min(doc.horizontal_limit)
+                    }
+                    MouseEventKind::ScrollLeft => doc.horizontal = doc.horizontal.saturating_sub(4),
+                    MouseEventKind::Down(MouseButton::Left) if mouse.row > geometry.local.y => {
+                        let row = doc.view.top + (mouse.row - geometry.local.y - 1) as usize;
+                        if row < doc.rows.len() {
+                            doc.cursor = row;
+                            if doc.layout == DiffLayout::Split {
+                                let divider =
+                                    geometry.local.x + geometry.local.width.saturating_sub(1) / 2;
+                                if mouse.column != divider {
+                                    doc.side = if mouse.column < divider {
+                                        Side::Left
+                                    } else {
+                                        Side::Right
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Pane::Search(search) => match mouse.kind {
+                    MouseEventKind::ScrollDown => {
+                        search.selected =
+                            (search.selected + 3).min(search.result.hits.len().saturating_sub(1));
+                    }
+                    MouseEventKind::ScrollUp => {
+                        search.selected = search.selected.saturating_sub(3);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if mouse.row > geometry.local.y => {
+                        let row = search.view.top + (mouse.row - geometry.local.y - 1) as usize;
+                        if row < search.result.hits.len() {
+                            search.selected = row;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        return None;
+    }
     if app.input_suspended
         || app.editor.is_some()
         || app.review_dialog.is_some()

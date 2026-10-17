@@ -55,6 +55,7 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub local: crate::reading::LocalState,
     pub repo: Repo,
     pub account: String,
     pub demo: bool,
@@ -65,6 +66,7 @@ pub struct App {
     pub pr: Option<PullRequest>,
     pub file: usize,
     pub rows: Vec<DocRow>,
+    projection_generation: u64,
     pub cursor: usize,
     pub content_view: crate::viewport::Scroll,
     pub sidebar_view: crate::viewport::Scroll,
@@ -125,6 +127,7 @@ impl App {
             }
         };
         Self {
+            local: Default::default(),
             repo,
             account,
             demo,
@@ -136,6 +139,7 @@ impl App {
             pr: None,
             file: 0,
             rows: Vec::new(),
+            projection_generation: 0,
             cursor: 0,
             content_view: Default::default(),
             sidebar_view: Default::default(),
@@ -269,6 +273,13 @@ impl App {
                     .pr
                     .as_ref()
                     .is_some_and(|old| old.summary.number == pr.summary.number);
+                if self.pr.as_ref().is_none_or(|old| {
+                    old.summary.number != pr.summary.number
+                        || old.summary.head_sha != pr.summary.head_sha
+                        || old.base_sha != pr.base_sha
+                }) {
+                    self.local.reset();
+                }
                 if !same {
                     self.file = 0;
                     self.cursor = 0;
@@ -300,6 +311,9 @@ impl App {
                 }
                 self.unsaved = false;
                 self.diff_pending = false;
+                self.local.revision += 1;
+                self.local.needs_recovery = true;
+                self.local.qualified = false;
                 self.rebuild_sidebar();
                 self.rebuild_rows();
                 self.status = if let Some(e) = &self.draft_error {
@@ -416,6 +430,12 @@ impl App {
             .current_anchor()
             .cloned()
             .context("select a source line in the diff; d jumps there")?;
+        ensure!(
+            self.pr
+                .as_ref()
+                .is_some_and(|pr| pr.allows_review_anchor(&anchor)),
+            "Local Git source is read-only for inline review publication; choose an original API patch line"
+        );
         let draft = self.draft.as_mut().context("draft store unavailable")?;
         ensure!(
             !matches!(draft.submission, SubmissionState::Uncertain { .. }),
@@ -436,7 +456,49 @@ impl App {
         self.open_editor(EditTarget::Inline(id))
     }
     pub fn rebuild_rows(&mut self) {
-        let anchor = self.current_anchor().cloned();
+        let rows = self
+            .pr
+            .as_ref()
+            .map(|pr| {
+                document::build(
+                    pr,
+                    self.file,
+                    &self.prefs,
+                    self.prose_width,
+                    &self.themes[self.theme_index],
+                    &mut self.syntax,
+                )
+            })
+            .unwrap_or_default();
+        let (source, band) = crate::projection::widths(&rows, self.prefs.layout);
+        self.install_rows(rows, source, band);
+    }
+    pub fn view_spec(&self) -> crate::projection::ViewSpec {
+        crate::projection::ViewSpec {
+            generation: self.projection_generation,
+            selected: self.file,
+            prefs: self.prefs.clone(),
+            width: self.prose_width,
+            theme: self.theme().clone(),
+        }
+    }
+    fn install_rows(&mut self, rows: Vec<DocRow>, source: usize, band: usize) {
+        // An intentionally selected empty split half still has a source-backed
+        // row identity. Preserve that row, not a numeric offset, without
+        // granting an anchor to the selected blank half or changing its side.
+        let anchor = self
+            .current_anchor()
+            .or_else(|| {
+                self.rows
+                    .get(self.cursor)
+                    .and_then(|r| r.left.as_ref().or(r.right.as_ref()).map(|c| &c.anchor))
+            })
+            .cloned();
+        let selected_band = self
+            .rows
+            .get(self.cursor)
+            .filter(|r| r.band.is_some())
+            .map(|r| (r.band, r.file, r.text.clone()));
         let top_band = self
             .rows
             .get(self.content_view.top)
@@ -452,44 +514,21 @@ impl App {
                     .or_else(|| row.right.as_ref().map(|c| &c.anchor))
             })
             .cloned();
-        self.rows = self
-            .pr
-            .as_ref()
-            .map(|pr| {
-                document::build(
-                    pr,
-                    self.file,
-                    &self.prefs,
-                    self.prose_width,
-                    &self.themes[self.theme_index],
-                    &mut self.syntax,
-                )
-            })
-            .unwrap_or_default();
-        self.row_width = self
-            .rows
-            .iter()
-            .filter(|r| r.left.is_some() || r.right.is_some())
-            .map(|r| r.width(self.prefs.layout))
-            .max()
-            .unwrap_or(0);
-        self.full_row_width = self
-            .rows
-            .iter()
-            .filter(|r| r.left.is_none() && r.right.is_none())
-            .map(|r| r.width(self.prefs.layout))
-            .max()
-            .unwrap_or(0);
+        self.rows = rows;
+        self.row_width = source;
+        self.full_row_width = band;
+        self.projection_generation += 1;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         if let Some(top) = top_anchor
             && let Some(i) = self.rows.iter().position(|r| r.contains_anchor(&top))
         {
             self.content_view.top = i;
         } else if let Some((band, file, text)) = top_band
-            && let Some(i) = self
-                .rows
-                .iter()
-                .position(|r| r.band == band && r.file == file && r.text == text)
+            && let Some(i) = self.rows.iter().position(|r| {
+                r.band == band
+                    && r.file == file
+                    && (r.text == text || band == Some(document::Band::File))
+            })
         {
             self.content_view.top = i;
         }
@@ -497,6 +536,14 @@ impl App {
             .resize(self.content_view.height, self.rows.len());
         if let Some(anchor) = anchor
             && let Some(i) = self.rows.iter().position(|r| r.contains_anchor(&anchor))
+        {
+            self.cursor = i;
+        } else if let Some((band, file, text)) = selected_band
+            && let Some(i) = self.rows.iter().position(|r| {
+                r.band == band
+                    && r.file == file
+                    && (r.text == text || band == Some(document::Band::File))
+            })
         {
             self.cursor = i;
         }
@@ -507,6 +554,9 @@ impl App {
             .selected_anchor(self.prefs.layout, self.side)
     }
     pub fn poll_syntax(&mut self) -> bool {
+        if let Some(crate::reading::Pane::Document(doc)) = &mut self.local.pane {
+            doc.poll();
+        }
         let changed = self.syntax.poll();
         if changed && let Some(pr) = &self.pr {
             document::recolor(&mut self.rows, pr, &self.syntax);
@@ -515,6 +565,225 @@ impl App {
     }
     pub fn syntax_status(&self) -> Option<&str> {
         self.syntax.status()
+    }
+    pub fn receive_local(&mut self, event: crate::local_worker::Event) {
+        use crate::{
+            local_worker::Reply,
+            reading::{Pane, ReadDocument, SearchPane},
+        };
+        if !self
+            .pr
+            .as_ref()
+            .is_some_and(|pr| event.snapshot.matches(pr))
+        {
+            return;
+        }
+        if event.id != 0 && event.id != self.local.id {
+            return;
+        }
+        if event.revision.is_some_and(|r| r != self.local.revision) {
+            return;
+        }
+        if matches!(&event.result, Ok(Reply::Recovered(revision, _)) if *revision != self.local.revision || self.diff_pending)
+        {
+            return;
+        }
+        if event.result.is_ok() {
+            self.local.failed = false;
+        }
+        match event.result {
+            Err(error) => {
+                self.local.failed = true;
+                self.local.details.push(error.clone());
+                if event.id > 0 && self.local.pane.is_some() {
+                    self.local.pane = Some(Pane::Error(error));
+                }
+            }
+            Ok(Reply::Ready) => {
+                self.local.ready = true;
+                self.local.failed = false;
+                self.local.needs_recovery = true;
+            }
+            Ok(Reply::Recovered(revision, mut recovery)) => {
+                if revision != self.local.revision || self.diff_pending {
+                    return;
+                }
+                let pr = self.pr.as_mut().unwrap();
+                let changed = !recovery.files.is_empty();
+                for file in recovery.files {
+                    if let Some(old) = pr
+                        .files
+                        .iter_mut()
+                        .find(|f| f.path == file.path && f.coverage.is_unavailable())
+                    {
+                        *old = file;
+                    }
+                }
+                self.local.details = recovery.notes;
+                self.local.qualified = true;
+                if changed {
+                    if let Some(projected) = recovery
+                        .projection
+                        .take()
+                        .filter(|p| p.generation == self.projection_generation)
+                    {
+                        self.syntax = projected.syntax;
+                        self.install_rows(
+                            projected.rows,
+                            projected.source_width,
+                            projected.band_width,
+                        );
+                    } else {
+                        self.syntax.clear();
+                        self.rebuild_rows();
+                    }
+                    self.rebuild_sidebar();
+                }
+            }
+            Ok(Reply::Document(mut document)) => {
+                if document.line.is_none() && self.local.context.is_some() {
+                    document.line = self.local.context_cursor;
+                }
+                self.local.pane = Some(Pane::Document(Box::new(ReadDocument::new(
+                    document,
+                    self.pr.as_ref().unwrap(),
+                    &self.prefs,
+                    self.theme(),
+                ))));
+            }
+            Ok(Reply::Search(result)) => {
+                self.local.pane = Some(Pane::Search(SearchPane {
+                    result,
+                    selected: 0,
+                    view: Default::default(),
+                }));
+            }
+            Ok(Reply::Marked) => {
+                self.local.details.push(format!(
+                    "Local checkpoint saved at {} (not a GitHub review)",
+                    event.snapshot.head.short()
+                ));
+            }
+        }
+    }
+    fn local_key(&mut self, key: KeyEvent) -> Result<()> {
+        use crate::{local_worker::Action, reading::Pane};
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc {
+            self.local.close();
+            return Ok(());
+        }
+        if ctrl && key.code == KeyCode::Char('g') {
+            self.local.control = Some(false);
+            self.local.paused = true;
+            self.local.close();
+            return Ok(());
+        }
+        let pane = self.local.pane.take().unwrap();
+        self.local.pane = match pane {
+            Pane::Query(mut query) => {
+                match key.code {
+                    KeyCode::Enter => {
+                        if !self.local.ready {
+                            self.local.pane = Some(Pane::Query(query));
+                            anyhow::bail!("Git head is not ready; wait for background preparation");
+                        }
+                        self.local.context = None;
+                        self.local.request(
+                            Action::Search(query),
+                            "Preparing/searching the exact PR head…",
+                        );
+                        return Ok(());
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && query.len() < 512 => query.push(c),
+                    _ => {}
+                }
+                Some(Pane::Query(query))
+            }
+            Pane::Search(mut search) => {
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        search.selected =
+                            (search.selected + 1).min(search.result.hits.len().saturating_sub(1))
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        search.selected = search.selected.saturating_sub(1)
+                    }
+                    KeyCode::PageDown => {
+                        search.selected =
+                            (search.selected + 15).min(search.result.hits.len().saturating_sub(1))
+                    }
+                    KeyCode::PageUp => search.selected = search.selected.saturating_sub(15),
+                    KeyCode::Enter => {
+                        if let Some(hit) = search.result.hits.get(search.selected).cloned() {
+                            self.local.back = Some(search);
+                            self.local
+                                .request(Action::Open(hit), "Reading search result…");
+                            return Ok(());
+                        }
+                    }
+                    KeyCode::Char('/') => {
+                        return {
+                            self.local.pane = Some(Pane::Query(search.result.query));
+                            Ok(())
+                        };
+                    }
+                    _ => {}
+                }
+                search
+                    .view
+                    .reveal(search.selected, search.result.hits.len());
+                Some(Pane::Search(search))
+            }
+            Pane::Document(mut doc) => {
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => doc.move_by(1),
+                    KeyCode::Up | KeyCode::Char('k') => doc.move_by(-1),
+                    KeyCode::PageDown => doc.move_by(15),
+                    KeyCode::PageUp => doc.move_by(-15),
+                    KeyCode::Home | KeyCode::Char('g') => doc.move_by(-isize::MAX),
+                    KeyCode::End | KeyCode::Char('G') => doc.move_by(isize::MAX),
+                    KeyCode::Char('h') => doc.horizontal = doc.horizontal.saturating_sub(4),
+                    KeyCode::Char('l') => {
+                        doc.horizontal = (doc.horizontal + 4).min(doc.horizontal_limit)
+                    }
+                    KeyCode::Char('0') => doc.horizontal = 0,
+                    KeyCode::Left => doc.side = Side::Left,
+                    KeyCode::Right => doc.side = Side::Right,
+                    KeyCode::Char('o' | 'O') => {
+                        if let Some((file, size)) = self.local.context.take() {
+                            if size == crate::local::ContextSize::Expanded {
+                                self.local.context_cursor = doc
+                                    .rows
+                                    .get(doc.cursor)
+                                    .and_then(|r| r.selected_anchor(doc.layout, doc.side))
+                                    .map(|a| (a.side(), a.line()));
+                                self.local.context =
+                                    Some((file.clone(), crate::local::ContextSize::Full));
+                                self.local.request(
+                                    Action::Context(file, crate::local::ContextSize::Full),
+                                    "Reading complete file comparison…",
+                                );
+                            } else {
+                                self.local.close();
+                            }
+                            return Ok(());
+                        }
+                    }
+                    KeyCode::Char('c' | 's' | 'A' | 'y') => {
+                        self.status =
+                            "Local read-only view; Esc returns to canonical PR review".into()
+                    }
+                    _ => {}
+                }
+                Some(Pane::Document(doc))
+            }
+            other => Some(other),
+        };
+        Ok(())
     }
     pub fn scroll_horizontal(&mut self, amount: isize) {
         let (offset, limit) = if self.focus == Focus::Content {
@@ -796,6 +1065,8 @@ impl App {
             }
         } else if let Some(search) = &mut self.search {
             search.push_str(&safe_text(text).replace('\n', " "));
+        } else if let Some(crate::reading::Pane::Query(query)) = &mut self.local.pane {
+            query.push_str(&safe_text(text).replace('\n', " "));
         }
     }
     pub fn key(&mut self, key: KeyEvent) -> Option<Effect> {
@@ -947,6 +1218,10 @@ impl App {
             }
             return Ok(None);
         }
+        if self.local.pane.is_some() && !(ctrl && key.code == KeyCode::Char('c')) {
+            self.local_key(key)?;
+            return Ok(None);
+        }
         if key.code == KeyCode::Char('q') || (ctrl && key.code == KeyCode::Char('c')) {
             if self.unsaved {
                 self.save()?;
@@ -1004,6 +1279,18 @@ impl App {
                 },
             )));
         }
+        if ctrl && key.code == KeyCode::Char('g') && self.local.enabled {
+            let resume = self.local.paused || self.local.failed;
+            self.local.control = Some(resume);
+            self.local.paused = !resume;
+            return Ok(None);
+        }
+        if ctrl && key.code == KeyCode::Char('f') && self.page == Page::Review {
+            ensure!(self.local.enabled, "Local Git is disabled");
+            self.local.id += 1;
+            self.local.pane = Some(crate::reading::Pane::Query(String::new()));
+            return Ok(None);
+        }
         match key.code {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('i') => self.diagnostics = Some(0),
@@ -1031,6 +1318,41 @@ impl App {
                 return Ok(Some(Effect::List));
             }
             _ if self.page == Page::List => {}
+            KeyCode::Char('o' | 'O') => {
+                ensure!(
+                    self.local.qualified,
+                    "Wait for Git comparison qualification; status bar shows progress"
+                );
+                let file = self
+                    .pr
+                    .as_ref()
+                    .and_then(|pr| pr.files.get(self.file))
+                    .context("no selected file")?
+                    .clone();
+                self.local.context_cursor = self.current_anchor().map(|a| (a.side(), a.line()));
+                self.local.context = Some((file.clone(), crate::local::ContextSize::Expanded));
+                self.local.request(
+                    crate::local_worker::Action::Context(file, crate::local::ContextSize::Expanded),
+                    "Loading expanded context…",
+                );
+            }
+            KeyCode::Char('B') => {
+                ensure!(
+                    self.local.qualified && !self.diff_pending,
+                    "Wait for a qualified Git snapshot before marking a local checkpoint"
+                );
+                self.local.id += 1;
+                self.local.request = Some(crate::local_worker::Action::Mark);
+                self.local.status = "Git: saving local reviewed-head checkpoint…".into();
+            }
+            KeyCode::Char('b') => {
+                ensure!(self.local.ready, "Git snapshot is not ready");
+                self.local.context = None;
+                self.local.request(
+                    crate::local_worker::Action::Since,
+                    "Comparing with local review checkpoint…",
+                );
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Focus::Files => Focus::Content,

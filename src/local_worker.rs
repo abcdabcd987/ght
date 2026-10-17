@@ -1,0 +1,358 @@
+//! One bounded, owned Git lane. It cannot cancel an API read or publication.
+use crate::{domain::*, github::GitHub, local::*, process::Progress};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+pub enum Action {
+    Prepare,
+    Recover(u64, Box<PullRequest>, crate::projection::ViewSpec),
+    Context(ChangedFile, ContextSize),
+    Search(String),
+    Open(Hit),
+    Mark,
+    Since,
+}
+pub enum Reply {
+    Ready,
+    Recovered(u64, Recovery),
+    Document(LocalDocument),
+    Search(SearchResult),
+    Marked,
+}
+pub struct Event {
+    pub snapshot: Snapshot,
+    pub id: u64,
+    pub revision: Option<u64>,
+    pub result: Result<Reply, String>,
+}
+struct Work {
+    snapshot: Snapshot,
+    id: u64,
+    action: Action,
+    cancel: Arc<AtomicBool>,
+    progress: Progress,
+}
+struct Queue {
+    items: VecDeque<Work>,
+    stop: bool,
+}
+pub struct Worker {
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    rx: mpsc::Receiver<(Arc<AtomicBool>, Event)>,
+    handle: Option<thread::JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    pub snapshot: Option<Snapshot>,
+    pub progress: Progress,
+}
+impl Worker {
+    pub fn new(profile: PathBuf, repo: Repo, host: String) -> Result<Self> {
+        let store = GitStore::new(&profile, &repo, &host)?;
+        Self::with_store(store, repo, host)
+    }
+    pub(crate) fn with_store(store: GitStore, repo: Repo, host: String) -> Result<Self> {
+        let progress: Progress = Default::default();
+        let queue = Arc::new((
+            Mutex::new(Queue {
+                items: VecDeque::new(),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let work_queue = queue.clone();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let handle = thread::Builder::new()
+            .name("ght-git".into())
+            .spawn(move || {
+                let mut ready: Option<Ready> = None;
+                loop {
+                    let work = {
+                        let (lock, wake) = &*work_queue;
+                        let mut queue = lock.lock().unwrap();
+                        while queue.items.is_empty() && !queue.stop {
+                            queue = wake.wait(queue).unwrap();
+                        }
+                        if queue.stop {
+                            break;
+                        }
+                        queue.items.pop_front().unwrap()
+                    };
+                    if work.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let shared_progress = work.progress.clone();
+                    let revision = match &work.action {
+                        Action::Recover(revision, _, _) => Some(*revision),
+                        _ => None,
+                    };
+                    let result = (|| -> Result<Reply> {
+                        if matches!(work.action, Action::Prepare) {
+                            ready = None;
+                            *shared_progress.lock().unwrap() =
+                                "Git: resolving exact comparison".into();
+                            let cache = store.comparison_path(&work.snapshot);
+                            let comparison: Comparison = if let Ok(bytes) = std::fs::read(&cache) {
+                                let value: Comparison = serde_json::from_slice(&bytes)
+                                    .context("invalid comparison cache")?;
+                                ensure!(
+                                    value.snapshot == work.snapshot,
+                                    "comparison cache identity mismatch"
+                                );
+                                value
+                            } else {
+                                GitHub::new(repo.clone(), host.clone(), work.cancel.clone())
+                                    .comparison(work.snapshot.clone())?
+                            };
+                            let prepared = store.prepare(
+                                comparison.clone(),
+                                &work.cancel,
+                                &shared_progress,
+                            )?;
+                            atomic_json(&cache, &comparison)?;
+                            ready = Some(prepared);
+                            return Ok(Reply::Ready);
+                        }
+                        let ready = ready
+                            .as_ref()
+                            .filter(|r| r.comparison.snapshot == work.snapshot)
+                            .context("Git snapshot is not ready; retry after preparation")?;
+                        Ok(match work.action {
+                            Action::Prepare => unreachable!(),
+                            Action::Recover(revision, mut pr, spec) => {
+                                let mut recovery = store.recover(
+                                    ready,
+                                    &pr.files,
+                                    &work.cancel,
+                                    &shared_progress,
+                                )?;
+                                if !recovery.files.is_empty() {
+                                    for file in &recovery.files {
+                                        if let Some(old) =
+                                            pr.files.iter_mut().find(|f| f.path == file.path)
+                                        {
+                                            *old = file.clone();
+                                        }
+                                    }
+                                    *shared_progress.lock().unwrap() =
+                                        "Git: preparing recovered diff view".into();
+                                    recovery.projection = Some(Box::new(
+                                        crate::projection::PreparedView::build(&pr, spec),
+                                    ));
+                                }
+                                Reply::Recovered(revision, recovery)
+                            }
+                            Action::Context(file, size) => Reply::Document(store.context(
+                                ready,
+                                &file,
+                                size,
+                                &work.cancel,
+                                &shared_progress,
+                            )?),
+                            Action::Search(query) => Reply::Search(store.search(
+                                ready,
+                                query,
+                                &work.cancel,
+                                &shared_progress,
+                            )?),
+                            Action::Open(hit) => Reply::Document(store.open_hit(
+                                ready,
+                                &hit,
+                                &work.cancel,
+                                &shared_progress,
+                            )?),
+                            Action::Mark => {
+                                *shared_progress.lock().unwrap() =
+                                    "Git: saving local review checkpoint".into();
+                                store.checkpoint(&work.snapshot, &work.cancel, &shared_progress)?;
+                                Reply::Marked
+                            }
+                            Action::Since => Reply::Document(store.since(
+                                ready,
+                                &work.cancel,
+                                &shared_progress,
+                            )?),
+                        })
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    if work.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    *shared_progress.lock().unwrap() = match &result {
+                        Ok(Reply::Ready) => "Git: objects ready · qualifying patch recovery".into(),
+                        Ok(Reply::Recovered(_, r)) => format!(
+                            "Git: ready · {} patches recovered · {} unavailable",
+                            r.files.len(),
+                            r.notes.len()
+                        ),
+                        Ok(Reply::Marked) => format!(
+                            "Git: local checkpoint saved at {}",
+                            work.snapshot.head.short()
+                        ),
+                        Ok(_) => "Git: ready".into(),
+                        Err(e) => format!("Git: {e} · API reading available · Ctrl+g retry"),
+                    };
+                    let mut event = (
+                        work.cancel.clone(),
+                        Event {
+                            snapshot: work.snapshot,
+                            id: work.id,
+                            revision,
+                            result,
+                        },
+                    );
+                    loop {
+                        match tx.try_send(event) {
+                            Ok(()) => break,
+                            Err(mpsc::TrySendError::Full(e)) => {
+                                event = e;
+                                if work.cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => return,
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            queue,
+            rx,
+            handle: Some(handle),
+            cancel: Arc::new(AtomicBool::new(false)),
+            snapshot: None,
+            progress,
+        })
+    }
+    pub fn set_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        if self.snapshot.as_ref() == Some(&snapshot) {
+            return Ok(());
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.progress = Arc::new(Mutex::new("Git: preparing exact snapshot".into()));
+        self.queue.0.lock().unwrap().items.clear();
+        self.snapshot = Some(snapshot);
+        self.request(0, Action::Prepare)
+    }
+    pub fn request(&self, id: u64, action: Action) -> Result<()> {
+        ensure!(
+            !self.cancel.load(Ordering::Relaxed),
+            "Git paused; Ctrl+g resumes"
+        );
+        let snapshot = self.snapshot.clone().context("no active Git snapshot")?;
+        let mut queue = self.queue.0.lock().unwrap();
+        ensure!(
+            queue.items.len() < 4,
+            "Git request queue full; wait or cancel before retrying"
+        );
+        // Superseded auxiliary reads do not accumulate behind a long fetch.
+        if id > 0 {
+            queue
+                .items
+                .retain(|w| w.id == 0 || matches!(w.action, Action::Mark));
+        }
+        queue.items.push_back(Work {
+            snapshot,
+            id,
+            action,
+            cancel: self.cancel.clone(),
+            progress: self.progress.clone(),
+        });
+        self.queue.1.notify_one();
+        Ok(())
+    }
+    pub fn poll(&self) -> Option<Event> {
+        while let Ok((cancel, event)) = self.rx.try_recv() {
+            if !cancel.load(Ordering::Relaxed) {
+                return Some(event);
+            }
+        }
+        None
+    }
+    pub fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.queue.0.lock().unwrap().items.clear();
+        self.progress = Arc::new(Mutex::new("Git: paused · Ctrl+g resume".into()));
+    }
+    pub fn restart(&mut self) -> Result<()> {
+        let snapshot = self.snapshot.take().context("no active Git snapshot")?;
+        self.set_snapshot(snapshot)
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.queue.0.lock().unwrap().stop = true;
+        self.queue.1.notify_one();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn drive(app: &mut crate::app::App, worker: &mut Worker) {
+    use crate::{app::Page, local::Snapshot};
+    let result = (|| -> Result<()> {
+        if app.page != Page::Review {
+            if worker.snapshot.is_some() {
+                worker.stop();
+                worker.snapshot = None;
+                app.local.reset();
+            }
+            return Ok(());
+        }
+        if let Some(pr) = &app.pr {
+            let snapshot = Snapshot::from_pr(pr)?;
+            if worker.snapshot.as_ref() != Some(&snapshot) {
+                app.local.reset();
+                worker.set_snapshot(snapshot)?;
+            }
+        }
+        if let Some(resume) = app.local.control.take() {
+            if resume {
+                app.local.ready = false;
+                app.local.failed = false;
+                worker.restart()?;
+            } else {
+                worker.stop();
+            }
+        }
+        while let Some(event) = worker.poll() {
+            app.receive_local(event);
+        }
+        if app.local.ready
+            && app.local.needs_recovery
+            && !app.diff_pending
+            && !app.local.paused
+            && let Some(pr) = &app.pr
+        {
+            worker.request(
+                0,
+                Action::Recover(app.local.revision, Box::new(pr.clone()), app.view_spec()),
+            )?;
+            app.local.needs_recovery = false;
+        }
+        if let Some(action) = app.local.request.take() {
+            worker.request(app.local.id, action)?;
+        }
+        Ok(())
+    })();
+    app.local.status = worker.progress.lock().unwrap().clone();
+    if let Err(e) = result {
+        app.local.failed = true;
+        app.local.status = format!("Git: {e:#}");
+        app.local.details.push(format!("{e:#}"));
+        if app.local.pane.is_some() {
+            app.local.pane = Some(crate::reading::Pane::Error(format!("{e:#}")));
+        }
+    }
+}

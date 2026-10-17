@@ -49,6 +49,7 @@ pub fn items(category: usize) -> &'static [Item] {
             item("Themes", "t", Char('t')),
             item("Wider sidebar", "]", Char(']')),
             item("Narrower sidebar", "[", Char('[')),
+            item("Local context / full file", "o", Char('o')),
         ],
         &[
             item("Files / diff focus", "Tab", Tab),
@@ -59,6 +60,12 @@ pub fn items(category: usize) -> &'static [Item] {
             item("Next match", "n", Char('n')),
             item("Reveal selected source", "z", Char('z')),
             item("Reset horizontal scroll", "0", Char('0')),
+            Item {
+                label: "Search repository at PR head",
+                shortcut: "Ctrl+f",
+                code: Char('f'),
+                modifiers: KeyModifiers::CONTROL,
+            },
         ],
         &[
             item("Comment on source", "c", Char('c')),
@@ -66,6 +73,8 @@ pub fn items(category: usize) -> &'static [Item] {
             item("Saved drafts", "D", Char('D')),
             item("Preview review", "s", Char('s')),
             item("Preview approval", "A", Char('A')),
+            item("Mark local reviewed-head checkpoint", "B", Char('B')),
+            item("Changes since local checkpoint", "b", Char('b')),
         ],
         &[
             item("Keyboard help", "?", Char('?')),

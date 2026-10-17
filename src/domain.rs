@@ -113,6 +113,35 @@ pub struct PullRequest {
     pub warnings: Vec<String>,
 }
 impl PullRequest {
+    pub fn allows_review_anchor(&self, anchor: &LineAnchor) -> bool {
+        anchor.head_sha == self.summary.head_sha
+            && anchor.base_sha == self.base_sha
+            && self.files.iter().any(|file| {
+                file.path == anchor.path
+                    && file
+                        .review_lines
+                        .as_deref()
+                        .unwrap_or_else(|| {
+                            if file.coverage == PatchCoverage::Complete {
+                                &file.lines
+                            } else {
+                                &[]
+                            }
+                        })
+                        .iter()
+                        .any(|line| {
+                            line_anchor_on_side(
+                                &self.summary.head_sha,
+                                &self.base_sha,
+                                &file.path,
+                                line,
+                                anchor.side,
+                            )
+                            .as_ref()
+                                == Some(anchor)
+                        })
+            })
+    }
     pub fn unavailable_files(&self) -> usize {
         self.files
             .iter()
@@ -198,6 +227,11 @@ pub struct ChangedFile {
     pub patch: Option<String>,
     pub lines: Vec<DiffLine>,
     pub coverage: PatchCoverage,
+    /// Local enrichment must never enlarge publication authority.
+    /// None uses original lines only for Complete API patches; Some retains
+    /// explicit canonical eligibility when display lines are enriched.
+    #[serde(default)]
+    pub review_lines: Option<Vec<DiffLine>>,
 }
 /// An absent patch is not evidence of binary or identical content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +240,7 @@ pub enum PatchCoverage {
     RenameMetadata,
     Missing,
     Invalid { reason: String },
+    Local,
 }
 impl PatchCoverage {
     pub fn is_unavailable(&self) -> bool {
@@ -217,6 +252,7 @@ impl PatchCoverage {
             Self::RenameMetadata => "Rename metadata only; GitHub reports no textual line changes. File contents were not compared. No inline comment anchors.".into(),
             Self::Missing => "Patch unavailable: GitHub did not return it (the API does not identify why). Changes are not shown; inline commenting disabled.".into(),
             Self::Invalid { reason } => format!("Patch unavailable: {reason}. Changes are not shown; inline commenting disabled."),
+            Self::Local => "Local Git source (read-only); inline publication is limited to original API anchors.".into(),
         }
     }
 }
@@ -342,13 +378,7 @@ impl ReviewRequest {
             anyhow::ensure!(!text.trim().is_empty(), "staged comment is empty");
             anyhow::ensure!(anchor.head_sha == head, "comment belongs to an older head");
             anyhow::ensure!(anchor.base_sha == base, "comment belongs to an older base");
-            let present = pr.files.iter().any(|file| {
-                file.path == anchor.path
-                    && file.lines.iter().any(|line| {
-                        line_anchor_on_side(head, base, &file.path, line, anchor.side).as_ref()
-                            == Some(&anchor)
-                    })
-            });
+            let present = pr.allows_review_anchor(&anchor);
             anyhow::ensure!(
                 present,
                 "comment anchor is not in the loaded patch: {}",
