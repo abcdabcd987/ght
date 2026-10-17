@@ -110,6 +110,28 @@ fn fallback_and_cached_reprojection_do_not_change_source() {
     assert_eq!(rich.to_string(), huge);
     assert_eq!(rich.spans.len(), 1);
 }
+
+#[test]
+fn clearing_generation_discards_queued_source_and_new_work_still_colors() {
+    let mut syntax = Syntax::default();
+    for i in 0..40 {
+        syntax.file(
+            &fixture(&format!("{i}.rs"), "@@ -0,0 +1 @@\n+let old = 1;\n"),
+            &palette(),
+        );
+        syntax.clear();
+        assert!(syntax.queue.lock().unwrap().is_empty());
+    }
+    let current = fixture("current.rs", "@@ -0,0 +1 @@\n+let current = 2;\n");
+    assert_eq!(
+        ready(&mut syntax, &current, &palette())[1]
+            .right
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "let current = 2;"
+    );
+}
 #[test]
 fn every_named_syntax_palette_parses_without_a_generic_family_fallback() {
     for palette in theme::catalog() {

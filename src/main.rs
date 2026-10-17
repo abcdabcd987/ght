@@ -351,7 +351,7 @@ fn main() -> Result<()> {
             if app.quit {
                 break;
             }
-            if event::poll(Duration::from_millis(50))? {
+            if event::poll(app.local.poll_interval())? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => pending = app.key(key),
                     Event::Paste(text) => app.paste(&text),

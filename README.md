@@ -256,6 +256,12 @@ unchanged search hits use a neutral, single-column source view.
 Auxiliary documents currently support `j/k`, Up/Down, PageUp/PageDown,
 Home/End, `h/l/0`, split-side arrows, wheel scrolling, Esc and `Ctrl+g`;
 `o` cycles context/full-file comparisons, not search hits or checkpoint diffs.
+Recent context results are reused in a two-entry in-memory cache (at most 50,000
+rows and 16 MiB decoded text across entries), scoped to the exact comparison and
+paths. Oversized views remain readable but bypass this cache. Switching views
+keeps one auxiliary syntax worker alive rather than joining/restarting it on
+each keypress. Initial missing-object acquisition and large-file projection can
+still take time; cached repeats avoid another Git read.
 They inherit the layout selected before opening; menus, `/ n/N`, `z`, layout
 toggles and modifier-arrow shortcuts remain canonical-PR-view controls.
 

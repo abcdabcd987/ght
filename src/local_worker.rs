@@ -45,6 +45,64 @@ struct Queue {
     items: VecDeque<Work>,
     stop: bool,
 }
+#[derive(PartialEq, Eq)]
+struct ContextKey {
+    comparison: Comparison,
+    path: String,
+    previous_path: Option<String>,
+    size: ContextSize,
+}
+#[derive(Default)]
+struct ContextCache {
+    entries: VecDeque<(ContextKey, LocalDocument)>,
+}
+impl ContextCache {
+    fn get(&mut self, key: &ContextKey) -> Option<LocalDocument> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(i)?;
+        let document = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(document)
+    }
+    fn insert(&mut self, key: ContextKey, document: &LocalDocument) {
+        // Two recent source results, not cursor, palette, projection or authority.
+        // Both aggregate decoded bytes and row count bound retained memory.
+        if document.files.iter().map(|f| f.lines.len()).sum::<usize>() > 50_000
+            || document
+                .files
+                .iter()
+                .flat_map(|f| &f.lines)
+                .map(|l| l.text.len())
+                .sum::<usize>()
+                > 16 * 1024 * 1024
+        {
+            return;
+        }
+        let mut document = document.clone();
+        document.line = None;
+        self.entries.retain(|(k, _)| k != &key);
+        self.entries.push_back((key, document));
+        while self.entries.len() > 2
+            || self
+                .entries
+                .iter()
+                .flat_map(|(_, d)| &d.files)
+                .map(|f| f.lines.len())
+                .sum::<usize>()
+                > 50_000
+            || self
+                .entries
+                .iter()
+                .flat_map(|(_, d)| &d.files)
+                .flat_map(|f| &f.lines)
+                .map(|l| l.text.len())
+                .sum::<usize>()
+                > 16 * 1024 * 1024
+        {
+            self.entries.pop_front();
+        }
+    }
+}
 pub struct Worker {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     rx: mpsc::Receiver<(Arc<AtomicBool>, Event)>,
@@ -73,6 +131,7 @@ impl Worker {
             .name("ght-git".into())
             .spawn(move || {
                 let mut ready: Option<Ready> = None;
+                let mut contexts = ContextCache::default();
                 loop {
                     let work = {
                         let (lock, wake) = &*work_queue;
@@ -96,6 +155,7 @@ impl Worker {
                     let result = (|| -> Result<Reply> {
                         if matches!(work.action, Action::Prepare) {
                             ready = None;
+                            contexts.entries.clear();
                             *shared_progress.lock().unwrap() =
                                 "Git: resolving exact comparison".into();
                             let cache = store.comparison_path(&work.snapshot);
@@ -149,13 +209,30 @@ impl Worker {
                                 }
                                 Reply::Recovered(revision, recovery)
                             }
-                            Action::Context(file, size) => Reply::Document(store.context(
-                                ready,
-                                &file,
-                                size,
-                                &work.cancel,
-                                &shared_progress,
-                            )?),
+                            Action::Context(file, size) => {
+                                let key = ContextKey {
+                                    comparison: ready.comparison.clone(),
+                                    path: file.path.clone(),
+                                    previous_path: file.previous_path.clone(),
+                                    size,
+                                };
+                                let document = if let Some(document) = contexts.get(&key) {
+                                    document
+                                } else {
+                                    let document = store.context(
+                                        ready,
+                                        &file,
+                                        size,
+                                        &work.cancel,
+                                        &shared_progress,
+                                    )?;
+                                    if !work.cancel.load(Ordering::Relaxed) {
+                                        contexts.insert(key, &document);
+                                    }
+                                    document
+                                };
+                                Reply::Document(document)
+                            }
                             Action::Search(query) => Reply::Search(store.search(
                                 ready,
                                 query,
@@ -288,6 +365,10 @@ impl Worker {
         self.set_snapshot(snapshot)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/local_worker.rs"]
+mod tests;
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);

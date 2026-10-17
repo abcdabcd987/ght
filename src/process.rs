@@ -199,7 +199,15 @@ pub fn run_codes(
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            // Fast local reads should not each pay a ten-millisecond floor.
+            // Long commands retain the existing bounded, low-frequency wait.
+            Ok(None) => thread::sleep(Duration::from_millis(
+                if start.elapsed() < Duration::from_millis(10) {
+                    1
+                } else {
+                    10
+                },
+            )),
             Err(e) => break Err(e.into()),
         }
     };

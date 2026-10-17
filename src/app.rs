@@ -643,14 +643,12 @@ impl App {
             .selected_anchor(self.prefs.layout, self.side)
     }
     pub fn poll_syntax(&mut self) -> bool {
-        if let Some(crate::reading::Pane::Document(doc)) = &mut self.local.pane {
-            doc.poll();
-        }
+        let local_changed = self.local.poll_syntax();
         let changed = self.syntax.poll();
         if changed && let Some(pr) = &self.pr {
             document::recolor(&mut self.rows, pr, &self.syntax);
         }
-        changed
+        changed || local_changed
     }
     pub fn syntax_status(&self) -> Option<&str> {
         self.syntax.status()
@@ -658,7 +656,7 @@ impl App {
     pub fn receive_local(&mut self, event: crate::local_worker::Event) {
         use crate::{
             local_worker::Reply,
-            reading::{Pane, ReadDocument, SearchPane},
+            reading::{Pane, SearchPane},
         };
         if !self
             .pr
@@ -733,12 +731,9 @@ impl App {
                 if document.line.is_none() && self.local.context.is_some() {
                     document.line = self.local.context_cursor;
                 }
-                self.local.pane = Some(Pane::Document(Box::new(ReadDocument::new(
-                    document,
-                    self.pr.as_ref().unwrap(),
-                    &self.prefs,
-                    self.theme(),
-                ))));
+                let theme = self.theme().clone();
+                self.local
+                    .show_document(document, self.pr.as_ref().unwrap(), &self.prefs, &theme);
             }
             Ok(Reply::Search(result)) => {
                 self.local.pane = Some(Pane::Search(SearchPane {

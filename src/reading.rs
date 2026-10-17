@@ -3,6 +3,7 @@ use crate::{
     document::DocRow, domain::*, local::*, local_worker::Action, preferences::DiffLayout,
     syntax::Syntax, viewport::Scroll,
 };
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct LocalState {
@@ -22,7 +23,13 @@ pub struct LocalState {
     pub back: Option<SearchPane>,
     pub context: Option<(ChangedFile, ContextSize)>,
     pub context_cursor: Option<(Side, u32)>,
+    syntax: Option<Syntax>,
+    wait_started: Option<Instant>,
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/reading.rs"]
+mod tests;
 pub enum Pane {
     Query(String),
     Waiting(String),
@@ -47,12 +54,15 @@ pub struct ReadDocument {
     pub band_width: usize,
     pub layout: DiffLayout,
     pub side: Side,
-    pub syntax: Syntax,
 }
 impl LocalState {
     pub fn request(&mut self, action: Action, label: &str) {
         self.id += 1;
         self.request = Some(action);
+        self.wait_started = Some(Instant::now());
+        if let Some(syntax) = &mut self.syntax {
+            syntax.clear();
+        }
         self.pane = Some(Pane::Waiting(label.into()));
     }
     pub fn close(&mut self) {
@@ -61,6 +71,10 @@ impl LocalState {
         self.pane = self.back.take().map(Pane::Search);
         self.context = None;
         self.context_cursor = None;
+        self.wait_started = None;
+        if let Some(syntax) = &mut self.syntax {
+            syntax.clear();
+        }
     }
     pub fn reset(&mut self) {
         self.control = None;
@@ -72,6 +86,41 @@ impl LocalState {
         self.close();
         self.details.clear();
     }
+    /// Briefly sample interactive reads at frame cadence, not during long fetches
+    /// or idle reading. No additional thread or permanent high-frequency loop.
+    pub fn poll_interval(&self) -> Duration {
+        if matches!(self.pane, Some(Pane::Waiting(_)))
+            && self
+                .wait_started
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(50)
+        }
+    }
+    pub fn show_document(
+        &mut self,
+        document: LocalDocument,
+        original: &PullRequest,
+        prefs: &crate::preferences::Preferences,
+        theme: &crate::theme::Theme,
+    ) {
+        let syntax = self.syntax.get_or_insert_with(Syntax::default);
+        self.pane = Some(Pane::Document(Box::new(ReadDocument::new(
+            document, original, prefs, theme, syntax,
+        ))));
+    }
+    pub fn poll_syntax(&mut self) -> bool {
+        let Some(syntax) = &mut self.syntax else {
+            return false;
+        };
+        let changed = syntax.poll();
+        if changed && let Some(Pane::Document(doc)) = &mut self.pane {
+            crate::document::recolor(&mut doc.rows, &doc.pr, syntax);
+        }
+        changed
+    }
 }
 impl ReadDocument {
     pub fn new(
@@ -79,6 +128,7 @@ impl ReadDocument {
         original: &PullRequest,
         prefs: &crate::preferences::Preferences,
         theme: &crate::theme::Theme,
+        syntax: &mut Syntax,
     ) -> Self {
         let line = document.line;
         let mut summary = original.summary.clone();
@@ -91,13 +141,15 @@ impl ReadDocument {
             discussion: Vec::new(),
             warnings: Vec::new(),
         };
-        let mut syntax = Syntax::default();
+        // Source-index caches cannot cross context size, file or snapshot changes.
+        // Keep the owned parser thread; invalidate only its work and row colors.
+        syntax.clear();
         let mut view_prefs = prefs.clone();
         view_prefs.all_files = true;
         if pr.files.iter().all(|f| f.status == "source") {
             view_prefs.layout = DiffLayout::Unified;
         }
-        let rows = crate::document::build(&pr, 0, &view_prefs, 88, theme, &mut syntax)
+        let rows = crate::document::build(&pr, 0, &view_prefs, 88, theme, syntax)
             .into_iter()
             .filter(|r| r.file.is_some())
             .collect::<Vec<_>>();
@@ -134,7 +186,6 @@ impl ReadDocument {
             band_width,
             layout: view_prefs.layout,
             side,
-            syntax,
         }
     }
     pub fn move_by(&mut self, amount: isize) {
@@ -143,10 +194,5 @@ impl ReadDocument {
             .saturating_add_signed(amount)
             .min(self.rows.len().saturating_sub(1));
         self.view.reveal(self.cursor, self.rows.len());
-    }
-    pub fn poll(&mut self) {
-        if self.syntax.poll() {
-            crate::document::recolor(&mut self.rows, &self.pr, &self.syntax);
-        }
     }
 }

@@ -26,6 +26,9 @@ fn git(path: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 fn fixture() -> Fixture {
+    fixture_with_lines(100)
+}
+fn fixture_with_lines(lines: usize) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("origin");
     fs::create_dir(&repo).unwrap();
@@ -36,7 +39,7 @@ fn fixture() -> Fixture {
     git(&repo, &["config", "user.name", "Fixture"]);
     fs::write(
         repo.join("changed.rs"),
-        (1..=100)
+        (1..=lines)
             .map(|i| format!("let value_{i} = {i};\n"))
             .collect::<String>(),
     )
@@ -84,6 +87,327 @@ fn fixture() -> Fixture {
         ready,
         cancel,
         progress,
+    }
+}
+
+#[test]
+#[ignore = "release-only local context latency measurement, run without competing jobs"]
+fn measure_warm_context_latency() {
+    use crate::{preferences::Preferences, reading::ReadDocument};
+    use std::time::Instant;
+    fn percentile(samples: &mut [f64], fraction: f64) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[((samples.len() - 1) as f64 * fraction).ceil() as usize]
+    }
+    for count in [100, 10_000] {
+        let f = fixture_with_lines(count);
+        let file = f
+            .store
+            .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
+            .unwrap();
+        let mut pr = crate::demo::pull_request();
+        pr.base_sha = f.ready.comparison.snapshot.base.as_str().into();
+        pr.summary.head_sha = f.ready.comparison.snapshot.head.as_str().into();
+        pr.files = vec![file.clone()];
+        let prefs = Preferences::default();
+        let themes = crate::theme::catalog();
+        let theme = &themes[crate::theme::resolve(&themes, "github-light").unwrap()];
+        for size in [ContextSize::Expanded, ContextSize::Full] {
+            let mut syntax = crate::syntax::Syntax::default();
+            let mut source = Vec::new();
+            let mut projection = Vec::new();
+            let mut close = Vec::new();
+            for _ in 0..20 {
+                let start = Instant::now();
+                let document = f
+                    .store
+                    .context(&f.ready, &file, size, &f.cancel, &f.progress)
+                    .unwrap();
+                source.push(start.elapsed().as_secs_f64() * 1000.);
+                let start = Instant::now();
+                let document = ReadDocument::new(document, &pr, &prefs, theme, &mut syntax);
+                projection.push(start.elapsed().as_secs_f64() * 1000.);
+                assert!(!document.rows.is_empty());
+                let start = Instant::now();
+                drop(document);
+                syntax.clear();
+                close.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            println!(
+                "{count} source lines, {size:?}, 20 warm reads: Git p50={:.2}ms p95={:.2}ms; projection p50={:.2}ms p95={:.2}ms; immediate close p50={:.2}ms p95={:.2}ms",
+                percentile(&mut source, 0.5),
+                percentile(&mut source, 0.95),
+                percentile(&mut projection, 0.5),
+                percentile(&mut projection, 0.95),
+                percentile(&mut close, 0.5),
+                percentile(&mut close, 0.95),
+            );
+        }
+    }
+}
+
+fn context_app(
+    lines: usize,
+) -> (
+    tempfile::TempDir,
+    crate::app::App,
+    crate::local_worker::Worker,
+) {
+    let f = fixture_with_lines(lines);
+    let mut file = f
+        .store
+        .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
+        .unwrap();
+    // Real Git supplies a canonical fixture patch; local expansion stays Local.
+    file.coverage = PatchCoverage::Complete;
+    file.review_lines = None;
+    let snapshot = f.ready.comparison.snapshot.clone();
+    atomic_json(&f.store.comparison_path(&snapshot), &f.ready.comparison).unwrap();
+    let mut pr = crate::demo::pull_request();
+    pr.summary.title = format!("Context latency fixture — {lines} lines");
+    pr.summary.body.clear();
+    pr.summary.number = snapshot.number;
+    pr.summary.head_sha = snapshot.head.as_str().into();
+    pr.base_sha = snapshot.base.as_str().into();
+    pr.files = vec![file];
+    pr.discussion.clear();
+    let mut app = crate::app::App::new(
+        "example/repo".parse().unwrap(),
+        "fixture".into(),
+        true,
+        crate::drafts::DraftStore::new(f._dir.path().join("drafts")).unwrap(),
+    );
+    app.local.enabled = true;
+    app.receive(0, Ok(crate::app::Response::Loaded(pr)));
+    let mut worker = crate::local_worker::Worker::with_store(
+        f.store,
+        "example/repo".parse().unwrap(),
+        "github.com".into(),
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    while !app.local.qualified {
+        crate::local_worker::drive(&mut app, &mut worker);
+        assert!(!app.local.failed, "{}", app.local.status);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.jump_diff();
+    (f._dir, app, worker)
+}
+fn context_frame(
+    app: &mut crate::app::App,
+    worker: &mut crate::local_worker::Worker,
+    terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        crate::local_worker::drive(app, worker);
+        app.poll_syntax();
+        terminal
+            .draw(|f| {
+                crate::ui::draw(f, app);
+            })
+            .unwrap();
+        if matches!(app.local.pane, Some(crate::reading::Pane::Document(_))) {
+            return;
+        }
+        assert!(!app.local.failed, "{}", app.local.status);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(app.local.poll_interval());
+    }
+}
+fn press_context(app: &mut crate::app::App, code: crossterm::event::KeyCode) {
+    app.key(crossterm::event::KeyEvent::new(
+        code,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+}
+
+#[test]
+fn real_context_cache_reopens_at_current_source_and_restart_reprepares() {
+    use crate::reading::Pane;
+    use crossterm::event::KeyCode;
+    let (_dir, mut app, mut worker) = context_app(100);
+    app.prefs.layout = crate::preferences::DiffLayout::Split;
+    app.rebuild_rows();
+    app.cursor = app
+        .rows
+        .iter()
+        .position(|r| {
+            r.selected_anchor(app.prefs.layout, Side::Right)
+                .is_some_and(|a| a.line() == 50 && a.side() == Side::Right)
+        })
+        .unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|f| {
+            crate::ui::draw(f, &mut app);
+        })
+        .unwrap();
+    let original = (app.cursor, app.side, app.content_view.top, app.horizontal);
+    let draft = serde_json::to_value(&app.draft).unwrap();
+    let old_rows = app.rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+    for side in [Side::Right, Side::Left] {
+        app.side = side;
+        press_context(&mut app, KeyCode::Char('o'));
+        context_frame(&mut app, &mut worker, &mut terminal);
+        let Some(Pane::Document(doc)) = &mut app.local.pane else {
+            panic!()
+        };
+        let anchor = doc.rows[doc.cursor]
+            .selected_anchor(doc.layout, doc.side)
+            .unwrap();
+        assert_eq!((anchor.side(), anchor.line()), (side, 50));
+        assert!(!doc.pr.allows_review_anchor(anchor));
+        doc.cursor = doc
+            .rows
+            .iter()
+            .position(|r| {
+                r.selected_anchor(doc.layout, side)
+                    .is_some_and(|a| a.line() == 60 && a.side() == side)
+            })
+            .unwrap();
+        press_context(&mut app, KeyCode::Char('o'));
+        context_frame(&mut app, &mut worker, &mut terminal);
+        let Some(Pane::Document(doc)) = &app.local.pane else {
+            panic!()
+        };
+        assert_eq!(
+            doc.rows[doc.cursor]
+                .selected_anchor(doc.layout, doc.side)
+                .unwrap()
+                .line(),
+            60
+        );
+        assert_eq!(doc.side, side);
+        press_context(&mut app, KeyCode::Esc);
+        app.poll_syntax();
+        assert!(app.local.pane.is_none());
+        assert_eq!(
+            (app.cursor, app.content_view.top, app.horizontal),
+            (original.0, original.2, original.3)
+        );
+        assert_eq!(serde_json::to_value(&app.draft).unwrap(), draft);
+        assert_eq!(
+            app.rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>(),
+            old_rows
+        );
+    }
+    // Cached immutable source needs no new Git command. A changed config blocks
+    // any attempted command, so this also proves real reuse rather than timing.
+    let root = _dir.path().join("state/git-cache/example/repo.git");
+    let config = fs::read(root.join("config")).unwrap();
+    fs::write(root.join("config"), b"tampered").unwrap();
+    press_context(&mut app, KeyCode::Char('o'));
+    context_frame(&mut app, &mut worker, &mut terminal);
+    press_context(&mut app, KeyCode::Esc);
+    worker.stop();
+    worker.restart().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(event) = worker.poll() {
+            assert!(event.result.err().unwrap().contains("configuration"));
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    fs::write(root.join("config"), config).unwrap();
+}
+
+#[test]
+#[ignore = "release-only App/worker/renderer context latency measurement"]
+fn measure_context_key_to_frame() {
+    use crossterm::event::KeyCode;
+    use std::time::Instant;
+    if std::env::var_os("GHT_CONTEXT_NATIVE").is_some() {
+        let (_dir, mut app, mut worker) = context_app(10_000);
+        native_context_view(&mut app, &mut worker);
+        return;
+    }
+    for count in [100, 10_000] {
+        let (_dir, mut app, mut worker) = context_app(count);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+        let mut expanded = Vec::new();
+        let mut full = Vec::new();
+        let mut closed = Vec::new();
+        for i in 0..21 {
+            for (label, times) in [("expanded", &mut expanded), ("full", &mut full)] {
+                let start = Instant::now();
+                press_context(&mut app, KeyCode::Char('o'));
+                context_frame(&mut app, &mut worker, &mut terminal);
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                if i == 0 {
+                    println!("{count} lines, first {label} key-to-frame={ms:.2}ms");
+                } else {
+                    times.push(ms);
+                }
+            }
+            let start = Instant::now();
+            press_context(&mut app, KeyCode::Char('o'));
+            closed.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        for (label, times) in [
+            ("expanded", &mut expanded),
+            ("full", &mut full),
+            ("close", &mut closed),
+        ] {
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{count} lines, {label}, warm key-to-frame p50={:.2}ms p95={:.2}ms",
+                times[times.len() / 2],
+                times[(times.len() * 95 / 100).min(times.len() - 1)]
+            );
+        }
+    }
+}
+
+fn native_context_view(app: &mut crate::app::App, worker: &mut crate::local_worker::Worker) {
+    use crossterm::{event, execute, terminal};
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+            let _ = execute!(
+                std::io::stdout(),
+                event::DisableMouseCapture,
+                terminal::LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+        }
+    }
+    terminal::enable_raw_mode().unwrap();
+    let _restore = Restore;
+    execute!(
+        std::io::stdout(),
+        terminal::EnterAlternateScreen,
+        event::EnableMouseCapture
+    )
+    .unwrap();
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())).unwrap();
+    while !app.quit {
+        crate::local_worker::drive(app, worker);
+        app.poll_syntax();
+        let mut geometry = crate::ui::Geometry::default();
+        terminal
+            .draw(|f| {
+                geometry = crate::ui::draw(f, app);
+            })
+            .unwrap();
+        if event::poll(app.local.poll_interval()).unwrap() {
+            match event::read().unwrap() {
+                event::Event::Key(key) if key.kind != event::KeyEventKind::Release => {
+                    app.key(key);
+                }
+                event::Event::Mouse(mouse) => {
+                    crate::ui::mouse(app, geometry, mouse);
+                }
+                _ => {}
+            }
+        }
     }
 }
 #[test]
@@ -421,7 +745,8 @@ fn expanded_context_keeps_left_source_and_search_source_is_neutral() {
         ..Default::default()
     };
     let original = crate::demo::pull_request();
-    let read = crate::reading::ReadDocument::new(full, &original, &prefs, theme);
+    let mut syntax = crate::syntax::Syntax::default();
+    let read = crate::reading::ReadDocument::new(full, &original, &prefs, theme, &mut syntax);
     let anchor = read.rows[read.cursor]
         .selected_anchor(read.layout, read.side)
         .unwrap();
@@ -441,7 +766,7 @@ fn expanded_context_keeps_left_source_and_search_source_is_neutral() {
             .iter()
             .all(|l| l.kind == LineKind::Context && l.text.starts_with(' '))
     );
-    let read = crate::reading::ReadDocument::new(source, &original, &prefs, theme);
+    let read = crate::reading::ReadDocument::new(source, &original, &prefs, theme, &mut syntax);
     assert_eq!(read.layout, crate::preferences::DiffLayout::Unified);
     assert_eq!(prefs.layout, crate::preferences::DiffLayout::Split);
     assert!(read.rows.iter().all(|r| r.kind != LineKind::Added));
@@ -464,8 +789,13 @@ fn unified_expansion_keeps_right_replacement_not_same_number_left() {
         ..Default::default()
     };
     let themes = crate::theme::catalog();
-    let read =
-        crate::reading::ReadDocument::new(full, &crate::demo::pull_request(), &prefs, &themes[0]);
+    let read = crate::reading::ReadDocument::new(
+        full,
+        &crate::demo::pull_request(),
+        &prefs,
+        &themes[0],
+        &mut crate::syntax::Syntax::default(),
+    );
     let anchor = read.rows[read.cursor]
         .selected_anchor(read.layout, read.side)
         .unwrap();

@@ -8,9 +8,9 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -32,7 +32,8 @@ pub struct Syntax {
     pending: HashSet<String>,
     palette: String,
     generation: Arc<AtomicU64>,
-    send: Option<mpsc::Sender<Work>>,
+    send: Option<mpsc::SyncSender<()>>,
+    queue: Arc<Mutex<VecDeque<Work>>>,
     receive: mpsc::Receiver<ColoredFile>,
     worker: Option<JoinHandle<()>>,
     error: Option<String>,
@@ -49,30 +50,41 @@ struct ColoredFile {
 }
 impl Default for Syntax {
     fn default() -> Self {
-        let (send, requests) = mpsc::channel::<Work>();
+        // A single wake token, plus owned queued work that clear() can discard.
+        // Rapid context changes cannot accumulate obsolete full-file copies.
+        let (send, requests) = mpsc::sync_channel(1);
+        let queue: Arc<Mutex<VecDeque<Work>>> = Default::default();
+        let jobs = queue.clone();
         let (results, receive) = mpsc::channel();
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
         let worker = std::thread::Builder::new()
             .name("ght-syntax".into())
             .spawn(move || {
-                let mut parser = Parser::default();
-                while let Ok(work) = requests.recv() {
-                    if current.load(Ordering::Relaxed) != work.generation {
-                        continue;
-                    }
-                    parser.clear(); // only the UI owns the completed-file cache
-                    let lines = parser.file(&work.file, &work.palette, &current, work.generation);
-                    if current.load(Ordering::Relaxed) == work.generation
-                        && results
-                            .send(ColoredFile {
-                                generation: work.generation,
-                                path: work.file.path,
-                                lines: lines.to_vec(),
-                            })
-                            .is_err()
-                    {
-                        break;
+                let mut parser = None;
+                while requests.recv().is_ok() {
+                    loop {
+                        let Some(work) = jobs.lock().unwrap().pop_front() else {
+                            break;
+                        };
+                        if current.load(Ordering::Relaxed) != work.generation {
+                            continue;
+                        }
+                        let parser = parser.get_or_insert_with(Parser::default);
+                        parser.clear(); // only the UI owns the completed-file cache
+                        let lines =
+                            parser.file(&work.file, &work.palette, &current, work.generation);
+                        if current.load(Ordering::Relaxed) == work.generation
+                            && results
+                                .send(ColoredFile {
+                                    generation: work.generation,
+                                    path: work.file.path,
+                                    lines: lines.to_vec(),
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
             });
@@ -86,6 +98,7 @@ impl Default for Syntax {
             palette: String::new(),
             generation,
             send: Some(send),
+            queue,
             receive,
             worker,
             error,
@@ -98,6 +111,7 @@ impl Syntax {
     }
     pub fn clear(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.queue.lock().unwrap().clear();
         self.files.clear();
         self.pending.clear();
     }
@@ -113,10 +127,15 @@ impl Syntax {
                     file: file.clone(),
                     palette: palette.clone(),
                 };
-                if self.send.as_ref().unwrap().send(work).is_ok() {
-                    self.pending.insert(file.path.clone());
-                } else {
-                    self.error = Some("Syntax unavailable; plain text".into());
+                self.queue.lock().unwrap().push_back(work);
+                match self.send.as_ref().unwrap().try_send(()) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(())) => {
+                        self.pending.insert(file.path.clone());
+                    }
+                    Err(mpsc::TrySendError::Disconnected(())) => {
+                        self.queue.lock().unwrap().clear();
+                        self.error = Some("Syntax unavailable; plain text".into());
+                    }
                 }
             }
             // Source text remains immediately readable/commentable while pure
@@ -158,6 +177,7 @@ impl Syntax {
 impl Drop for Syntax {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.queue.lock().unwrap().clear();
         drop(self.send.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

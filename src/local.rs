@@ -75,7 +75,7 @@ impl Snapshot {
             && self.head.as_str() == pr.summary.head_sha
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comparison {
     pub snapshot: Snapshot,
     pub merge_base: Oid,
@@ -122,6 +122,7 @@ impl ContextSize {
         }
     }
 }
+#[derive(Clone)]
 pub struct LocalDocument {
     pub title: String,
     pub files: Vec<ChangedFile>,
@@ -509,53 +510,63 @@ impl GitStore {
         let mut batch = Vec::new();
         let mut bytes = 0;
         let mut total = 0;
-        let read_batch =
-            |batch: &mut Vec<String>, result: &mut BTreeMap<String, String>| -> Result<()> {
-                if batch.is_empty() {
-                    return Ok(());
-                }
-                let input = batch.iter().map(|s| format!("{s}\n")).collect::<String>();
-                let output = self.run(
-                    &["cat-file", "--batch"],
-                    Some(input.as_bytes()),
-                    cancel,
-                    progress,
-                )?;
-                let mut rest = output.as_slice();
-                for expected in batch.drain(..) {
-                    let end = rest
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .context("invalid batch header")?;
-                    let fields = std::str::from_utf8(&rest[..end])?
-                        .split(' ')
-                        .collect::<Vec<_>>();
-                    ensure!(
-                        fields.len() == 3 && fields[0] == expected && fields[1] == "blob",
-                        "batch source identity mismatch"
-                    );
-                    let size: usize = fields[2].parse()?;
-                    rest = &rest[end + 1..];
-                    ensure!(
-                        size < rest.len() && rest[size] == b'\n',
-                        "incomplete batch source"
-                    );
-                    let text = std::str::from_utf8(&rest[..size])
-                        .context("non-UTF8 API source cannot be qualified")?;
-                    ensure!(
-                        !text.contains('\0'),
-                        "binary API source cannot be qualified"
-                    );
-                    result.insert(expected, text.into());
-                    rest = &rest[size + 1..];
-                }
-                ensure!(rest.is_empty(), "unexpected batch content");
-                Ok(())
-            };
-        for record in std::str::from_utf8(&output)?.lines() {
+        let read_batch = |batch: &mut Vec<(String, usize)>,
+                          result: &mut BTreeMap<String, String>|
+         -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let input = batch
+                .iter()
+                .map(|(s, _)| format!("{s}\n"))
+                .collect::<String>();
+            let output = self.run(
+                &["cat-file", "--batch"],
+                Some(input.as_bytes()),
+                cancel,
+                progress,
+            )?;
+            let mut rest = output.as_slice();
+            for (expected, expected_size) in batch.drain(..) {
+                let end = rest
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .context("invalid batch header")?;
+                let fields = std::str::from_utf8(&rest[..end])?
+                    .split(' ')
+                    .collect::<Vec<_>>();
+                ensure!(
+                    fields.len() == 3 && fields[0] == expected && fields[1] == "blob",
+                    "batch source identity mismatch"
+                );
+                let size: usize = fields[2].parse()?;
+                ensure!(size == expected_size, "batch source size changed");
+                rest = &rest[end + 1..];
+                ensure!(
+                    size < rest.len() && rest[size] == b'\n',
+                    "incomplete batch source"
+                );
+                let text = std::str::from_utf8(&rest[..size])
+                    .context("non-UTF8 API source cannot be qualified")?;
+                ensure!(
+                    !text.contains('\0'),
+                    "binary API source cannot be qualified"
+                );
+                result.insert(expected, text.into());
+                rest = &rest[size + 1..];
+            }
+            ensure!(rest.is_empty(), "unexpected batch content");
+            Ok(())
+        };
+        let records = std::str::from_utf8(&output)?.lines().collect::<Vec<_>>();
+        ensure!(
+            records.len() == objects.len(),
+            "incomplete source size result"
+        );
+        for (record, expected) in records.into_iter().zip(objects) {
             let fields = record.split(' ').collect::<Vec<_>>();
             ensure!(
-                fields.len() == 3 && fields[1] == "blob",
+                fields.len() == 3 && fields[0] == expected.as_str() && fields[1] == "blob",
                 "missing source blob"
             );
             let size: usize = fields[2].parse()?;
@@ -573,7 +584,7 @@ impl GitStore {
                 bytes = 0;
             }
             bytes += size;
-            batch.push(fields[0].into());
+            batch.push((fields[0].into(), size));
         }
         read_batch(&mut batch, &mut result)?;
         Ok(result)
@@ -586,19 +597,40 @@ impl GitStore {
         cancel: &AtomicBool,
         progress: &Progress,
     ) -> Result<Vec<DiffLine>> {
-        let old_bytes = self.blob(old, cancel, progress)?;
-        let new_bytes = self.blob(new, cancel, progress)?;
+        let mut objects = Vec::new();
+        for entry in [old, new].into_iter().flatten() {
+            ensure!(
+                entry.kind == "blob" && matches!(entry.mode.as_str(), "100644" | "100755"),
+                "symlink/gitlink content is not a regular text file"
+            );
+            if !objects.contains(&entry.oid) {
+                objects.push(entry.oid.clone());
+            }
+        }
+        self.fetch(&objects, false, cancel, progress)?;
+        let sources = self.source_blobs(&objects, cancel, progress)?;
+        // Absence is an actual missing tree side, never a failed object read.
+        let source = |entry: Option<&Entry>| -> Result<&str> {
+            entry.map_or(Ok(""), |e| {
+                sources
+                    .get(e.oid.as_str())
+                    .map(String::as_str)
+                    .context("missing source blob")
+            })
+        };
+        let old_text = source(old)?;
+        let new_text = source(new)?;
         ensure!(
-            old_bytes.iter().filter(|&&b| b == b'\n').count()
-                + new_bytes.iter().filter(|&&b| b == b'\n').count()
+            old_text.bytes().filter(|&b| b == b'\n').count()
+                + new_text.bytes().filter(|&b| b == b'\n').count()
                 <= MAX_ROWS,
             "file exceeds 200,000 source-row budget"
         );
-        if old_bytes == new_bytes {
+        if old_text == new_text {
             if context < MAX_ROWS {
                 return Ok(Vec::new());
             }
-            return Ok(std::str::from_utf8(&new_bytes)?
+            return Ok(new_text
                 .lines()
                 .enumerate()
                 .map(|(i, text)| DiffLine {
@@ -610,12 +642,16 @@ impl GitStore {
                 .collect());
         }
         // Empty-tree entries need a real empty blob; no revspec/path interpolation.
-        let empty = String::from_utf8(self.run(
-            &["hash-object", "-w", "--stdin"],
-            Some(b""),
-            cancel,
-            progress,
-        )?)?;
+        let empty = if old.is_none() || new.is_none() {
+            String::from_utf8(self.run(
+                &["hash-object", "-w", "--stdin"],
+                Some(b""),
+                cancel,
+                progress,
+            )?)?
+        } else {
+            String::new()
+        };
         let a = old.map_or(empty.trim(), |e| e.oid.as_str());
         let b = new.map_or(empty.trim(), |e| e.oid.as_str());
         let bytes = self.run(
