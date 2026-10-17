@@ -166,7 +166,11 @@ fn main() -> Result<()> {
     }
     .join(&host)
     .join(&account);
-    let store = DraftStore::new(root)?;
+    let store = if args.archive_draft {
+        DraftStore::maintenance(root)?
+    } else {
+        DraftStore::new(root)?
+    };
     if args.archive_draft {
         println!(
             "Draft and journal preserved at {}",
