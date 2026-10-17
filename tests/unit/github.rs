@@ -1,6 +1,30 @@
 use super::*;
 use std::{sync::atomic::Ordering, thread, time::Instant};
 
+#[test]
+fn resource_identity_uses_canonical_github_authority_for_managed_transport() {
+    for (host, expected) in [
+        (
+            "github.com",
+            "https://api.github.com/repos/owner/repo/pulls/42",
+        ),
+        (
+            "git-agent-proxy.perplexity.ai",
+            "https://api.github.com/repos/owner/repo/pulls/42",
+        ),
+        (
+            "git.example.org",
+            "https://git.example.org/api/v3/repos/owner/repo/pulls/42",
+        ),
+    ] {
+        let api = GhApi {
+            host: host.into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(api.resource_url("repos/owner/repo/pulls/42"), expected);
+    }
+}
+
 struct BootstrapApi;
 impl Api for BootstrapApi {
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {

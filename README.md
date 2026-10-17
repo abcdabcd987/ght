@@ -61,7 +61,16 @@ ght OWNER/REPO --pr 123 --no-local-git
   Review decisions are
   bold and colored; empty review messages still retain their decision.
   Undated entries are last, and failed/limited feeds remain visibly partial.
-  This is not the complete GitHub event timeline or a resolved-thread view.
+  This is not the complete GitHub event timeline or an aggregate review status.
+- `C` shows/hides loaded inline comments beside their qualified current diff
+  lines; `e` jumps from an inline activity to its exact side/line. Outdated,
+  unverified, or unavailable locations cannot jump. Recovered exact Git lines
+  may be read, but never gain API publication authority. File badges count
+  deduplicated loaded inline **comments**, including replies/resolved threads;
+  `[N+]` is a lower bound when discussion is partial.
+- Independent saved replies (`R`, `T`, `I`) and explicit thread-resolution
+  confirmation (`U`). These never alter your staged review. GitHub PR
+  conversation comments are not native nested replies.
 - Unified or side-by-side patches, source line numbers, full-width line cursor,
   syntax highlighting, and selected-file or continuous all-files reading.
 - Persistent PR state/title/branch comparison and aggregate totals; compact menus
@@ -141,6 +150,10 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `c` | Compose/edit a comment on the selected source line |
 | `r` | Compose overall review message |
 | `D` | Drafts + staged-review overview; `Space` stages/unstages inline drafts; `PgUp/PgDn` or wheel over the preview scrolls its text |
+| `C` / `e` | Toggle inline comments in diff / jump selected current inline activity to source |
+| `R` / `T` | Reply to selected activity / compose a new PR conversation comment |
+| `I` / `U` | Saved reply drafts / preview resolving the selected inline thread |
+| `Ctrl+s` in reply editor | Save and preview reply; only `y` in preview sends |
 | `Esc` in editor | Save text and return; never publish |
 | `Ctrl+s` in editor | Save; also stage an inline comment |
 | `s` | Preview a comment review (needs text or staged comments) |
@@ -153,7 +166,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `Esc`, `q` | Back; quit (inside Help, `q` only closes Help) |
 
 Enter inside an editor inserts a newline. Review text is not a conversation
-reply. Thread reply publication is not implemented. The preview can be scrolled
+reply; replies have separate drafts and confirmations. The review preview can be scrolled
 with arrows/PageUp/PageDown or the wheel; it shows the checked decision, exact
 base/head, literal overall message, each included inline comment and its
 path/side/line, and the excluded unstaged count. Empty approval is valid; request
@@ -174,8 +187,9 @@ top-aligned. Local reviewed marks live in a separate versioned progress file;
 unreadable/unknown progress is preserved and marking is blocked, without blocking
 draft editing. “Reviewed” is a manual reading aid, not verification of unavailable
 content or GitHub's reviewed-file state.
-Saved comments and discussion remain in the drafts/discussion views; only the
-active inline composer is inserted into the source view.
+Saved review comments remain in the draft overview. Qualified loaded remote
+comments also appear in the source view; their rows remain read-only and cannot
+be mistaken for source lines.
 Below 55×12, editing/publication pause; `q` saves/quits and `x` exports.
 View preferences live in `<host>/<account>/view.json`, separate from review drafts.
 A corrupt/unknown preference file is preserved; views still work in memory but
@@ -367,6 +381,13 @@ This is local persistence, not encrypted storage or cross-device backup.
 
 ### Recover after a changed comparison or uncertain send
 
+Conversation actions use `<PR>.conversation.json`, separate from
+`<PR>.json` review drafts. `I` opens saved replies; `Ctrl+x` exports that book.
+The same export-then-`Ctrl+r` recovery applies to concurrent reply conflicts.
+After an uncertain reply or resolve, inspect GitHub first, close all instances,
+then use `--archive-conversation` (with the same repo/PR/state-dir) to preserve
+the book and journal before starting anew. Archival never retries a mutation.
+
 1. Export with `x` (or `Ctrl+x` while editing). The status shows the private
    recovery file under your profile's `recovery/` directory. Copy it off-device
    if you need an independent backup.
@@ -400,9 +421,17 @@ Keep archives until you have verified the outcome.
   a missing-patch error; this does not establish byte-identical file contents.
   Parsed patch counts must match GitHub's added/deleted counts. A warning
   is not evidence that every API omission has been detected.
-- Activity shows the three loaded comment/review feeds, not commit/push events,
-  resolved-thread state, or aggregate review status. It is not inserted into
-  source hunks. No CI status/logs, issues, or reply publishing yet.
+- Activity shows the three loaded comment/review feeds, not commit/push events
+  or aggregate review status. Thread metadata reads are bounded at 300 threads,
+  checking PR/base/head on every page and once afterward. Root-only GraphQL
+  comment lookup is not a full thread-body fetch; REST feeds supply bounded
+  bodies. Unmapped/outdated entries remain readable in Activity. No CI
+  status/logs, issue browsing, per-thread collapse, or unresolve action yet.
+- Inline replies, new PR conversation comments, and resolution use independent
+  frozen previews, account/target preflight, durable intent, and checked receipts.
+  Permission can change after preflight; failed/ambiguous outcomes stay uncertain.
+  No automatic retry or exactly-once guarantee. Wire behavior is tested with
+  functional APIs, not live remote mutations.
 - Inline-comment activity includes a small unified excerpt of GitHub's recorded
   `diff_hunk`, with old/new line numbers and added/removed coloring. It is not
   today's file and cannot create new review comments. Partial/outdated, missing,
@@ -489,3 +518,6 @@ section dividers, direct pane/file navigation, and horizontal overflow.
 The [contrast and inline-composition pass](docs/design/014-contrast-and-inline-composition.md)
 records source-anchored editing, named syntax palettes, stronger visual cues,
 regression coverage and qualification.
+The [thread interaction slice](docs/design/023-inline-thread-interactions.md)
+records current-source jumps, toggleable comments, file counts, independent
+reply/resolve confirmation, concurrency safeguards, and qualification limits.

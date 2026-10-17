@@ -10,7 +10,7 @@ use ratatui::{
     text::{Line, Span},
 };
 
-fn literal(out: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
+pub(super) fn literal(out: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
     for line in safe_text(text).split('\n') {
         for part in textwrap::wrap(line, width.max(1)) {
             out.push(Line::styled(part.into_owned(), style));

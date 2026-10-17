@@ -85,6 +85,10 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Wheel", "Scroll the viewport without changing selection."),
             ("z", "Reveal the selected source line."),
             ("p / P", "Jump to PR description / activity."),
+            (
+                "e",
+                "Jump a qualified current inline comment to its exact source side/line.",
+            ),
             ("d", "Show the selected file's changes at the top."),
             ("J / K", "Next / previous file."),
             ("Tab", "Switch between files and diff."),
@@ -103,6 +107,10 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
             ("1 / 2", "Unified / split diff."),
             ("← / →", "Select the LEFT / RIGHT source side."),
             ("v", "Toggle all files / one file."),
+            (
+                "C",
+                "Show / hide qualified loaded inline comments in the diff.",
+            ),
             ("F", "Fold or unfold a file's diff."),
             (
                 "V",
@@ -133,6 +141,14 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
             ("c", "Comment on a visible API-authorized source line."),
             ("D", "Open saved drafts and the staged-review overview."),
             (
+                "R / T",
+                "Reply to selected activity / new PR conversation comment (not nested).",
+            ),
+            (
+                "I / U",
+                "Saved reply drafts / preview resolving the selected thread.",
+            ),
+            (
                 "Enter/e",
                 "Edit the selected draft. Enter is a newline in an editor.",
             ),
@@ -147,7 +163,18 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("s / A", "Open exact review preview / approval preview."),
             ("a/c/r", "In preview: approve / comment / request changes."),
-            ("y", "Publish only from a non-demo review preview."),
+            (
+                "y",
+                "Send only from an explicit non-demo review/action preview.",
+            ),
+            (
+                "Reply Ctrl+s",
+                "Save and preview the exact reply; y sends separately from review.",
+            ),
+            (
+                "Ctrl+r",
+                "After exporting an UNSAVED conflict, reload the latest saved composition.",
+            ),
             (
                 "x / Ctrl+x",
                 "Export private drafts / export from an editor.",
@@ -193,7 +220,7 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
                 "",
                 "Syntax may arrive later; oversized source can stay plain.",
             ),
-            ("", "No thread-reply publishing, CI logs, or browser yet."),
+            ("", "No CI logs or browser yet."),
         ],
     ),
 ];
@@ -222,6 +249,8 @@ pub(super) fn help_lines(page: usize, width: usize, theme: &Theme) -> Vec<Line<'
             lines.push(Line::raw(""));
         }
     }
-    lines.pop();
+    if lines.last().is_some_and(|line| line.width() == 0) {
+        lines.pop();
+    }
     lines
 }

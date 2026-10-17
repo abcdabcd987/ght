@@ -1,0 +1,377 @@
+use super::*;
+use crate::github::{Api, GitHub};
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::{Value, json};
+use std::cell::Cell;
+
+struct ThreadApi {
+    thread: Value,
+    final_head: String,
+    final_base: String,
+    malformed_page: bool,
+    duplicate_node: bool,
+    pages: usize,
+    change_page: Option<usize>,
+    graphql_reads: Cell<usize>,
+}
+impl ThreadApi {
+    fn new() -> Self {
+        let pr = demo::pull_request();
+        Self {
+            thread: json!({
+                "id":"THREAD7","path":"src/cache.rs","line":18,"diffSide":"LEFT",
+                "isOutdated":false,"isResolved":false,"viewerCanResolve":true,
+                "comments":{"totalCount":2,"pageInfo":{"hasNextPage":true},"nodes":[{
+                    "fullDatabaseId":"4294967303","replyTo":null
+                }]}
+            }),
+            final_head: pr.summary.head_sha,
+            final_base: pr.base_sha,
+            malformed_page: false,
+            duplicate_node: false,
+            pages: 1,
+            change_page: None,
+            graphql_reads: Cell::new(0),
+        }
+    }
+}
+impl Api for &ThreadApi {
+    fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {
+        let pr = demo::pull_request();
+        if endpoint == "graphql" {
+            ensure!(
+                payload
+                    .as_ref()
+                    .is_some_and(|p| p["query"].as_str().is_some_and(|q| q.starts_with("query"))),
+                "not a read query"
+            );
+            self.graphql_reads.set(self.graphql_reads.get() + 1);
+            let page = self.graphql_reads.get();
+            let mut node = self.thread.clone();
+            if page > 1 {
+                node["id"] = json!(format!("THREAD{page}"));
+                node["comments"]["nodes"][0]["fullDatabaseId"] = json!(4294967303u64 + page as u64);
+            }
+            let mut nodes = vec![node];
+            if self.duplicate_node {
+                let mut another = self.thread.clone();
+                another["comments"]["nodes"][0]["fullDatabaseId"] = json!("999");
+                nodes.push(another);
+            }
+            return Ok(
+                json!({"data":{"repository":{"nameWithOwner":"example/demo","pullRequest":{
+                    "number":42,"headRefOid":pr.summary.head_sha,"baseRefOid":if self.change_page==Some(page) { "changed".into() } else { pr.base_sha },
+                    "reviewThreads":{"totalCount":if self.duplicate_node { 2 } else { self.pages },
+                        "pageInfo": if self.malformed_page { json!({}) } else { json!({"hasNextPage":page<self.pages,"endCursor":format!("page:{page}")}) },
+                        "nodes":nodes}
+                }}}}),
+            );
+        }
+        ensure!(payload.is_none(), "no mutation authorized");
+        if endpoint.ends_with("/pulls/42") {
+            return Ok(json!({"head":{"sha":self.final_head},"base":{"sha":self.final_base}}));
+        }
+        if endpoint.contains("/pulls/42/comments?") {
+            return Ok(json!([
+                {"id":4294967303u64,"user":{"login":"root"},"path":"previous.rs","line":18,"side":"RIGHT","body":"root body"},
+                {"id":4294967304u64,"user":{"login":"reply"},"path":"previous.rs","line":18,"side":"RIGHT","in_reply_to_id":4294967303u64,"body":"distinct reply body"}
+            ]));
+        }
+        Ok(json!([]))
+    }
+}
+fn qualified(api: &ThreadApi) -> PullRequest {
+    let mut pr = demo::pull_request();
+    let update = GitHub::with_api("example/demo".parse().unwrap(), api).load_discussion(
+        42,
+        pr.summary.head_sha.clone(),
+        pr.base_sha.clone(),
+    );
+    pr.discussion = update.entries;
+    pr.discussion_state = if update.warnings.is_empty() {
+        DiscussionState::Complete
+    } else {
+        DiscussionState::Partial
+    };
+    pr.warnings = update.warnings;
+    pr
+}
+fn fixture(pr: PullRequest) -> (tempfile::TempDir, App) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        "example/demo".parse().unwrap(),
+        "demo".into(),
+        true,
+        DraftStore::new(dir.path().join("state")).unwrap(),
+    );
+    app.receive(0, Ok(Response::Loaded(pr)));
+    (dir, app)
+}
+fn press(app: &mut App, code: KeyCode) {
+    assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+}
+fn draw(app: &mut App, width: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, 36)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::ui::draw(frame, app);
+        })
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+}
+
+#[test]
+fn read_thread_metadata_qualifies_exact_current_side_and_big_root() {
+    let api = ThreadApi::new();
+    let pr = qualified(&api);
+    assert!(pr.warnings.is_empty());
+    assert_eq!(api.graphql_reads.get(), 1);
+    for entry in &pr.discussion {
+        let DiscussionKind::Inline(location) = &entry.kind else {
+            panic!()
+        };
+        let thread = location.thread.as_ref().unwrap();
+        assert_eq!(thread.root_id, 4294967303);
+        assert_eq!(location.path.as_deref(), Some("previous.rs"));
+        let anchor = thread.anchor(&pr).unwrap();
+        assert_eq!(
+            (anchor.path(), anchor.side(), anchor.line()),
+            ("src/cache.rs", Side::Left, 18)
+        );
+    }
+    let entries = sidebar::entries(&pr, false, &Default::default());
+    assert!(
+        entries
+            .iter()
+            .find(|e| e.file() == Some(0))
+            .unwrap()
+            .label()
+            .starts_with("[2]")
+    );
+    assert!(
+        entries
+            .iter()
+            .find(|e| e.file() == Some(1))
+            .unwrap()
+            .label()
+            .starts_with("[0]")
+    );
+}
+
+#[test]
+fn unknown_outdated_or_unqualified_metadata_preserves_bodies_without_source_targets() {
+    for field in ["isOutdated", "line", "diffSide", "path"] {
+        let mut api = ThreadApi::new();
+        api.thread[field] = Value::Null;
+        let pr = qualified(&api);
+        let (_dir, app) = fixture(pr);
+        assert!(
+            !app.rows
+                .iter()
+                .any(|r| matches!(r.band, Some(document::Band::Thread(_))))
+        );
+        assert!(
+            app.rows
+                .iter()
+                .any(|r| r.text.contains("distinct reply body"))
+        );
+    }
+    for case in 0..7 {
+        let mut api = ThreadApi::new();
+        match case {
+            0 => api.thread["comments"]["nodes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("replyTo")
+                .map(|_| ())
+                .unwrap(),
+            1 => api.thread["comments"]["nodes"][0]["replyTo"] = json!({"id":"NOT_ROOT"}),
+            2 => api.thread["comments"]["nodes"][0]["fullDatabaseId"] = json!(0),
+            3 => api.malformed_page = true,
+            4 => api.final_head = "changed".into(),
+            5 => api.final_base = "changed".into(),
+            _ => {
+                api.thread["comments"]["nodes"][0]["fullDatabaseId"] = json!("18446744073709551616")
+            }
+        }
+        let pr = qualified(&api);
+        assert_eq!(pr.discussion_state, DiscussionState::Partial);
+        assert_eq!(pr.discussion.len(), 2);
+        assert!(
+            pr.discussion
+                .iter()
+                .all(|e| matches!(&e.kind, DiscussionKind::Inline(l) if l.thread.is_none()))
+        );
+    }
+    let mut api = ThreadApi::new();
+    api.thread["isOutdated"] = json!(true);
+    let pr = qualified(&api);
+    let DiscussionKind::Inline(location) = &pr.discussion[0].kind else {
+        panic!()
+    };
+    assert!(location.thread.as_ref().unwrap().anchor(&pr).is_none());
+}
+
+#[test]
+fn thread_projection_toggle_and_collapsed_tree_jump_preserve_typed_ownership() {
+    for layout in [DiffLayout::Unified, DiffLayout::Split] {
+        for all_files in [false, true] {
+            let api = ThreadApi::new();
+            let (_dir, mut app) = fixture(qualified(&api));
+            app.prefs.layout = layout;
+            app.prefs.all_files = all_files;
+            app.prefs.tree = true;
+            app.collapsed.insert("src".into());
+            app.folded.insert("src/cache.rs".into());
+            app.rebuild_sidebar();
+            app.rebuild_rows();
+            let key = ActivityKey::Remote(ActivitySource::Inline, 4294967304);
+            app.jump_activity(key);
+            press(&mut app, KeyCode::Char('e'));
+            assert_eq!(app.current_anchor().unwrap().side(), Side::Left);
+            assert_eq!(app.current_anchor().unwrap().line(), 18);
+            assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(0));
+            assert!(sidebar::visible(
+                &app.sidebar_entries,
+                app.sidebar_cursor,
+                app.sidebar_view
+            ));
+            let anchor = app.current_anchor().cloned();
+            press(&mut app, KeyCode::Char('C'));
+            assert_eq!(app.current_anchor(), anchor.as_ref());
+            press(&mut app, KeyCode::Char('C'));
+            assert_eq!(app.current_anchor(), anchor.as_ref());
+            let row = app
+                .rows
+                .iter()
+                .position(|r| r.band == Some(document::Band::Thread(key)))
+                .unwrap();
+            app.select_content(row + 1, None);
+            let body = &app.rows[app.cursor];
+            assert!(
+                body.anchor.is_none()
+                    && body.left.is_none()
+                    && body.right.is_none()
+                    && body.file.is_none()
+            );
+            app.local.qualified = true;
+            for c in ['c', 'o', 'F', 'V'] {
+                press(&mut app, KeyCode::Char(c));
+                assert!(app.editor.is_none() && app.local.request.is_none());
+                assert!(app.action_file().is_none());
+            }
+            assert_eq!(
+                app.sidebar_entries[app.sidebar_cursor].activity(),
+                Some(key)
+            );
+            let frame = draw(&mut app, 120);
+            assert!(frame.contains("distinct reply body"));
+            draw(&mut app, 55);
+            assert!(app.current_anchor().is_none());
+            press(&mut app, KeyCode::Char('C'));
+            assert_eq!(
+                app.rows[app.cursor].band,
+                Some(document::Band::Activity(key))
+            );
+            assert!(app.current_anchor().is_none());
+            assert!(app.draft.as_ref().unwrap().comments.is_empty());
+        }
+    }
+}
+
+#[test]
+fn refresh_removed_thread_body_never_inherits_numeric_source_and_counts_deduplicate() {
+    let api = ThreadApi::new();
+    let mut pr = qualified(&api);
+    pr.discussion.push(pr.discussion[0].clone());
+    let entries = sidebar::entries(&pr, false, &Default::default());
+    assert!(
+        entries
+            .iter()
+            .find(|e| e.file() == Some(0))
+            .unwrap()
+            .label()
+            .starts_with("[2]")
+    );
+    let (_dir, mut app) = fixture(pr.clone());
+    let row = app
+        .rows
+        .iter()
+        .position(|r| matches!(r.band, Some(document::Band::Thread(_))))
+        .unwrap();
+    app.select_content(row + 1, None);
+    app.content_view.top = row + 1;
+    pr.discussion.clear();
+    pr.discussion_state = DiscussionState::Partial;
+    app.receive(0, Ok(Response::Loaded(pr)));
+    assert_eq!(
+        app.rows[app.cursor].band,
+        Some(document::Band::Section(document::Section::Discussion))
+    );
+    assert_eq!(
+        app.rows[app.content_view.top].band,
+        Some(document::Band::Section(document::Section::Discussion))
+    );
+    assert!(app.current_anchor().is_none());
+    assert!(
+        app.sidebar_entries
+            .iter()
+            .find(|e| e.file() == Some(0))
+            .unwrap()
+            .label()
+            .starts_with("[0+]")
+    );
+}
+
+#[test]
+fn thread_pagination_and_duplicate_identity_remain_bounded_and_snapshot_qualified() {
+    let mut api = ThreadApi::new();
+    api.duplicate_node = true;
+    let pr = qualified(&api);
+    assert_eq!(pr.discussion_state, DiscussionState::Partial);
+    assert!(
+        pr.discussion
+            .iter()
+            .all(|e| matches!(&e.kind, DiscussionKind::Inline(l) if l.thread.is_none()))
+    );
+    for change in [None, Some(2), Some(3)] {
+        let mut api = ThreadApi::new();
+        api.pages = 4;
+        api.change_page = change;
+        let pr = qualified(&api);
+        assert!(api.graphql_reads.get() <= 3);
+        assert_eq!(pr.discussion_state, DiscussionState::Partial);
+        let DiscussionKind::Inline(location) = &pr.discussion[0].kind else {
+            panic!()
+        };
+        assert_eq!(location.thread.is_some(), change.is_none());
+    }
+}
+
+#[test]
+fn current_local_git_thread_is_readable_but_cannot_create_new_review_authority() {
+    let api = ThreadApi::new();
+    let mut pr = qualified(&api);
+    pr.files[0].coverage = PatchCoverage::Local;
+    pr.files[0].review_lines = Some(Vec::new());
+    let (_dir, mut app) = fixture(pr);
+    let key = ActivityKey::Remote(ActivitySource::Inline, 4294967303);
+    assert!(
+        app.rows
+            .iter()
+            .any(|r| r.band == Some(document::Band::Thread(key)))
+    );
+    app.jump_activity(key);
+    press(&mut app, KeyCode::Char('e'));
+    let anchor = app.current_anchor().unwrap();
+    assert!(!app.pr.as_ref().unwrap().allows_review_anchor(anchor));
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.editor.is_none());
+    assert!(app.draft.as_ref().unwrap().comments.is_empty());
+}

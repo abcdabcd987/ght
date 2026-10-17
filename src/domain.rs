@@ -276,7 +276,7 @@ pub enum LineKind {
     Meta,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Side {
     Left,
@@ -370,6 +370,46 @@ pub struct InlineLocation {
     /// Recorded GitHub comment context, never canonical review source.
     #[serde(default)]
     pub diff_hunk: Option<String>,
+    #[serde(default)]
+    pub thread: Option<Box<ThreadInfo>>,
+}
+/// Verified thread membership and snapshot, not publication authority.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadInfo {
+    pub node_id: String,
+    pub root_id: u64,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub path: Option<String>,
+    pub side: Option<Side>,
+    pub line: Option<u32>,
+    pub outdated: Option<bool>,
+    pub resolved: Option<bool>,
+    pub can_resolve: Option<bool>,
+}
+impl ThreadInfo {
+    pub fn current_location<'a>(&'a self, pr: &PullRequest) -> Option<(&'a str, Side, u32)> {
+        if self.outdated != Some(false)
+            || self.head_sha != pr.summary.head_sha
+            || self.base_sha != pr.base_sha
+        {
+            return None;
+        }
+        Some((
+            self.path.as_deref()?,
+            self.side?,
+            self.line.filter(|&n| n > 0)?,
+        ))
+    }
+    /// Resolve only exact current source; historic original_line is never used.
+    pub fn anchor(&self, pr: &PullRequest) -> Option<LineAnchor> {
+        let (path, side, number) = self.current_location(pr)?;
+        let file = pr.files.iter().find(|f| f.path == path)?;
+        file.lines.iter().find_map(|line| {
+            line_anchor_on_side(&pr.summary.head_sha, &pr.base_sha, path, line, side)
+                .filter(|anchor| anchor.line() == number)
+        })
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub enum DiscussionKind {

@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod app;
+pub mod conversation;
 pub mod demo;
 pub mod document;
 pub mod domain;

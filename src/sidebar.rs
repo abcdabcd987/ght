@@ -161,11 +161,44 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
             target: Target::Section(Section::Description),
         },
         Entry {
-            content: Content::Label("Changed files".into()),
+            content: Content::Label("Changed files · [comments]".into()),
             target: Target::Divider,
         },
     ];
-    out.extend(files(&pr.files, tree, collapsed));
+    let mut counts: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+    let mut partial = pr.discussion_state != DiscussionState::Complete;
+    for entry in &pr.discussion {
+        if let DiscussionKind::Inline(location) = &entry.kind {
+            let path = location
+                .thread
+                .as_ref()
+                .and_then(|thread| thread.current_location(pr).map(|(path, _, _)| path))
+                .or(location.path.as_deref());
+            match (path, entry.id) {
+                (Some(path), Some(id)) => {
+                    counts.entry(path).or_default().insert(id);
+                }
+                _ => partial = true,
+            }
+        }
+    }
+    out.extend(
+        files(&pr.files, tree, collapsed)
+            .into_iter()
+            .map(|mut entry| {
+                if let Some(file) = entry.file() {
+                    let count = counts
+                        .get(pr.files[file].path.as_str())
+                        .map_or(0, BTreeSet::len);
+                    entry.content = Content::Label(format!(
+                        "[{count}{}] {}",
+                        if partial { "+" } else { "" },
+                        entry.label()
+                    ));
+                }
+                entry
+            }),
+    );
     out.push(Entry {
         content: Content::Label(String::new()),
         target: Target::Divider,

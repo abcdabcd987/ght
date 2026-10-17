@@ -14,10 +14,16 @@ pub fn kind(entry: &DiscussionEntry) -> &'static str {
 }
 pub fn sidebar_label(entry: &DiscussionEntry) -> String {
     format!(
-        "@{} · {}{}",
+        "@{} · {}{}{}",
         label(&entry.author),
         kind(entry),
-        entry.id.map_or_else(String::new, |id| format!(" #{id}"))
+        entry.id.map_or_else(String::new, |id| format!(" #{id}")),
+        if matches!(&entry.kind, DiscussionKind::Inline(l) if l.thread.as_ref().is_some_and(|t| t.resolved==Some(true)))
+        {
+            " · resolved"
+        } else {
+            ""
+        },
     )
 }
 pub fn date(entry: &DiscussionEntry) -> String {
@@ -137,6 +143,13 @@ pub fn metadata(entry: &DiscussionEntry) -> String {
         text.push_str(&format!(" · #{id}"));
     }
     if let DiscussionKind::Inline(location) = &entry.kind {
+        if let Some(thread) = &location.thread {
+            text.push_str(match thread.resolved {
+                Some(true) => " · Resolved",
+                Some(false) => " · Unresolved",
+                None => " · Resolution unknown",
+            });
+        }
         let line = location.line.map_or_else(
             || {
                 format!(

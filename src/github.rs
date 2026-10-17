@@ -8,10 +8,16 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
+mod conversation;
+mod threads;
 
 /// A narrow effect boundary; the real adapter uses a fixed gh subprocess.
 pub trait Api {
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value>;
+    /// Expected REST identity for this authenticated transport.
+    fn resource_url(&self, endpoint: &str) -> String {
+        format!("https://api.github.com/{endpoint}")
+    }
 }
 #[derive(Clone)]
 pub struct GhApi {
@@ -19,6 +25,16 @@ pub struct GhApi {
     cancel: Arc<AtomicBool>,
 }
 impl Api for GhApi {
+    fn resource_url(&self, endpoint: &str) -> String {
+        if matches!(
+            self.host.as_str(),
+            "github.com" | "git-agent-proxy.perplexity.ai"
+        ) {
+            format!("https://api.github.com/{endpoint}")
+        } else {
+            format!("https://{}/api/v3/{endpoint}", self.host)
+        }
+    }
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {
         let mut args = vec![
             "api".to_string(),
@@ -314,6 +330,26 @@ impl<T: Api> GitHub<T> {
                 Err(e) => warnings.push(format!("{kind} discussion unavailable: {e}")),
             }
         }
+        if discussion
+            .iter()
+            .any(|e| matches!(e.kind, DiscussionKind::Inline(_)))
+        {
+            match self.thread_metadata(number, &head_sha, &base_sha) {
+                Ok((threads, complete)) => {
+                    if !complete {
+                        warnings.push("Thread discussion metadata limited to 300 threads; unmapped comments remain activity-only.".into());
+                    }
+                    for entry in &mut discussion {
+                        if let DiscussionKind::Inline(location) = &mut entry.kind {
+                            let root = location.in_reply_to.or(entry.id);
+                            location.thread =
+                                root.and_then(|id| threads.get(&id).cloned()).map(Box::new);
+                        }
+                    }
+                }
+                Err(e) => warnings.push(format!("Thread discussion metadata unavailable: {e}")),
+            }
+        }
         // Stable sort leaves undated events last; endpoint identity breaks ties
         // without conflating IDs shared by separate GitHub feeds.
         discussion.sort_by_key(|entry| {
@@ -405,6 +441,7 @@ fn parse_activity(value: &Value, feed: &str) -> DiscussionEntry {
                 .filter(|&v| v > 0),
             in_reply_to: value["in_reply_to_id"].as_u64().filter(|&id| id > 0),
             diff_hunk: value["diff_hunk"].as_str().map(str::to_owned),
+            thread: None,
         }),
         _ => DiscussionKind::Conversation,
     };

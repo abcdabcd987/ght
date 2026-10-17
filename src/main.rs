@@ -52,6 +52,9 @@ struct Args {
     /// Archive (never discard) the current --pr draft. Inspect GitHub first if a send is uncertain.
     #[arg(long, conflicts_with = "check")]
     archive_draft: bool,
+    /// Archive reply drafts and conversation journal after inspecting GitHub.
+    #[arg(long, conflicts_with_all = ["check", "archive_draft"])]
+    archive_conversation: bool,
     /// Print all 65 bundled Hunk theme IDs; no authentication required.
     #[arg(long)]
     list_themes: bool,
@@ -141,7 +144,9 @@ fn main() -> Result<()> {
     } else {
         let github = GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)));
         eprintln!("Reading GitHub on {host}…");
-        if let Some(number) = pr_number.filter(|_| !args.archive_draft) {
+        if let Some(number) =
+            pr_number.filter(|_| !args.archive_draft && !args.archive_conversation)
+        {
             let (account, header) = github.bootstrap(number)?;
             timings.push(format!(
                 "description + account: {:.1} ms",
@@ -166,7 +171,7 @@ fn main() -> Result<()> {
     }
     .join(&host)
     .join(&account);
-    let store = if args.archive_draft {
+    let store = if args.archive_draft || args.archive_conversation {
         DraftStore::maintenance(root)?
     } else {
         DraftStore::new(root)?
@@ -183,6 +188,18 @@ fn main() -> Result<()> {
         );
         println!(
             "Next launch starts a fresh draft. An archived uncertain send may already exist on GitHub."
+        );
+        return Ok(());
+    }
+    if args.archive_conversation {
+        println!(
+            "Reply drafts and journal preserved at {}",
+            store
+                .archive_conversation(
+                    &repo,
+                    pr_number.context("--archive-conversation requires --pr")?
+                )?
+                .display()
         );
         return Ok(());
     }
@@ -324,6 +341,11 @@ fn main() -> Result<()> {
                             Effect::Submit(request) => github
                                 .submit_review(&request, &account)
                                 .map(Response::Submitted),
+                            Effect::Conversation(operation) => {
+                                github.submit_conversation(&operation).map(|receipt| {
+                                    Response::ConversationSubmitted { operation, receipt }
+                                })
+                            }
                         }
                         .map_err(|e| format!("{e:#}"));
                         let _ = tx.send((generation, result));
@@ -400,7 +422,7 @@ fn resolve_target(args: &Args) -> Result<(Repo, Option<u64>)> {
     );
     let number = target.pr.or(args.pr);
     ensure!(
-        !args.archive_draft || number.is_some(),
+        !(args.archive_draft || args.archive_conversation) || number.is_some(),
         "archive requires a PR URL or --pr"
     );
     Ok((target.repo.clone(), number))
@@ -451,7 +473,9 @@ fn perform(app: &App, effect: &Effect, host: &str, cancel: Arc<AtomicBool>) -> R
     match effect {
         Effect::List => github.list_pull_requests().map(Response::List),
         Effect::Load(n) => github.load_pull_request(*n).map(Response::Loaded),
-        Effect::Submit(_) => anyhow::bail!("headless check cannot publish"),
+        Effect::Submit(_) | Effect::Conversation(_) => {
+            anyhow::bail!("headless check cannot publish")
+        }
     }
 }
 

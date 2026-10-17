@@ -14,7 +14,31 @@ struct ActivityApi {
 }
 impl Api for ActivityApi {
     fn request(&self, endpoint: &str, payload: Option<Value>) -> anyhow::Result<Value> {
+        if endpoint == "graphql" {
+            anyhow::ensure!(
+                payload
+                    .as_ref()
+                    .and_then(|p| p["query"].as_str())
+                    .is_some_and(|q| q.starts_with("query")),
+                "read-only query required"
+            );
+            let pr = demo::pull_request();
+            return Ok(
+                json!({"data":{"repository":{"nameWithOwner":"example/demo","pullRequest":{
+                    "number":42,"headRefOid":pr.summary.head_sha,"baseRefOid":pr.base_sha,
+                    "reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{
+                        "id":"thread7","path":"src/cache.rs","line":null,"diffSide":"RIGHT","isOutdated":true,
+                        "isResolved":false,"viewerCanResolve":false,
+                        "comments":{"totalCount":2,"pageInfo":{"hasNextPage":true},"nodes":[{"fullDatabaseId":"7","replyTo":null}]}
+                    }]}
+                }}}}),
+            );
+        }
         anyhow::ensure!(payload.is_none(), "activity is read-only");
+        if endpoint.ends_with("/pulls/42") {
+            let pr = demo::pull_request();
+            return Ok(json!({"head":{"sha":pr.summary.head_sha},"base":{"sha":pr.base_sha}}));
+        }
         if endpoint.contains("/issues/") {
             return Ok(json!([
                 {"id":7,"user":{"login":"conversation"},"created_at":"2026-10-15T09:00:00+01:00","body":"**Keep**\r\nraw body"},
@@ -294,7 +318,11 @@ fn compact_help_pages_scroll_and_own_keys_mouse_and_paste() {
             assert!(text(&t, g.help).contains(first));
             key(&mut app, KeyCode::End);
             render(&mut t, &mut app);
-            assert!(text(&t, g.help).contains(last));
+            assert!(
+                text(&t, g.help).contains(last),
+                "{w}×{h} page {page} missing {last:?}: {}",
+                text(&t, g.help)
+            );
             key(&mut app, KeyCode::Home);
         }
         for c in ['s', 'A', 'y', 'r', 'D', 'c', 'p'] {

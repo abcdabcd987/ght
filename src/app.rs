@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 use tui_textarea::TextArea;
+pub mod conversation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -44,6 +45,7 @@ pub enum Effect {
     List,
     Load(u64),
     Submit(ReviewRequest),
+    Conversation(crate::conversation::Operation),
 }
 pub enum Response {
     List(Vec<PrSummary>),
@@ -51,6 +53,10 @@ pub enum Response {
     Loaded(PullRequest),
     Discussion(crate::github::DiscussionUpdate),
     Submitted(Submission),
+    ConversationSubmitted {
+        operation: crate::conversation::Operation,
+        receipt: crate::conversation::Receipt,
+    },
 }
 pub struct ReviewDialog {
     pub request: ReviewRequest,
@@ -59,6 +65,7 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub conversation: conversation::State,
     pub folded: std::collections::BTreeSet<String>,
     pub progress: Option<crate::progress::Progress>,
     pub progress_error: Option<String>,
@@ -139,6 +146,7 @@ impl App {
             }
         };
         Self {
+            conversation: Default::default(),
             folded: Default::default(),
             progress: None,
             progress_error: None,
@@ -215,13 +223,16 @@ impl App {
         match effect {
             Effect::List => self.retry_load = None,
             Effect::Load(n) => self.retry_load = Some(*n),
-            Effect::Submit(_) => {}
+            Effect::Submit(_) | Effect::Conversation(_) => {}
         }
         self.status = match effect {
             Effect::List => "Loading open PRs… q quits".into(),
             Effect::Load(n) => format!("Loading PR #{n}… discussion follows the diff · q quits"),
             Effect::Submit(_) => {
                 "Sending review… intent saved; do not retry an uncertain outcome".into()
+            }
+            Effect::Conversation(_) => {
+                "Sending conversation action… intent saved; no automatic retry".into()
             }
         };
         self.generation
@@ -230,7 +241,7 @@ impl App {
         Ok(match effect {
             Effect::List => Response::List(vec![demo::pull_request().summary]),
             Effect::Load(_) => Response::Loaded(demo::pull_request()),
-            Effect::Submit(_) => anyhow::bail!("demo cannot publish"),
+            Effect::Submit(_) | Effect::Conversation(_) => anyhow::bail!("demo cannot publish"),
         })
     }
     pub fn receive(&mut self, generation: u64, response: Result<Response, String>) {
@@ -239,7 +250,19 @@ impl App {
         }
         self.busy = false;
         match response {
-            Err(e) => self.status = format!("Error: {e} · Ctrl+r retry · x export drafts"),
+            Ok(Response::ConversationSubmitted { operation, receipt }) => {
+                self.conversation_received(operation, receipt)
+            }
+            Err(e) => {
+                self.status = if self.conversation.dialog.is_some() && self.conversation.uncertain()
+                {
+                    format!(
+                        "Conversation outcome uncertain: {e} · inspect GitHub; no automatic retry"
+                    )
+                } else {
+                    format!("Error: {e} · Ctrl+r retry · x export drafts")
+                }
+            }
             Ok(Response::Header(pr)) => {
                 // A refresh never swaps a validated diff for an incomplete header.
                 if self
@@ -248,6 +271,8 @@ impl App {
                     .is_none_or(|old| old.summary.number != pr.summary.number)
                     && !self.unsaved
                     && self.editor.is_none()
+                    && !self.conversation.active()
+                    && !self.conversation.unsaved
                 {
                     self.receive(generation, Ok(Response::Loaded(pr)));
                     self.diff_pending = true;
@@ -286,7 +311,12 @@ impl App {
                     pr.warnings.extend(update.warnings);
                     self.rebuild_sidebar();
                     self.rebuild_rows();
-                    if !self.unsaved && self.editor.is_none() && self.draft_error.is_none() {
+                    if !self.unsaved
+                        && self.editor.is_none()
+                        && self.draft_error.is_none()
+                        && !self.conversation.active()
+                        && !self.conversation.unsaved
+                    {
                         self.status = "Diff and available discussion loaded · ? controls".into();
                     }
                 }
@@ -302,7 +332,11 @@ impl App {
             }
             Ok(Response::Loaded(mut pr)) => {
                 // Refresh is not permission to overwrite an active or unsaved editor.
-                if self.unsaved || self.editor.is_some() {
+                if self.unsaved
+                    || self.editor.is_some()
+                    || self.conversation.active()
+                    || self.conversation.unsaved
+                {
                     self.status="Refresh finished but was not applied: finish/save or export your editor first.".into();
                     return;
                 }
@@ -382,6 +416,7 @@ impl App {
                     }
                 }
                 self.unsaved = false;
+                self.load_conversation(number);
                 self.restore_draft_selection(selected_inline);
                 self.diff_pending = false;
                 self.local.revision += 1;
@@ -672,10 +707,20 @@ impl App {
             .cloned();
         let missing_activity =
             |landmark: &Option<(Option<document::Band>, Option<usize>, String)>| {
-                landmark.as_ref().is_some_and(|(band, _, _)| {
-                    matches!(band, Some(document::Band::Activity(_)))
-                        && !rows.iter().any(|r| &r.band == band)
-                })
+                let (band, _, _) = landmark.as_ref()?;
+                let Some(document::Band::Activity(key) | document::Band::Thread(key)) = band else {
+                    return None;
+                };
+                if rows.iter().any(|r| &r.band == band) {
+                    return None;
+                }
+                rows.iter()
+                    .position(|r| r.band == Some(document::Band::Activity(*key)))
+                    .or_else(|| {
+                        rows.iter().position(|r| {
+                            r.band == Some(document::Band::Section(document::Section::Discussion))
+                        })
+                    })
             };
         let lost_selected_activity = missing_activity(&selected_band);
         let lost_top_activity = missing_activity(&top_band);
@@ -698,6 +743,7 @@ impl App {
                             Some(
                                 document::Band::File
                                     | document::Band::Activity(ActivityKey::Remote(..))
+                                    | document::Band::Thread(ActivityKey::Remote(..))
                             )
                         ))
             })
@@ -720,23 +766,18 @@ impl App {
                             Some(
                                 document::Band::File
                                     | document::Band::Activity(ActivityKey::Remote(..))
+                                    | document::Band::Thread(ActivityKey::Remote(..))
                             )
                         ))
             })
         {
             self.cursor = i;
         }
-        if let Some(section) = self
-            .rows
-            .iter()
-            .position(|r| r.band == Some(document::Band::Section(document::Section::Discussion)))
-        {
-            if lost_selected_activity {
-                self.cursor = section;
-            }
-            if lost_top_activity {
-                self.content_view.top = section;
-            }
+        if let Some(index) = lost_selected_activity {
+            self.cursor = index;
+        }
+        if let Some(index) = lost_top_activity {
+            self.content_view.top = index;
         }
         self.locate_editor();
     }
@@ -1202,7 +1243,12 @@ impl App {
             .iter()
             .rev()
             .find(|r| r.band.is_some())
-            .filter(|r| matches!(r.band, Some(document::Band::Activity(_))))
+            .filter(|r| {
+                matches!(
+                    r.band,
+                    Some(document::Band::Activity(_) | document::Band::Thread(_))
+                )
+            })
     }
     fn reset_transient_activity(&mut self) {
         let section = self
@@ -1284,7 +1330,7 @@ impl App {
         if let Some(side) = side {
             self.side = side;
         }
-        if let Some(document::Band::Activity(key)) =
+        if let Some(document::Band::Activity(key) | document::Band::Thread(key)) =
             self.activity_header(self.cursor).and_then(|r| r.band)
             && let Some(i) = self
                 .sidebar_entries
@@ -1312,6 +1358,63 @@ impl App {
                 self.sidebar_cursor = i;
             }
         }
+    }
+    fn selected_activity(&self) -> Option<&DiscussionEntry> {
+        let key = match self.focus {
+            Focus::Files => self.sidebar_entries.get(self.sidebar_cursor)?.activity()?,
+            Focus::Content => match self.activity_header(self.cursor)?.band? {
+                document::Band::Activity(key) | document::Band::Thread(key) => key,
+                _ => return None,
+            },
+            Focus::Drafts => return None,
+        };
+        self.pr
+            .as_ref()?
+            .discussion
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| (e.key(i) == key).then_some(e))
+    }
+    fn jump_inline_source(&mut self) -> Result<()> {
+        let entry = self
+            .selected_activity()
+            .context("Select an inline comment")?;
+        let DiscussionKind::Inline(location) = &entry.kind else {
+            anyhow::bail!("Select an inline comment");
+        };
+        let pr = self.pr.as_ref().context("No PR loaded")?;
+        let anchor = location
+            .thread
+            .as_ref()
+            .and_then(|t| t.anchor(pr))
+            .context(
+                "Current source unavailable: outdated, unqualified, or outside the loaded diff",
+            )?;
+        self.file = pr
+            .files
+            .iter()
+            .position(|f| f.path == anchor.path())
+            .context("File unavailable")?;
+        self.collapsed
+            .retain(|parent| !anchor.path().starts_with(&format!("{parent}/")));
+        self.rebuild_sidebar();
+        self.folded.remove(anchor.path());
+        self.rebuild_rows();
+        let row = self
+            .rows
+            .iter()
+            .position(|r| r.contains_anchor(&anchor))
+            .context("Source unavailable")?;
+        self.focus = Focus::Content;
+        self.select_content(row, Some(anchor.side()));
+        sidebar::reveal(
+            &self.sidebar_entries,
+            self.sidebar_cursor,
+            &mut self.sidebar_view,
+        );
+        self.content_view.reveal(row, self.rows.len());
+        self.horizontal = 0;
+        Ok(())
     }
     /// Resize prose, retaining the selected source anchor rather than screen row.
     pub fn set_prose_width(&mut self, width: usize) {
@@ -1548,6 +1651,15 @@ impl App {
         if self.input_suspended {
             return;
         }
+        if self.conversation.active() {
+            if let Some(editor) = &mut self.conversation.editor {
+                editor.text.insert_str(safe_text(text));
+                if let Err(e) = self.sync_conversation() {
+                    self.status = format!("Reply SAVE FAILED: {e}");
+                }
+            }
+            return;
+        }
         if let Some(editor) = &mut self.editor {
             editor.text.insert_str(safe_text(text));
             if let Err(e) = self.sync_editor(false) {
@@ -1570,6 +1682,9 @@ impl App {
     }
     fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Effect>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.conversation.active() {
+            return self.conversation_key(key);
+        }
         if self.input_suspended {
             match key.code {
                 KeyCode::Char('q') => {
@@ -1940,6 +2055,17 @@ impl App {
                 self.rebuild_rows();
                 self.save_preferences()?;
             }
+            KeyCode::Char('C') => {
+                self.prefs.show_comments = !self.prefs.show_comments;
+                self.rebuild_rows();
+                self.save_preferences()?;
+                self.status = if self.prefs.show_comments {
+                    "Inline comments shown (qualified loaded threads)"
+                } else {
+                    "Inline comments hidden; Activity is unchanged"
+                }
+                .into();
+            }
             KeyCode::Char('f') => {
                 self.prefs.tree = !self.prefs.tree;
                 self.rebuild_sidebar();
@@ -1978,6 +2104,18 @@ impl App {
             KeyCode::Char('N') => self.find(true),
             KeyCode::Char('r') => self.open_editor(EditTarget::Review)?,
             KeyCode::Char('c') => self.new_comment()?,
+            KeyCode::Char('R') => self.open_reply(false)?,
+            KeyCode::Char('T') => self.open_reply(true)?,
+            KeyCode::Char('U') => self.prepare_resolution()?,
+            KeyCode::Char('I') => {
+                ensure!(
+                    !self.unsaved,
+                    "Preserve unsaved review text before opening replies"
+                );
+                self.conversation.list = true;
+                self.conversation.selected = 0;
+                self.conversation.scroll = 0;
+            }
             KeyCode::Char('e') | KeyCode::Enter if self.focus == Focus::Drafts => {
                 let target = if self.selected_draft == 0 {
                     EditTarget::Review
@@ -1994,6 +2132,7 @@ impl App {
                 };
                 self.open_editor(target)?;
             }
+            KeyCode::Char('e') => self.jump_inline_source()?,
             KeyCode::Char(' ') if self.focus == Focus::Drafts && self.selected_draft > 0 => {
                 let draft = self.draft.as_mut().context("draft unavailable")?;
                 ensure!(
@@ -2060,5 +2199,11 @@ impl App {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/conversation.rs"]
+mod conversation_tests;
+#[cfg(test)]
 #[path = "../tests/unit/app.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "../tests/unit/thread_interactions.rs"]
+mod thread_tests;

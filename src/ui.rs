@@ -1,4 +1,5 @@
 //! Ratatui paints only visible document rows. Source mapping lives in App.
+mod conversation;
 mod overlays;
 mod review;
 use crate::{
@@ -36,6 +37,7 @@ pub struct Geometry {
     pub help_tabs: [Rect; 4],
     pub draft_overview: bool,
     pub review_preview: Rect,
+    pub conversation: Rect,
 }
 
 fn block<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme) -> Block<'a> {
@@ -66,7 +68,8 @@ fn pane<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme, sidebar: b
         .style(Style::default().bg(rgb(if sidebar { theme.panel } else { theme.bg })))
 }
 fn canonical_keys_available(app: &App) -> bool {
-    app.editor.is_none()
+    !app.conversation.active()
+        && app.editor.is_none()
         && app.review_dialog.is_none()
         && app.theme_picker.is_none()
         && app.search.is_none()
@@ -208,7 +211,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             String::new()
         }
     );
-    let controls = if app.theme_picker.is_some() {
+    let conversation_safety = if app.conversation.unsaved {
+        "REPLY UNSAVED"
+    } else if app.conversation.error.is_some() {
+        "REPLY ERROR"
+    } else if app.conversation.uncertain() {
+        "REPLY UNCERTAIN"
+    } else {
+        ""
+    };
+    let safety = if conversation_safety.is_empty() {
+        safety
+    } else {
+        format!("{conversation_safety} · {safety}")
+    };
+    let controls = if app.conversation.active() {
+        if app.conversation.unsaved {
+            "Reply UNSAVED · `Ctrl+x` export · `Ctrl+r` reload"
+        } else if app.conversation.uncertain() {
+            "Conversation action UNCERTAIN · inspect GitHub before retry"
+        } else {
+            "Conversation · independent of staged review · `Esc` back"
+        }
+    } else if app.theme_picker.is_some() {
         "`j/k` preview · `Enter` save · `Esc` cancel"
     } else if app.review_dialog.is_some() {
         if app.busy {
@@ -264,7 +289,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     };
     frame.render_widget(
         Paragraph::new(status_line(app, &theme)).style(Style::default().fg(
-            if app.unsaved || app.draft_error.is_some() {
+            if app.unsaved || app.draft_error.is_some() || app.conversation.unsaved {
                 rgb(theme.removed)
             } else {
                 muted
@@ -284,11 +309,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         ),
     );
     frame.render_widget(
-        Paragraph::new(safety).style(Style::default().fg(if draft_state == "saved locally" {
-            muted
-        } else {
-            rgb(theme.removed)
-        })),
+        Paragraph::new(safety).style(Style::default().fg(
+            if draft_state == "saved locally" && conversation_safety.is_empty() {
+                muted
+            } else {
+                rgb(theme.removed)
+            },
+        )),
         Rect::new(size.width - safety_width, controls_y, safety_width, 1),
     );
     if app.local.enabled {
@@ -718,6 +745,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             area,
             &mut state,
         );
+    }
+    if app.conversation.active() {
+        geometry.conversation = conversation::draw(frame, app, layout[1], &theme);
     }
     if app.help {
         let area = overlays::area(layout[1], 78, 23);
@@ -1685,7 +1715,10 @@ fn paint_row(
                 .style(style.fg(rgb(theme.separator()))),
             area,
         );
-        let mut label = if matches!(row.band, Some(crate::document::Band::Activity(..))) {
+        let mut label = if matches!(
+            row.band,
+            Some(crate::document::Band::Activity(..) | crate::document::Band::Thread(..))
+        ) {
             row.rich
                 .clone()
                 .unwrap_or_else(|| Line::raw(row.text.clone()))
@@ -1963,6 +1996,34 @@ pub fn mouse(
     mouse: crossterm::event::MouseEvent,
 ) -> Option<Effect> {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+    if app.conversation.active() {
+        if !app.input_suspended
+            && !app.conversation.sending(app.busy)
+            && geometry
+                .conversation
+                .contains((mouse.column, mouse.row).into())
+        {
+            if let Some(editor) = &mut app.conversation.editor {
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) {
+                    editor.text.input(mouse);
+                }
+            } else {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        return app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                    }
+                    MouseEventKind::ScrollDown => {
+                        return app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return None;
+    }
     // Editor owns input even though surrounding source remains visible.
     // Delegate scrolling inside it to the mature textarea, not source geometry.
     if !app.input_suspended

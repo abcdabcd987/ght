@@ -159,6 +159,21 @@ impl DraftStore {
     }
     pub fn load(&self, repo: &Repo, number: u64) -> Result<Option<ReviewDraft>> {
         let path = self.path(repo, number);
+        self.load_document(path.clone(), |draft: &ReviewDraft| {
+            ensure!(
+                draft.version == 1,
+                "unsupported draft version {}; preserved at {}",
+                draft.version,
+                path.display()
+            );
+            Ok(())
+        })
+    }
+    pub(crate) fn load_document<T: serde::de::DeserializeOwned>(
+        &self,
+        path: PathBuf,
+        validate: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<Option<T>> {
         // A failed load is not an observation permitting a later overwrite.
         self.observed
             .borrow_mut()
@@ -172,22 +187,19 @@ impl DraftStore {
                 return Ok(None);
             }
         };
-        let draft: ReviewDraft = serde_json::from_slice(&bytes)
+        let draft: T = serde_json::from_slice(&bytes)
             .with_context(|| format!("draft is unreadable; preserved at {}", path.display()))?;
-        ensure!(
-            draft.version == 1,
-            "unsupported draft version {}; preserved at {}",
-            draft.version,
-            path.display()
-        );
+        validate(&draft)?;
         self.observed
             .borrow_mut()
             .insert(path, Observation::Valid(Some(bytes)));
         Ok(Some(draft))
     }
     pub fn save(&self, repo: &Repo, number: u64, draft: &ReviewDraft) -> Result<()> {
+        self.save_document(self.path(repo, number), draft)
+    }
+    pub(crate) fn save_document(&self, path: PathBuf, draft: &impl Serialize) -> Result<()> {
         let _guard = crate::state::write_lock(&self.root)?;
-        let path = self.path(repo, number);
         let current = crate::state::bytes(&path)?;
         let matches = match self.observed.borrow().get(&path) {
             Some(Observation::Valid(expected)) => expected == &current,
@@ -208,14 +220,22 @@ impl DraftStore {
     }
     /// Explicit recovery command: preserve all original bytes, including journals.
     pub fn archive(&self, repo: &Repo, number: u64) -> Result<PathBuf> {
+        self.archive_document(self.path(repo, number))
+    }
+    pub fn archive_conversation(&self, repo: &Repo, number: u64) -> Result<PathBuf> {
+        self.archive_document(crate::conversation::Book::path(self, repo, number))
+    }
+    pub(crate) fn archive_document(&self, path: PathBuf) -> Result<PathBuf> {
         ensure!(
             self.maintenance,
             "Archive requires exclusive maintenance mode; close running ght instances"
         );
-        let path = self.path(repo, number);
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let mut copy = tempfile::Builder::new()
-            .prefix(&format!("{number}-archived-"))
+            .prefix(&format!(
+                "{}-archived-",
+                path.file_stem().unwrap().to_string_lossy()
+            ))
             .suffix(".json")
             .tempfile_in(path.parent().context("missing parent")?)?;
         use std::io::Write;

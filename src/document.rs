@@ -32,6 +32,7 @@ pub enum Band {
     Hunk,
     Gap { old: u32, new: u32 },
     Activity(ActivityKey),
+    Thread(ActivityKey),
 }
 pub struct DocRow {
     pub text: String,
@@ -69,7 +70,7 @@ impl DocRow {
     pub fn is_divider(&self) -> bool {
         matches!(
             self.band,
-            Some(Band::Section(_) | Band::File | Band::Activity(..))
+            Some(Band::Section(_) | Band::File | Band::Activity(..) | Band::Thread(..))
         )
     }
     pub fn unified_gutter(&self) -> String {
@@ -461,6 +462,30 @@ pub fn build_folded(
     } else {
         vec![selected]
     };
+    // Index only loaded thread destinations, not every source line. Matching
+    // actual source cells below qualifies coordinates without widening authority.
+    let mut threads = std::collections::BTreeMap::<
+        &str,
+        std::collections::BTreeMap<(Side, u32), Vec<usize>>,
+    >::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if prefs.show_comments {
+        for (index, entry) in pr.discussion.iter().enumerate() {
+            if let DiscussionKind::Inline(location) = &entry.kind
+                && let Some(id) = entry.id
+                && seen.insert(id)
+                && let Some(thread) = &location.thread
+                && let Some((path, side, line)) = thread.current_location(pr)
+            {
+                threads
+                    .entry(path)
+                    .or_default()
+                    .entry((side, line))
+                    .or_default()
+                    .push(index);
+            }
+        }
+    }
     for index in indices {
         let Some(file) = pr.files.get(index) else {
             continue;
@@ -590,6 +615,37 @@ pub fn build_folded(
         for row in &mut rows[file_start..] {
             row.gutter_digits = digits;
         }
+        if let Some(destinations) = threads.get(file.path.as_str()) {
+            let source_rows = rows.split_off(file_start + 1);
+            for row in source_rows {
+                let comments: Vec<_> = [row.left.as_ref(), row.right.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|cell| destinations.get(&(cell.anchor.side(), cell.anchor.line())))
+                    .flatten()
+                    .copied()
+                    .collect();
+                rows.push(row);
+                for index in comments {
+                    let entry = &pr.discussion[index];
+                    let mut header = activity_heading(entry, theme);
+                    header.spans.push(Span::styled(
+                        " · e source · R reply",
+                        Style::default().fg(rgb(theme.muted)),
+                    ));
+                    let mut band =
+                        DocRow::divider(header.to_string(), None, Band::Thread(entry.key(index)));
+                    band.rich = Some(header);
+                    rows.push(band);
+                    if prefs.markdown {
+                        markdown(&mut rows, &entry.body, width, theme);
+                    } else {
+                        prose(&mut rows, &entry.body, width);
+                    }
+                    rows.push(DocRow::prose(Line::raw("")));
+                }
+            }
+        }
     }
     if pr.files.is_empty() {
         prose(&mut rows, "No changed files loaded yet.", width);
@@ -625,23 +681,7 @@ pub fn build_folded(
     }
     for (index, entry) in pr.discussion.iter().enumerate() {
         rows.push(DocRow::prose(Line::raw("")));
-        let (label, color) = crate::activity::appearance(entry, theme);
-        let header = Line::from(vec![
-            Span::styled(
-                format!("{label}  "),
-                Style::default().fg(rgb(color)).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("@{}", crate::activity::label(&entry.author)),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" · {}", crate::activity::metadata(entry)),
-                Style::default()
-                    .fg(rgb(theme.muted))
-                    .remove_modifier(Modifier::BOLD),
-            ),
-        ]);
+        let header = activity_heading(entry, theme);
         let mut band = DocRow::divider(header.to_string(), None, Band::Activity(entry.key(index)));
         band.rich = Some(header);
         rows.push(band);
@@ -663,6 +703,25 @@ pub fn build_folded(
         }
     }
     rows
+}
+fn activity_heading(entry: &DiscussionEntry, theme: &Theme) -> Line<'static> {
+    let (label, color) = crate::activity::appearance(entry, theme);
+    Line::from(vec![
+        Span::styled(
+            format!("{label}  "),
+            Style::default().fg(rgb(color)).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("@{}", crate::activity::label(&entry.author)),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {}", crate::activity::metadata(entry)),
+            Style::default()
+                .fg(rgb(theme.muted))
+                .remove_modifier(Modifier::BOLD),
+        ),
+    ])
 }
 fn recorded_context(
     rows: &mut Vec<DocRow>,

@@ -56,6 +56,49 @@ def wait_for(master, needle):
     return bytes(output)
 
 
+with tempfile.TemporaryDirectory(prefix="ght-replies-pty-") as root:
+    process, master, slave, before = launch(root)
+    try:
+        wait_for(master, b"Loaded")
+        os.write(master, b"T")
+        wait_for(master, b"Reply draft")
+        os.write(master, b"\x1b[200~independent PR reply\x1b[201~")
+        drain(master)
+        os.write(master, b"\x1b")
+        drain(master, 0.3)
+        # Ratatui emits only changed terminal cells; a previously painted
+        # "Reply " prefix is not necessarily repeated in the output stream.
+        saved = list(pathlib.Path(root).rglob("42.conversation.json"))
+        assert len(saved) == 1
+        assert json.loads(saved[0].read_text())["drafts"][0]["body"] == "independent PR reply"
+        os.write(master, b"I")
+        wait_for(master, b"Saved replies")
+        os.write(master, b"\r")
+        drain(master)
+        os.write(master, b"\x13")  # Ctrl+s: immutable reply preview, not send
+        wait_for(master, b"Confirm conversation action")
+        os.write(master, b"y")
+        drain(master, 0.3)
+        assert json.loads(saved[0].read_text())["journal"] == "Idle"
+        os.write(master, b"\x1b")
+        drain(master)
+        os.write(master, b"q")
+        drain(master)
+        assert process.wait(timeout=5) == 0
+        assert termios.tcgetattr(slave) == before
+        saved = list(pathlib.Path(root).rglob("42.conversation.json"))
+        assert len(saved) == 1
+        book = json.loads(saved[0].read_text())
+        assert book["journal"] == "Idle"
+        assert book["drafts"][0]["body"] == "independent PR reply"
+        assert not list(pathlib.Path(root).rglob("42.json"))
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+
 with tempfile.TemporaryDirectory(prefix="ght-multi-pty-") as root:
     first = launch(root)
     second = launch(root)

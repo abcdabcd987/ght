@@ -47,6 +47,12 @@ pub fn pull_request() -> PullRequest {
             DiscussionEntry { id: Some(2), author:"reviewer".into(),
                 kind:DiscussionKind::Inline(InlineLocation { path: Some("src/cache.rs".into()), line: Some(20), side: Some(Side::Right),
                     original_line: Some(20),
+                    thread: Some(Box::new(ThreadInfo {
+                        node_id:"DEMO_THREAD_2".into(), root_id:2,
+                        head_sha:"0123456789abcdef0123456789abcdef01234567".into(), base_sha:"base".into(),
+                        path:Some("src/cache.rs".into()), side:Some(Side::Right), line:Some(20),
+                        outdated:Some(false), resolved:Some(false), can_resolve:Some(true),
+                    })),
                     diff_hunk: Some("@@ -18,7 +18,11 @@ impl Cache {\n     pub fn get(&self, key: &Key) -> Option<Entry> {\n-        self.entries.get(key).cloned()\n+        let entry = self.entries.get(key)?;\n+        if entry.expires_at <= self.clock.now() {".into()),
                     ..Default::default() }),
                 posted_at: "2026-10-15T10:07:00Z".parse().ok(),
