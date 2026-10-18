@@ -2,6 +2,10 @@
 
 Start with [the first prototype](spec/000-first-prototype.md), [the implementation plan](design/000-engineering-plan.md), and [temporary defaults](questions/000-prototype-defaults.md).
 
+Before changing UX, read [UX principles and prior corrections](spec/007-ux-principles.md)
+and the repository's [UX contract](../AGENTS.md#ux-contract). These incorporate later
+human corrections and take precedence over historical interaction proposals.
+
 For the delivered slice, see [prototype qualification](design/008-prototype-qualification.md)
 and the [README](../README.md) for installation, keys, and recovery.
 The subsequent [reading iteration](design/009-reading-iteration.md) adds progressive

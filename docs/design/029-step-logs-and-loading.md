@@ -2,6 +2,11 @@
 
 Status: implemented and qualified, October 18, 2026.
 
+**Subsequent UX correction:** the user rejected exposed/manual paging, manual
+fallback selection, repeated width hints and the separate runs view. This document
+records what shipped, not approval of that interaction model. Follow
+[UX principles and prior corrections](../spec/007-ux-principles.md) for the next change.
+
 ## User-facing contract
 
 - Actual Actions steps, with names/status and prominent expandable rows, remain

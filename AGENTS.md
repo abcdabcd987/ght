@@ -14,6 +14,53 @@
   the first prototype. Mark defaults and deferrals rather than blocking on a
   questionnaire or claiming unimplemented requirements are satisfied.
 
+## UX contract
+
+Read [UX principles and prior corrections](docs/spec/007-ux-principles.md) before
+changing interaction design. These are user requirements, not suggestions inferred
+from the current implementation. Newer explicit corrections override older designs.
+
+- **Design the user's task, not the transport.** The user reads a diff or log;
+  they should not manage API/local/archive modes, byte windows, or manual paging.
+  Try appropriate alternative sources automatically (or concurrently when useful).
+  One source failing is not a user-facing dead end while another can satisfy the
+  task. Keep fallback content accurately scoped; never invent step/source identity.
+- **Make reading continuous and anticipatory.** Show useful content promptly,
+  reuse cached data, and prefetch likely next content. For logs, preload at least
+  the next segment and fetch through ordinary scrolling; do not require `.` or
+  another page-management command. Keep work bounded and foreground input responsive.
+- **Loading is visible where it matters.** Put a placeholder/status in the affected
+  pane or at the reading boundary; use the status bar for background work without
+  a natural location. Distinguish loading, refreshing, empty, failed, partial and
+  confirmed end. A local buffer boundary is not EOF. Retain readable content.
+- **Preserve the reader's context.** Cursor and viewport are independent. Clicking
+  visible content must not recenter it; late reads, source handoffs, prefetch,
+  theme/layout changes and refresh must not steal position, focus, folds or drafts.
+  Preserve reading state while its identity remains valid; if the target changes
+  or disappears, explain that instead of silently retargeting to unrelated content.
+  Explicit file jumps top-align the file; ordinary scrolling does not.
+- **Use hierarchy, not unnecessary modes.** Put related navigation in the sidebar
+  beside the content. CI runs belong in a sidebar tree, not a separate runs view.
+  Keep actual step titles visible when folded. Preserve inline discussion/source
+  context; dialogs must be compact and must not obscure content without a reason.
+- **Be consistent and selectively discoverable.** Familiar keyboard and mouse
+  actions must agree across views; `[`/`]` resize width, not select runs. Show
+  relevant primary shortcuts at their point of use with consistent bold/background
+  keycaps. Do not put `[ / ] width` in CI log chrome or flood it with global controls.
+  Help supplements local cues; no F-key-only actions.
+- **Make visual hierarchy serve reading.** Use strong contrast, clear section
+  boundaries, obvious selection/fold controls and readable prose/table widths.
+  Keep overflow reachable and metadata compact; omit meaningless zero badges.
+  Show useful time context (local timezone for activity, elapsed time for logs).
+- **Protect the user's work.** Independent drafts survive navigation and refresh.
+  Reading and normal exit never publish. Automatic read fallback is not permission
+  to escalate access, change source identity, or retry uncertain writes.
+- **Qualify the experience, not just the plumbing.** Before landing, exercise the
+  complete task with cold/slow reads, first-source failure, fallback, long content
+  and viewport boundaries. Verify visible loading/end cues and ordinary keyboard/
+  mouse behavior. Passing transport tests, benchmarks and screenshots alone do not
+  establish good UX. Reviewers must check these rules as well as technical safety.
+
 ## Design
 
 - Define each component's responsibility, boundary, knowledge, and interface.
