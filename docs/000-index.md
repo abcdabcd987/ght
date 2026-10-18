@@ -5,6 +5,9 @@ Start with [the first prototype](spec/000-first-prototype.md), [the implementati
 Before changing UX, read [UX principles and prior corrections](spec/007-ux-principles.md)
 and the repository's [UX contract](../AGENTS.md#ux-contract). These incorporate later
 human corrections and take precedence over historical interaction proposals.
+The [CI log and opening-latency investigation](design/030-ci-reading-diagnosis.md)
+records reproduced slice029 failures and the remaining correction order; it is
+diagnosis, not a claim that those fixes have shipped.
 
 For the delivered slice, see [prototype qualification](design/008-prototype-qualification.md)
 and the [README](../README.md) for installation, keys, and recovery.
