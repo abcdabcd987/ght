@@ -315,6 +315,8 @@ fn local_keycaps_own_the_child_and_footer_contains_only_global_navigation() {
             assert!(span.style.bg.is_some());
         }
         app.content_view.top = cue;
+        app.focus = Focus::Content;
+        app.select_content(cue, None);
         let (t, g) = render(&mut app, 120, 40);
         let row = area_text(&t, Rect::new(g.content.x, g.content.y, g.content.width, 1));
         assert!(
@@ -332,7 +334,7 @@ fn local_keycaps_own_the_child_and_footer_contains_only_global_navigation() {
                 g,
                 MouseEvent {
                     kind: MouseEventKind::Down(MouseButton::Left),
-                    column: g.content.x + 6,
+                    column: g.content.right() - 2,
                     row: g.content.y,
                     modifiers: KeyModifiers::NONE
                 }
@@ -444,7 +446,7 @@ fn unavailable_resolution_has_no_enabled_key_and_old_context_cannot_grant_source
 }
 
 #[test]
-fn local_store_guards_dim_action_keycaps_and_explain_why_without_reprojection() {
+fn local_store_guards_hide_inapplicable_keycaps_and_explain_why_without_reprojection() {
     for mode in 0..3 {
         let (_dir, mut app) = fixture(grouped());
         render(&mut app, 120, 40);
@@ -483,14 +485,10 @@ fn local_store_guards_dim_action_keycaps_and_explain_why_without_reprojection() 
             "{text}"
         );
         for label in ["R", "U"] {
-            let x = (g.content.x..g.content.right())
-                .find(|&x| t.backend().buffer()[(x, g.content.y)].symbol() == label)
-                .unwrap();
-            assert!(
-                !t.backend().buffer()[(x, g.content.y)]
-                    .modifier
-                    .contains(Modifier::BOLD)
-            );
+            assert!(!(g.content.x..g.content.right()).any(|x| {
+                let cell = &t.backend().buffer()[(x, g.content.y)];
+                cell.symbol() == label && cell.modifier.contains(Modifier::BOLD)
+            }));
         }
         let x = (g.content.x..g.content.right())
             .find(|&x| t.backend().buffer()[(x, g.content.y)].symbol() == "e")

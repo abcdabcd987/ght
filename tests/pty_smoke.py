@@ -6,6 +6,7 @@ import pathlib
 import pty
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -56,6 +57,19 @@ def wait_for(master, needle):
     return bytes(output)
 
 
+def wait_repainted(process, master, slave, needle):
+    # This smoke inspects a PTY byte stream, not a terminal emulator. A contextual
+    # editor can reuse individual letters already on screen. Exercise an actual
+    # resize/repaint before asserting complete titles or confirmation targets.
+    drain(master)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 37, 120, 0, 0))
+    os.kill(process.pid, signal.SIGWINCH)
+    drain(master)
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+    os.kill(process.pid, signal.SIGWINCH)
+    return wait_for(master, needle)
+
+
 with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
     process, master, slave, before = launch(root)
     try:
@@ -71,7 +85,9 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         os.write(master, b"nnn ")
         wait_for(master, b"SAMPLE \xc2\xb7 Run checks")
         os.write(master, b"ZG")
-        wait_for(master, b"sample_line_060")
+        # The renderer may reuse cells from an earlier sample_line_NNN row;
+        # require the newly visible terminal boundary, not a full repeated line.
+        wait_for(master, b"End of log")
         os.write(master, b"\x1b[H")  # Home pauses and reveals job/steps.
         wait_for(master, b"PAUSED")
         os.write(master, b"]")
@@ -107,11 +123,11 @@ with tempfile.TemporaryDirectory(prefix="ght-review-group-pty-") as root:
             os.write(master, key)
             drain(master)
         os.write(master, b"R")
-        wait_for(master, b"Reply draft")
+        wait_repainted(process, master, slave, b"Reply to inline thread")
         os.write(master, b"\x1b[200~Reply to this review child\x1b[201~")
         drain(master)
         os.write(master, b"\x13")
-        preview = wait_for(master, b"Confirm conversation action")
+        preview = wait_repainted(process, master, slave, b"Confirm conversation action")
         preview += drain(master)
         text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", preview)
         assert b"root comment #2" in text, text
@@ -146,7 +162,7 @@ with tempfile.TemporaryDirectory(prefix="ght-replies-pty-") as root:
     try:
         wait_for(master, b"Loaded")
         os.write(master, b"T")
-        wait_for(master, b"Reply draft")
+        wait_repainted(process, master, slave, b"New PR conversation comment")
         os.write(master, b"\x1b[200~independent PR reply\x1b[201~")
         drain(master)
         os.write(master, b"\x1b")
@@ -269,7 +285,9 @@ with tempfile.TemporaryDirectory(prefix="ght-pty-") as root:
         os.write(master, b"D")
         output += wait_for(master, b"1 staged")
         os.write(master, b"s")
-        output += wait_for(master, b"Review preview")
+        output += wait_repainted(process, master, slave, b"Finish your review")
+        os.write(master, b"\x13")  # Form -> frozen exact request; never publishes.
+        output += wait_repainted(process, master, slave, b"Review preview")
         os.write(master, b"y")
         output += drain(master)
         os.write(master, b"\x1b")

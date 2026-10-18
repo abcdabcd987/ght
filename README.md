@@ -81,10 +81,12 @@ ght OWNER/REPO --pr 123 --no-local-git
   Comment badges follow filenames without changing tree indentation. Zero-count
   badges are omitted; `[N+]` is a lower bound when discussion is partial.
 - Independent saved replies (`R`, `T`, `I`) and explicit resolve/unresolve
-  confirmation (`U`). Comment cards show local **R Reply**, **U Resolve/Unresolve**
+  confirmation (`U`). Only the active comment occurrence shows **R Reply**, **U Resolve/Unresolve**
   and **e Source** keycaps when available, with local reasons for unavailable
   actions. The bottom key bar is for global navigation; card/pane/dialog actions
-  stay with their content. These never alter your staged review. GitHub PR
+  stay with their content. Replies are composed directly below their original
+  comment in Activity and the diff; a new PR conversation comment has its own
+  slot in Discussion. These never alter your staged review. GitHub PR
   conversation comments are not native nested replies.
 - Unified or side-by-side patches, source line numbers, full-width line cursor,
   syntax highlighting, and selected-file or continuous all-files reading.
@@ -122,7 +124,9 @@ ght OWNER/REPO --pr 123 --no-local-git
   above the bottom shortcut and draft-save status bar.
 - Source-anchored inline-comment composers below the selected line, with
   independent multiline drafts, autosave, explicit staging and restart recovery.
-  Overall review messages use a separate composer.
+  Overall messages and the review decision share a compact **Finish your review**
+  form. Hovering a commentable source line reveals a right-edge `[+]`; enabled
+  menu/button/keycap hit targets highlight without moving the cursor.
 - A staged-review overview separates the always-included overall message,
   staged inline comments, excluded unstaged drafts, and blocked/old drafts.
   Compact raised dialogs preserve the safety footer; paged Help uses aligned
@@ -148,13 +152,13 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `p` / `P` | Jump to PR Description / Activity (also selectable in sidebar) |
 | `w` | Open read-only CI Summary/jobs; Enter/Space on the sidebar CI root toggles failed-only/all checks |
 | `[` / `]`, `{` / `}` in CI | Shrink/grow sidebar; previous/next attempt (current/latest-known shown) |
-| `w` in CI | Choose a run explicitly: same loaded commit, all workflows/events; Enter selects, Esc cancels |
-| `Tab`, `j` / `k`, `Enter` in CI | Switch jobs/content focus; select Summary/job; focus content |
-| `r` / `Ctrl+r` in CI | Refresh CI metadata without refreshing the PR or touching drafts |
-| `End` in CI | Follow log tail; Up/Home/PageUp/wheel pauses, resize does not resume |
+| `w` in CI | Focus the integrated runs/attempts/jobs tree for the loaded commit |
+| `Tab`, `j` / `k`, `Enter` in CI | Switch tree/content focus; select exact tree item; toggle run/attempt or focus job content |
+| `r` / `Ctrl+r` in CI | Retry the visible output failure, failed metadata, or selected check report; never refresh PR drafts |
+| `End` in CI content | Follow log tail; Up/Home/PageUp/wheel pauses, resize does not resume; in the tree, page/Home/End scroll only the tree |
 | `n` / `N`, `Space` / `Enter` in CI logs | Select next/previous visible group; toggle its fold (or click the header) |
 | `z` / `Z` in CI logs | Collapse / expand already loaded groups, without downloading every step |
-| `,` / `.` in CI output | Previous/next bounded output window for the selected step or whole job |
+| Ordinary scrolling in CI output | Read across bounded segments automatically, including reloading earlier content |
 | `J` / `K` | Next / previous file; align its header at the top and reveal its tree entry |
 | `F` | Fold/unfold selected file's diff, independently of sidebar folder folding |
 | `V` | Toggle selected file's local reviewed marker; atomic save before changing progress |
@@ -177,16 +181,15 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `B` | Save an explicit **local** reviewed-head checkpoint; never publish a review |
 | `b` | Show the net old-head → current-head changes since that checkpoint |
 | `c` | Compose/edit a comment on the selected source line |
-| `r` | Compose overall review message |
+| `r` / `s` | Open Finish your review: message and Comment/Approve/Request changes |
 | `D` | Drafts + staged-review overview; `Space` stages/unstages inline drafts; `PgUp/PgDn` or wheel over the preview scrolls its text |
 | `C` / `e` | Toggle inline comments in diff / jump selected current inline activity to source |
 | `R` / `T` | Reply to selected activity / compose a new PR conversation comment |
 | `I` / `U` | Saved reply drafts / preview resolve or unresolve for the selected inline thread |
 | `Ctrl+s` in reply editor | Save and preview reply; only `y` in preview sends |
 | `Esc` in editor | Save text and return; never publish |
-| `Ctrl+s` in editor | Save; also stage an inline comment |
-| `s` | Preview a comment review (needs text or staged comments) |
-| `A` | Preview an approval, including an empty approval |
+| `Ctrl+s` in editor | Save/stage inline comment; in Finish your review, prepare the exact preview |
+| `A` | Open Finish your review with Approve selected, including an empty approval |
 | `a` / `c` / `r` in preview | Choose approve/comment/request changes |
 | `y` in preview | Confirm and publish |
 | `Ctrl+r` | Refresh/retry current request |
@@ -265,16 +268,19 @@ reports **failed checks**, not failed test cases: GitHub's generic Actions/Check
 APIs do not supply a test-case total. Partial feeds, unknown outcomes and active
 workflows remain visible even when the failed-only tree has no children.
 
-`w` opens a separate read-only view modeled on GitHub's Summary/jobs layout.
+`w` opens a read-only view with one integrated Summary/run/attempt/job tree.
 Select a check in the canonical sidebar and press Enter to open its mapped job
-or external check output. The run switcher covers the exact loaded head, not all
+or external check output. The tree covers the exact loaded head, not all
 repository history. Attempts stay pinned; a rerun never silently changes which
 attempt's jobs or logs you are reading. Current-head counts remain independent
 of the selected historical attempt.
 
 Status/steps poll every five seconds while the selected run or any job is active; the
 current-head summary refreshes every fifteen seconds while open or active, with
-thirty-second backoff for errors/partial reads. `r` refreshes metadata. Actual
+thirty-second backoff for errors/partial reads. Qualified partial metadata appears
+progressively without erasing cached components. Exact-context reading state,
+folds and horizontal position survive job switches and closing/reopening CI.
+`r` retries the relevant read. Actual
 step names/status remain visible before any log download. Completed steps start
 collapsed; click their prominent **+** keycap or press Space to load output. This is
 **live status polling plus log snapshots**, not guaranteed live console streaming.
@@ -289,18 +295,30 @@ real step identities, not step boundaries guessed from timestamps or group title
 Step acquisition prefers the documented selective endpoint (zero-based position),
 then a frozen completed-attempt ZIP member (actual step number). Archives may omit
 step files and the selective endpoint may return 404. Ambiguous job-name mappings,
-partial job lists, unsupported ZIP metadata and missing members remain explicit
-unavailable states. **Whole job (paged)** is an independent fallback, never
-misattributed to a step. Close/reopen an unavailable step to retry.
+partial job lists, unsupported ZIP metadata and missing members prevent unsafe
+member selection. If no step source succeeds, the same activation automatically
+opens a shared **whole-job** stream, clearly labeled as broader output. It is
+never misattributed to the selected step.
 
 Large output bypasses the generic 64 MiB collector. Private disk spools and
-1 MiB / 30,000-line windows bound memory; `,`/`.` pages rather than retaining
-the entire log on screen. Whole-job windows use validated HTTP 206 ranges,
-stable total size and a strong ETag; ignored ranges or changed objects are errors,
-not appended data. Step archives require a bounded full download and the selected
-member is decoded/CRC-checked before paging; this is not streaming ZIP extraction.
-Each spool is capped at 480 MiB (under 2 GiB including in-flight files); oversized
-steps can use whole-job windows. Four parsed output windows are retained.
+256 KiB / 8,000-line segments bound each read. The reader prefetches one adjacent
+segment and retains a bounded neighborhood (768 KiB / 24,000 lines), protecting
+visible body lines and carrying qualified folded headers. Ordinary scrolling
+crosses boundaries; expanding an evicted folded group reloads its original body.
+Loading, retry, limits and confirmed EOF appear at the affected edge.
+Whole-job reads use validated HTTP 206 ranges, stable total size and a strong
+ETag. Changed objects restart visibly rather than mixing bytes; missing/poisoned
+spools replay from the origin under the same validator. Archives require a
+bounded full download and selected-member CRC check, not streaming ZIP extraction.
+Raw acquisition and each spool are capped at 480 MiB. Four output neighborhoods
+per reading view, four cached reading views and eight run details are retained;
+bounded parser/context limits stop with a notice instead of inventing groups.
+
+The selected job's exact **Check report** is fetched independently and rendered
+as Markdown. Job/check/head/suite identity is validated; empty, unavailable,
+refreshing and truncated states differ. Metadata transitions trigger a bounded
+report refresh while keeping old content visible. These Checks fields are **not**
+runtime `GITHUB_STEP_SUMMARY`; runtime-summary retrieval remains unimplemented.
 
 Timestamp badges have a distinct background and show `[seconds.microseconds]`
 relative to the first valid timestamp in the qualified job-log prefix, before

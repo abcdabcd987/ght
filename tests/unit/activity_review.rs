@@ -317,7 +317,7 @@ fn compact_help_pages_scroll_and_own_keys_mouse_and_paste() {
         for (page, first, last) in [
             (0, "Move selection", "quit."),
             (1, "Unified / split diff.", "command menus."),
-            (2, "Edit the overall review", "retry."),
+            (2, "Finish your review:", "retry."),
             (3, "Expand context", "pauses."),
         ] {
             press(&mut app, char::from(b'1' + page));
@@ -380,7 +380,8 @@ fn raised_popups_preserve_footer_and_failed_overall_composition() {
         assert!(app.editor.is_some() && app.unsaved);
         t.backend_mut().resize(55, 12);
         let g = render(&mut t, &mut app);
-        assert!(g.editor.height >= 3 && g.editor.bottom() < 9);
+        assert!(g.editor.height >= 1 && g.review_composer.bottom() < 9);
+        assert!(g.review_choices.iter().all(|r| r.height == 1));
         let footer = text(&t, Rect::new(0, 9, 54, 3));
         assert!(footer.contains(&app.status.chars().take(12).collect::<String>()));
         assert!(footer.contains("UNSAVED"));
@@ -455,6 +456,7 @@ fn staged_overview_has_no_source_hits_and_preview_uses_checked_payload() {
         selected_id
     );
     press(&mut app, 's');
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert_eq!(app.review_dialog.as_ref().unwrap().excluded, 1);
     app.draft.as_mut().unwrap().review_body = "NOT IN FROZEN PREVIEW".into();
     let g = render(&mut t, &mut app);
@@ -475,6 +477,7 @@ fn staged_overview_has_no_source_hits_and_preview_uses_checked_payload() {
     ));
     key(&mut app, KeyCode::Esc);
     press(&mut app, 's');
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     app.local.enabled = true;
     t.backend_mut().resize(55, 12);
     let mut tail_seen = false;
@@ -499,6 +502,7 @@ fn empty_approval_and_uncertain_or_old_drafts_remain_distinct() {
     let (_dir, mut app) = fixture();
     let mut t = Terminal::new(TestBackend::new(120, 34)).unwrap();
     press(&mut app, 'A');
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     let g = render(&mut t, &mut app);
     assert!(text(&t, g.review_preview).contains("APPROVE"));
     assert!(text(&t, g.review_preview).contains("(empty message)"));
@@ -508,6 +512,8 @@ fn empty_approval_and_uncertain_or_old_drafts_remain_distinct() {
     let g = render(&mut t, &mut app);
     assert!(text(&t, g.content).contains("OLD COMPARISON"));
     press(&mut app, 'A');
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    key(&mut app, KeyCode::Esc);
     assert!(app.review_dialog.is_none());
     app.draft.as_mut().unwrap().submission = SubmissionState::Uncertain {
         payload: json!({}),
@@ -564,6 +570,7 @@ fn confirmed_send_preserves_retained_draft_identity_and_pr_switch_resets_it() {
         let retained = app.draft.as_ref().unwrap().comments[1].id;
         app.demo = false; // test-owned store; capture the effect without executing any API
         press(&mut app, 's');
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         let effect = app
             .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
             .unwrap();

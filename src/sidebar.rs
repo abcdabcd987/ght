@@ -302,14 +302,7 @@ fn activity_entry(
             lines: [
                 crate::activity::sidebar_label(entry),
                 crate::activity::date(entry),
-                if children > 0 && entry.body.trim().is_empty() {
-                    format!(
-                        "{children} inline comment{}",
-                        if children == 1 { "" } else { "s" }
-                    )
-                } else {
-                    crate::activity::preview(&entry.body)
-                },
+                crate::activity::preview(&entry.body),
             ],
             has_children: children > 0,
         }

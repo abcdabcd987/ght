@@ -71,8 +71,10 @@ as a substitute for ordinary navigation; preserve useful content behind previews
 
 Use familiar keys and support mouse interaction. Preserve the same meaning across
 views: `[`/`]` is sidebar resizing, not CI run selection. Show all available local
-actions next to the thing they act on, consistently styled as bold/background
-keycaps. Inline comment cards must expose Reply and Resolve/Unresolve, not require
+actions next to the **active cursor's context**, consistently styled as
+bold/background keycaps. Do not repeat enabled R/U/e cues on every visible comment:
+the user must know exactly which comment receives the key. The active inline
+comment must expose Reply and Resolve/Unresolve, not require
 Help or memorization. The bottom key bar is reserved for global, non-local actions.
 
 Do not promote every global command into every title/footer. In particular,

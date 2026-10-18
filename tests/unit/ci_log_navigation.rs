@@ -47,7 +47,7 @@ fn ci_log_groups_keep_raw_identity_and_elapsed_origin_before_folding() {
     assert!(clipped.truncated && !clipped.groups[0].complete);
     assert_eq!(clipped.groups[0].end, LOG_LINES);
     let deep = Log::parse(format!("{}body\n", "##[group]nested\n".repeat(10_000)).as_bytes());
-    assert_eq!(deep.groups.len(), 10_000);
+    assert_eq!(deep.groups.len(), 256);
     assert_eq!(deep.visible(&BTreeMap::new(), false), [0]);
 }
 
@@ -61,6 +61,8 @@ fn grouped_app() -> (tempfile::TempDir, App) {
     app.ci_receive(
         request,
         Ok(Reply::Output(OutputPage {
+            output: OutputId::Job,
+            token: [2; 32],
             log: Log::parse(GROUPED.as_bytes()),
             start: 0,
             next: None,
@@ -78,7 +80,7 @@ fn ci_completed_groups_fold_keyboard_mouse_and_timestamp_badges_share_projection
     let (_dir, mut app) = grouped_app();
     let draft = serde_json::to_value(&app.draft).unwrap();
     let (text, _) = frame(&mut app, 120, 36);
-    assert!(text.contains("Whole job (paged)"));
+    assert!(text.contains("Job log · all steps"));
     assert!(!text.contains("backward"));
     assert!(!app.ci.view.as_ref().unwrap().follow);
     press(&mut app, KeyCode::Tab);
@@ -135,7 +137,7 @@ fn ci_completed_groups_fold_keyboard_mouse_and_timestamp_badges_share_projection
     frame(&mut app, 120, 36);
     assert_eq!(app.ci.view.as_ref().unwrap().group_rows.len(), 6);
     press(&mut app, KeyCode::Char('Z'));
-    assert!(frame(&mut app, 120, 36).0.contains("[0.002978]"));
+    assert!(frame(&mut app, 120, 60).0.contains("[0.002978]"));
     press(&mut app, KeyCode::End);
     assert!(app.ci.view.as_ref().unwrap().follow);
 }
@@ -266,8 +268,6 @@ fn ci_direct_entry_freezes_job_attempt_without_loading_or_inventing_pr() {
     assert!(app.editor.is_none() && !app.conversation.active());
     assert!(app.pr.is_none() && app.draft.is_none());
     press(&mut app, KeyCode::Esc);
-    assert!(!app.quit); // First Escape closes the run picker, not standalone CI.
-    press(&mut app, KeyCode::Esc);
     assert!(app.quit);
     drop(worker);
     assert_eq!(
@@ -308,16 +308,22 @@ fn ci_url_job_missing_from_bounded_feed_is_visible_until_cancelled_and_headers_f
     settle(&mut app);
     assert!(frame(&mut app, 120, 36).0.contains("Requested job 500"));
     assert!(app.ci.view.as_ref().unwrap().requested_job.is_some());
-    press(&mut app, KeyCode::Enter); // Actual Summary navigation cancels the URL target.
+    app.ci_tree_activate(TreeTarget::Summary); // Explicit summary navigation cancels the URL target.
     assert!(app.ci.view.as_ref().unwrap().requested_job.is_none());
     assert!(app.ci.error.is_none());
     settle(&mut app);
     let summary = &mut app.ci_standalone.as_mut().unwrap().summary;
     summary.runs[1].title = "OTHER RUN TITLE".into();
+    let target = TreeTarget::Run(summary.runs[1].key.id);
     press(&mut app, KeyCode::Char('w'));
     frame(&mut app, 120, 36);
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Enter);
+    for _ in 0..30 {
+        if app.ci.tree.selected == target {
+            break;
+        }
+        press(&mut app, KeyCode::Down);
+    }
+    assert_eq!(app.ci.tree.selected, target);
     let text = frame(&mut app, 120, 36).0;
     assert!(text.contains("OTHER RUN TITLE") && !text.contains("INITIAL URL RUN"));
     assert!(app.pr.is_none() && app.draft.is_none());
@@ -358,7 +364,7 @@ fn ci_group_defaults_track_completion_but_explicit_overrides_and_job_isolation_s
     // A captured snapshot models the presentation boundary, not live API availability.
     app.ci.log = Some((job, Log::parse(GROUPED.as_bytes())));
     app.ci.revision += 1;
-    assert!(frame(&mut app, 120, 36).0.contains("Whole job (paged)"));
+    assert!(frame(&mut app, 120, 36).0.contains("Job log · all steps"));
     app.ci.toggle_group(GroupId::Line(0));
     assert_eq!(
         app.ci.view.as_ref().unwrap().groups.get(&GroupId::Line(0)),
@@ -370,7 +376,7 @@ fn ci_group_defaults_track_completion_but_explicit_overrides_and_job_isolation_s
     detail.jobs[2].status = Status::Passed;
     app.ci_receive(request, Ok(Reply::Detail(detail)));
     let (text, _) = frame(&mut app, 120, 36);
-    assert!(text.contains("Whole job (paged)"));
+    assert!(text.contains("Job log · all steps"));
     assert_eq!(
         app.ci.view.as_ref().unwrap().groups.get(&GroupId::Line(0)),
         Some(&false)
@@ -412,21 +418,23 @@ fn ci_paused_raw_top_survives_error_chrome_and_summary_end_still_scrolls() {
     app.ci.detail.as_mut().unwrap().warnings = (0..60).map(|i| format!("notice {i}")).collect();
     app.ci.revision += 1;
     frame(&mut app, 120, 12);
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Home);
     assert_eq!(app.ci.view.as_ref().unwrap().scroll.top, 0);
     press(&mut app, KeyCode::End);
     assert!(frame(&mut app, 120, 12).0.contains("notice 59"));
-    let job = app.ci.detail.as_ref().unwrap().jobs[0].key;
+    let job = app.ci.detail.as_ref().unwrap().jobs[1].key;
     app.ci.select_job(Some(job));
     open_output(&mut app, OutputId::Job);
     let request = app.ci_next().unwrap();
     app.ci_receive(
         request,
-        Ok(Reply::Output(OutputPage {log:Log::parse(
+        Ok(Reply::Output(OutputPage {output:OutputId::Job,token:[2;32],log:Log::parse(
             b"##[group]outer\n##[group]inner\nNESTED FINAL OUTPUT\n##[endgroup]\n##[endgroup]\n",
         ),start:0,next:None,total:90,source:"fixture".into()})),
     );
     frame(&mut app, 120, 12);
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::End);
     assert!(frame(&mut app, 120, 12).0.contains("NESTED FINAL OUTPUT"));
 }

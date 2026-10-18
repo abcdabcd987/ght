@@ -2,6 +2,7 @@
 use super::{Api, GitHub};
 use crate::ci::*;
 use anyhow::{Context as _, Result, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -11,7 +12,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-pub const PAGE_BYTES: usize = 1024 * 1024;
+pub const PAGE_BYTES: usize = 256 * 1024;
+const PAGE_LINES: usize = 8_000;
 const SPOOL_BYTES: usize = 480 * 1024 * 1024;
 const DIRECTORY_BYTES: usize = 8 * 1024 * 1024;
 const DIRECTORY_ENTRIES: usize = 10_000;
@@ -23,6 +25,14 @@ pub struct ByteRange {
     pub total: u64,
     pub etag: String,
 }
+#[derive(Debug)]
+pub struct RangeUnsatisfiable;
+impl std::fmt::Display for RangeUnsatisfiable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Log byte range is no longer satisfiable (HTTP 416)")
+    }
+}
+impl std::error::Error for RangeUnsatisfiable {}
 pub fn parse_range(bytes: &[u8], start: u64, length: usize) -> Result<ByteRange> {
     let end = bytes
         .windows(4)
@@ -32,6 +42,9 @@ pub fn parse_range(bytes: &[u8], start: u64, length: usize) -> Result<ByteRange>
     let headers = std::str::from_utf8(&bytes[..end])?;
     let mut lines = headers.lines();
     let status = lines.next().and_then(|s| s.split_whitespace().nth(1));
+    if status == Some("416") {
+        return Err(RangeUnsatisfiable.into());
+    }
     ensure!(
         status == Some("206"),
         "Log server did not honor byte range (HTTP {})",
@@ -280,7 +293,17 @@ struct Whole {
     etag: String,
     origin: Option<Timestamp>,
     poisoned: bool,
+    token: [u8; 32],
+    origin_fixed: bool,
 }
+#[derive(Debug)]
+struct ChangedLog;
+impl std::fmt::Display for ChangedLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Job log object changed")
+    }
+}
+impl std::error::Error for ChangedLog {}
 struct CancelFile<'a> {
     file: File,
     cancel: &'a AtomicBool,
@@ -305,6 +328,7 @@ struct Member {
     file: NamedTempFile,
     origin: Option<Timestamp>,
     source: String,
+    token: [u8; 32],
 }
 #[derive(Default)]
 pub struct Store {
@@ -312,6 +336,8 @@ pub struct Store {
     archive: Option<File>,
     member: Option<Member>,
     whole: Option<Whole>,
+    qualified: Option<(JobKey, String, serde_json::Value)>,
+    fallbacks: BTreeSet<(u64, OutputId)>,
 }
 impl Store {
     pub fn prepare(&mut self, context: &crate::ci::Context, run: RunKey) {
@@ -323,26 +349,56 @@ impl Store {
 }
 fn page(
     file: &NamedTempFile,
-    start: u64,
+    request: OutputRequest,
     origin: Option<Timestamp>,
     more: bool,
     source: String,
+    token: [u8; 32],
 ) -> Result<OutputPage> {
+    let (start, end) = if request.expected.is_some_and(|old| old != token) {
+        (0, None)
+    } else {
+        (request.start, request.end)
+    };
     let total = file.as_file().metadata()?.len();
     ensure!(
         start <= total,
         "Log window expired; close and reopen output"
     );
     let mut read = file.reopen()?;
+    let continuation = if start > 0 {
+        read.seek(SeekFrom::Start(start - 1))?;
+        let mut byte = [0];
+        read.read_exact(&mut byte)?;
+        byte[0] != b'\n'
+    } else {
+        false
+    };
     read.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    read.take(PAGE_BYTES as u64).read_to_end(&mut bytes)?;
+    let limit = end.map_or(PAGE_BYTES as u64, |end| end.saturating_sub(start));
+    ensure!(
+        limit <= PAGE_BYTES as u64 && (limit > 0 || (start == total && !more)),
+        "Invalid decoded log boundary"
+    );
+    read.take(limit).read_to_end(&mut bytes)?;
+    if let Some(end) = end {
+        ensure!(
+            start + bytes.len() as u64 == end,
+            "Previously read log boundary is unavailable"
+        );
+    }
     let at_end = start + bytes.len() as u64 == total && !more;
-    if !at_end && let Some(last) = bytes.iter().rposition(|b| *b == b'\n') {
+    if end.is_none()
+        && !at_end
+        && let Some(last) = bytes.iter().rposition(|b| *b == b'\n')
+    {
         bytes.truncate(last + 1);
     }
     // The sanitized spool is UTF-8. Never split a character at a giant-line boundary.
-    if let Err(error) = std::str::from_utf8(&bytes) {
+    if let Err(error) = std::str::from_utf8(&bytes)
+        && error.error_len().is_none()
+    {
         bytes.truncate(error.valid_up_to());
     }
     // Keep every retained line pageable instead of silently dropping lines >30k.
@@ -350,23 +406,49 @@ fn page(
         .iter()
         .enumerate()
         .filter(|(_, b)| **b == b'\n')
-        .nth(LOG_LINES - 1)
+        .nth(PAGE_LINES - 1)
     {
         bytes.truncate(i + 1);
     }
     let end = start + bytes.len() as u64;
     let next = (end < total || more).then_some(end);
-    let mut log = Log::parse_at(&bytes, origin);
+    ensure!(
+        next.is_none() || end > start,
+        "No readable log text in this download; retry to continue"
+    );
+    let mut log = Log::parse_fragment(&bytes, origin, continuation);
     if next.is_some() && bytes.last() != Some(&b'\n') {
         log.truncated = true;
     }
     Ok(OutputPage {
+        output: request.output,
+        token,
         log,
         start,
         next,
         total,
         source,
     })
+}
+fn fingerprint(
+    file: &NamedTempFile,
+    origin: Option<Timestamp>,
+    cancel: &AtomicBool,
+) -> Result<[u8; 32]> {
+    let mut read = file.reopen()?;
+    let mut hash = Sha256::new();
+    hash.update(format!("{origin:?}").as_bytes());
+    let mut bytes = [0; 65536];
+    let started = Instant::now();
+    loop {
+        check(cancel, started)?;
+        let n = read.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&bytes[..n]);
+    }
+    Ok(hash.finalize().into())
 }
 impl<A: Api> GitHub<A> {
     pub fn ci_first_window(&self, job: JobKey, head: &str) -> Result<OutputPage> {
@@ -375,6 +457,8 @@ impl<A: Api> GitHub<A> {
                 job,
                 output: OutputId::Job,
                 start: 0,
+                expected: None,
+                end: None,
             },
             head,
             &mut Store::default(),
@@ -393,6 +477,8 @@ impl<A: Api> GitHub<A> {
                 job,
                 output: OutputId::Step { number, position },
                 start: 0,
+                expected: None,
+                end: None,
             },
             head,
             &mut Store::default(),
@@ -407,7 +493,113 @@ impl<A: Api> GitHub<A> {
         cancel: &AtomicBool,
     ) -> Result<OutputPage> {
         let key = request.job;
-        let value = self.api(&self.endpoint(&format!("actions/jobs/{}", key.id)), None)?;
+        if store
+            .qualified
+            .as_ref()
+            .is_none_or(|(job, h, _)| *job != key || h != head)
+        {
+            let value = self.api(&self.endpoint(&format!("actions/jobs/{}", key.id)), None)?;
+            ensure!(
+                value["id"].as_u64() == Some(key.id)
+                    && value["run_id"].as_u64() == Some(key.run.id)
+                    && value["run_attempt"].as_u64() == Some(key.run.attempt)
+                    && value["head_sha"].as_str() == Some(head),
+                "CI log identity changed"
+            );
+            ensure!(
+                value["status"].as_str() == Some("completed"),
+                "Live console unavailable; waiting for job completion"
+            );
+            store.qualified = Some((key, head.into(), value));
+        }
+        let value = &store.qualified.as_ref().unwrap().2;
+        // These checks are outside the fallback boundary: unrelated jobs/steps
+        // can never acquire authority merely because an alternative exists.
+        if let OutputId::Step { number, position } = request.output {
+            ensure!(
+                value["steps"]
+                    .as_array()
+                    .and_then(|s| s.get(position))
+                    .and_then(|s| s["number"].as_u64())
+                    == Some(number),
+                "Step position/number changed"
+            );
+        }
+        check(cancel, Instant::now())?;
+        let resolved = if store.fallbacks.contains(&(key.id, request.output)) {
+            OutputRequest {
+                output: OutputId::Job,
+                ..request
+            }
+        } else {
+            request
+        };
+        let result = self.ci_output_exact(resolved, head, store, cancel);
+        let page = match result {
+            Ok(page) => page,
+            Err(error) if error.is::<ChangedLog>() => {
+                check(cancel, Instant::now())?;
+                store.whole = None;
+                // Exactly one fresh acquisition. A second change is a visible
+                // read failure, not an unbounded restart loop.
+                self.ci_output_exact(
+                    OutputRequest {
+                        output: resolved.output,
+                        start: 0,
+                        end: None,
+                        ..request
+                    },
+                    head,
+                    store,
+                    cancel,
+                )?
+            }
+            Err(_) if matches!(request.output, OutputId::Step { .. }) => {
+                check(cancel, Instant::now())?;
+                // A different source always begins at its own origin. The App
+                // opens the shared, truthfully labeled job stream automatically.
+                let page = self.ci_output_exact(
+                    OutputRequest {
+                        output: OutputId::Job,
+                        start: 0,
+                        expected: None,
+                        end: None,
+                        ..request
+                    },
+                    head,
+                    store,
+                    cancel,
+                )?;
+                store.fallbacks.insert((key.id, request.output));
+                page
+            }
+            Err(error) => return Err(error),
+        };
+        if request.expected.is_some_and(|old| old != page.token) && page.start != 0 {
+            return self.ci_output_exact(
+                OutputRequest {
+                    output: page.output,
+                    start: 0,
+                    end: None,
+                    expected: None,
+                    ..request
+                },
+                head,
+                store,
+                cancel,
+            );
+        }
+        Ok(page)
+    }
+    fn ci_output_exact(
+        &self,
+        request: OutputRequest,
+        head: &str,
+        store: &mut Store,
+        cancel: &AtomicBool,
+    ) -> Result<OutputPage> {
+        let key = request.job;
+        let value = &store.qualified.as_ref().unwrap().2;
         ensure!(
             value["id"].as_u64() == Some(key.id)
                 && value["run_id"].as_u64() == Some(key.run.id)
@@ -421,11 +613,24 @@ impl<A: Api> GitHub<A> {
         );
         let endpoint = self.endpoint(&format!("actions/jobs/{}/logs", key.id));
         if request.output == OutputId::Job {
-            if store.whole.as_ref().is_none_or(|w| w.job != key) {
-                ensure!(
-                    request.start == 0,
-                    "Whole-job cache expired; close and reopen output"
+            if let Some(member) = &store.member
+                && member.job == key
+                && member.output == OutputId::Job
+            {
+                return page(
+                    &member.file,
+                    request,
+                    member.origin,
+                    false,
+                    member.source.clone(),
+                    member.token,
                 );
+            }
+            if store
+                .whole
+                .as_ref()
+                .is_none_or(|w| w.job != key || w.poisoned)
+            {
                 store.whole = None;
                 let file = NamedTempFile::new()?;
                 let writer = strip_ansi_escapes::Writer::new(LimitedFile {
@@ -442,27 +647,94 @@ impl<A: Api> GitHub<A> {
                     etag: String::new(),
                     origin: None,
                     poisoned: false,
+                    token: [0; 32],
+                    origin_fixed: false,
                 });
             }
             let whole = store.whole.as_mut().unwrap();
-            ensure!(
-                !whole.poisoned,
-                "Whole-job spool interrupted; close CI and reopen from the first window"
-            );
-            if request.start + PAGE_BYTES as u64 > whole.file.as_file().metadata()?.len()
+            let started = Instant::now();
+            let mut chunks = 0;
+            let mut reached_cursor = false;
+            let mut start = request.start;
+            while (request
+                .end
+                .filter(|_| start == request.start)
+                .unwrap_or_else(|| start.saturating_add(PAGE_BYTES as u64))
+                > whole.file.as_file().metadata()?.len()
+                // A known empty terminal segment must re-prove raw EOF after
+                // spool eviction; its decoded cursor alone proves no such end.
+                || request.end==Some(start))
                 && whole.raw_end < whole.total
             {
-                let chunk = self.api.range(&endpoint, whole.raw_end, PAGE_BYTES)?;
+                check(cancel, started)?;
+                if !reached_cursor && whole.file.as_file().metadata()?.len() >= start {
+                    chunks = 0;
+                    reached_cursor = true;
+                }
+                if whole.raw_end >= SPOOL_BYTES as u64 {
+                    if whole.file.as_file().metadata()?.len() > start {
+                        break;
+                    }
+                    anyhow::bail!(
+                        "Job log download limit reached (480 MiB); retained output is not the end of the log"
+                    );
+                }
+                if chunks >= 8 && whole.file.as_file().metadata()?.len() > start {
+                    break;
+                }
                 ensure!(
-                    chunk.start == whole.raw_end
-                        && chunk.bytes.len() <= PAGE_BYTES
-                        && (whole.raw_end == 0
-                            || (chunk.total == whole.total && chunk.etag == whole.etag)),
-                    "Job log object changed; last valid page retained"
+                    chunks < 8 || start > whole.file.as_file().metadata()?.len(),
+                    "No readable text within the download budget; retry to continue"
                 );
+                // Replaying to a retained decoded cursor may take many chunks;
+                // raw bytes, wall time and cancellation still bound that work.
+                let length = PAGE_BYTES.min(SPOOL_BYTES - whole.raw_end as usize);
+                let chunk = match self.api.range(&endpoint, whole.raw_end, length) {
+                    Ok(chunk) => chunk,
+                    Err(error) if whole.raw_end == 0 => {
+                        check(cancel, started)?;
+                        let raw = NamedTempFile::new()?;
+                        self.api
+                            .download(&endpoint, raw.reopen()?, SPOOL_BYTES)
+                            .map_err(|_| error)?;
+                        let file = decode(raw.reopen()?, cancel)?;
+                        let mut prefix = Vec::new();
+                        file.reopen()?
+                            .take(PAGE_BYTES as u64)
+                            .read_to_end(&mut prefix)?;
+                        let origin = Log::first_timestamp(&prefix);
+                        let token = fingerprint(&file, origin, cancel)?;
+                        let result =
+                            page(&file, request, origin, false, "Job endpoint".into(), token)?;
+                        store.member = Some(Member {
+                            job: key,
+                            output: OutputId::Job,
+                            file,
+                            origin,
+                            source: "Job endpoint".into(),
+                            token,
+                        });
+                        store.whole = None;
+                        return Ok(result);
+                    }
+                    // 416 can mean an object became shorter than our old raw
+                    // cursor. The caller permits one fresh origin acquisition,
+                    // which must establish a new token before App replaces data.
+                    Err(error) if error.is::<RangeUnsatisfiable>() => return Err(ChangedLog.into()),
+                    Err(error) => return Err(error),
+                };
+                ensure!(
+                    chunk.start == whole.raw_end && chunk.bytes.len() <= length,
+                    "Invalid log range"
+                );
+                if whole.raw_end != 0 && (chunk.total != whole.total || chunk.etag != whole.etag) {
+                    return Err(ChangedLog.into());
+                }
                 ensure!(
                     !chunk.bytes.is_empty()
-                        && chunk.start + chunk.bytes.len() as u64 <= chunk.total,
+                        && chunk.start + chunk.bytes.len() as u64 <= chunk.total
+                        && (chunk.bytes.len() == length
+                            || chunk.start + chunk.bytes.len() as u64 == chunk.total),
                     "Invalid log range"
                 );
                 whole.poisoned = true;
@@ -475,7 +747,8 @@ impl<A: Api> GitHub<A> {
                 whole.total = chunk.total;
                 whole.etag = chunk.etag;
                 whole.raw_end += chunk.bytes.len() as u64;
-                if whole.origin.is_none() {
+                chunks += 1;
+                if !whole.origin_fixed && whole.origin.is_none() {
                     let mut prefix = Vec::new();
                     whole
                         .file
@@ -484,17 +757,30 @@ impl<A: Api> GitHub<A> {
                         .read_to_end(&mut prefix)?;
                     whole.origin = Log::first_timestamp(&prefix);
                 }
+                let mut hash = Sha256::new();
+                hash.update(whole.etag.as_bytes());
+                hash.update(whole.total.to_le_bytes());
+                hash.update(format!("{:?}", whole.origin).as_bytes());
+                whole.token = hash.finalize().into();
+                if request.expected.is_some_and(|old| old != whole.token) {
+                    start = 0;
+                }
             }
-            return page(
+            let result = page(
                 &whole.file,
-                request.start,
+                request,
                 whole.origin,
                 whole.raw_end < whole.total,
                 format!(
                     "Whole job · downloaded {} / {} bytes · not attributed to a step",
                     whole.raw_end, whole.total
                 ),
+                whole.token,
             );
+            if result.is_ok() {
+                whole.origin_fixed = true;
+            }
+            return result;
         }
         let OutputId::Step { number, position } = request.output else {
             unreachable!()
@@ -621,18 +907,20 @@ impl<A: Api> GitHub<A> {
                 .range(&endpoint, 0, PAGE_BYTES)
                 .ok()
                 .and_then(|r| Log::first_timestamp(&r.bytes));
+            let token = fingerprint(&file, origin, cancel)?;
             store.member = Some(Member {
                 job: key,
                 output: request.output,
                 file,
                 origin,
                 source,
+                token,
             });
         }
         let member = store.member.as_ref().unwrap();
         page(
             &member.file,
-            request.start,
+            request,
             member.origin,
             false,
             format!(
@@ -644,6 +932,7 @@ impl<A: Api> GitHub<A> {
                     ""
                 }
             ),
+            member.token,
         )
     }
 }

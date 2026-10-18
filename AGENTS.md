@@ -45,11 +45,22 @@ from the current implementation. Newer explicit corrections override older desig
   context; dialogs must be compact and must not obscure content without a reason.
 - **Be consistent and selectively discoverable.** Familiar keyboard and mouse
   actions must agree across views; `[`/`]` resize width, not select runs. Show
-  every available local action at its point of use with consistent bold/background
-  keycaps, including inline reply and resolve/unresolve. The bottom key bar is for
+  available local actions for the **active cursor's context only**, with consistent
+  bold/background keycaps, including inline reply and resolve/unresolve. Never
+  advertise the same key on every visible comment: its owning target must be clear.
+  The bottom key bar is for
   global navigation/actions only, not item-specific commands. Do not put `[ / ] width`
   in CI log chrome or flood it with global controls. Help must never be required
   to discover the ordinary action space; no F-key-only actions.
+- **Compose in context.** Inline replies belong below their original comment in
+  both Activity and the diff; PR conversation comments are composed in the PR
+  reading flow, not a popup. The overall review message and Comment/Approve/Request
+  changes decision belong together in a compact "Finish your review" popup.
+  Sidebar review previews show their actual message or `(No message)`, never a
+  synthetic "N inline comments" replacement.
+- **Mouse affordances share action semantics.** Hovering a commentable diff line
+  shows a right-edge `[+]`; hovering an enabled menu or button highlights its real
+  hit target. Hover alone must not move selection or retarget a comment action.
 - **Make visual hierarchy serve reading.** Use strong contrast, clear section
   boundaries, obvious selection/fold controls and readable prose/table widths.
   Keep overflow reachable and metadata compact; omit meaningless zero badges.

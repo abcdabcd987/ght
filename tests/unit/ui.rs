@@ -346,6 +346,7 @@ fn small_screen_pauses_hidden_editor_and_publication_input() {
     app.receive(0, Ok(Response::Loaded(demo::pull_request())));
     let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
     app.key(key('A'));
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
     terminal
         .draw(|f| {
@@ -846,6 +847,12 @@ fn menu_mouse_and_keys_share_actions_without_bypassing_review_preview() {
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .is_none()
     );
+    assert!(
+        app.editor
+            .as_ref()
+            .is_some_and(|e| e.target == EditTarget::Review)
+    );
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(app.review_dialog.is_some());
     assert!(
         app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))

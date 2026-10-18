@@ -83,6 +83,9 @@ pub fn reply(request: &Request) -> Result<Reply, String> {
         attempt: 2,
     };
     match request.read {
+        Read::Report(key)=>Ok(Reply::Report(CheckReport{key,title:"Sample test report".into(),
+            summary:"## Checks\n\n| Test suite | Result |\n| --- | --- |\n| Cache behavior | Passed |\n| Expiration | Failed |\n\nSample Checks output, not a runtime step summary.".into(),
+            text:String::new(),truncated:false})),
         Read::Output(output) => {
             let title = match output.output {
                 OutputId::Job => "Whole job".to_string(),
@@ -103,6 +106,8 @@ pub fn reply(request: &Request) -> Result<Reply, String> {
             }
             bytes.push_str("2026-10-17T18:21:00Z ##[endgroup]\n2026-10-17T18:21:01Z SAMPLE END\n");
             Ok(Reply::Output(OutputPage {
+                output: output.output,
+                token: [1; 32],
                 log: Log::parse(bytes.as_bytes()),
                 start: 0,
                 next: None,

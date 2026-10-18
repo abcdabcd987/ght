@@ -6,8 +6,12 @@ use crate::{
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 
+#[path = "ci_continuity.rs"]
+mod continuity;
 #[path = "ci_log_navigation.rs"]
 mod navigation;
+#[path = "ci_reports.rs"]
+mod reports;
 #[path = "ci_step_outputs.rs"]
 mod step_outputs;
 
@@ -85,6 +89,9 @@ impl Api for &CiApi {
         if endpoint.contains("/check-runs?") {
             return Ok(page_of(&self.checks, "check_runs"));
         }
+        if endpoint.contains("/check-runs/") {
+            return Ok(self.checks[0].clone());
+        }
         if endpoint.contains("/status?") {
             return Ok(
                 json!({"sha":self.legacy_sha,"state":"pending","total_count":0,"statuses":[]}),
@@ -157,6 +164,7 @@ fn ci_absent_denied_and_missing_logs_remain_distinct_and_retry_is_explicit() {
     open_output(&mut app, OutputId::Job);
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Err(failure.to_string()));
+    settle(&mut app); // The independent check report is not a log retry.
     assert!(app.ci.log.is_none() && app.ci_next().is_none());
     assert!(frame(&mut app, 55, 12).0.contains("READ ERROR"));
     press(&mut app, KeyCode::Char('r'));
@@ -417,31 +425,49 @@ fn ci_job_poll_restores_typed_top_without_revealing_an_intentionally_offscreen_s
     let selected = detail.jobs[1].key;
     app.ci.select_job(Some(selected));
     app.ci.next = None;
+    frame(&mut app, 120, 20);
     app.ci.view.as_mut().unwrap().tree_scroll.top = 20;
-    let top = detail.jobs[19].key;
+    let top = app.ci.tree.rows[20].target;
     detail.jobs.reverse();
     app.ci.next = Some(Read::Detail(detail.run.key));
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Ok(Reply::Detail(detail.clone())));
     frame(&mut app, 120, 20);
     let view = app.ci.view.as_ref().unwrap();
-    assert_eq!(detail.jobs[view.tree_scroll.top - 1].key, top);
+    assert_eq!(app.ci.tree.rows[view.tree_scroll.top].target, top);
     assert_eq!(view.job, Some(selected));
     assert!(
-        !view
-            .tree_scroll
-            .contains(detail.jobs.iter().position(|j| j.key == selected).unwrap() + 1)
+        !view.tree_scroll.contains(
+            app.ci
+                .tree
+                .rows
+                .iter()
+                .position(|r| r.target == Some(TreeTarget::Job(selected)))
+                .unwrap()
+        )
     );
     // A previously visible selection is kept visible when new jobs reorder it.
-    app.ci.view.as_mut().unwrap().tree_scroll.top = 35;
-    detail.jobs.rotate_left(10);
+    app.ci.view.as_mut().unwrap().tree_scroll.top = 0;
+    detail
+        .jobs
+        .iter_mut()
+        .find(|j| j.key == selected)
+        .unwrap()
+        .status = Status::Passed;
     app.ci.next = Some(Read::Detail(detail.run.key));
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Ok(Reply::Detail(detail.clone())));
+    frame(&mut app, 120, 20);
     let view = app.ci.view.as_ref().unwrap();
     assert!(
-        view.tree_scroll
-            .contains(detail.jobs.iter().position(|j| j.key == selected).unwrap() + 1)
+        view.tree_scroll.contains(
+            app.ci
+                .tree
+                .rows
+                .iter()
+                .position(|r| r.target == Some(TreeTarget::Job(selected)))
+                .unwrap()
+        )
     );
 }
 
@@ -550,9 +576,11 @@ fn ci_running_job_selection_preempts_old_log_and_partial_reads_back_off() {
     assert!(app.ci.pending.is_none() && app.ci.next.is_none());
     app.ci_receive(request.clone(), demo::ci_reply(&request));
     assert!(app.ci.log.is_none());
+    settle(&mut app);
     assert!(app.ci_next().is_none());
     let skipped = app.ci.detail.as_ref().unwrap().jobs[3].key;
     app.ci.select_job(Some(skipped));
+    settle(&mut app);
     assert!(app.ci_next().is_none());
     assert!(frame(&mut app, 120, 36).0.contains(Status::Skipped.label()));
     press(&mut app, KeyCode::Esc);
@@ -717,6 +745,7 @@ fn ci_log_follow_pause_is_visible_at_minimum_width_and_resizing_does_not_resume(
     press(&mut app, KeyCode::Char('j'));
     open_output(&mut app, OutputId::Job);
     settle(&mut app);
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::End);
     let (text, geometry) = frame(&mut app, 55, 12);
     assert!(text.contains("FOLLOW"));
@@ -751,6 +780,9 @@ fn ci_log_follow_pause_is_visible_at_minimum_width_and_resizing_does_not_resume(
         .output_pages
         .get_mut(&OutputId::Job)
         .unwrap()
+        .pages
+        .front_mut()
+        .unwrap()
         .log
         .truncated = true;
     app.ci
@@ -776,6 +808,7 @@ fn ci_final_completed_run_with_older_running_jobs_keeps_polling() {
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Ok(Reply::Detail(detail.clone())));
     app.ci.select_job(Some(running));
+    settle(&mut app);
     app.ci.detail_at -= std::time::Duration::from_secs(6);
     assert_eq!(app.ci_next().unwrap().read, Read::Detail(detail.run.key));
 }
@@ -804,6 +837,12 @@ fn ci_external_check_switch_clears_cache_errors_and_old_pending_log_is_preempted
     assert!(text.contains("UNIQUE_B") && !text.contains("UNIQUE_A"));
     press(&mut app, KeyCode::Esc);
     app.open_ci(None).unwrap();
+    assert_eq!(
+        app.ci.view.as_ref().unwrap().check,
+        Some(CheckId::Legacy(92))
+    );
+    app.ci
+        .select_run(app.pr.as_ref().unwrap().ci.as_ref().unwrap().runs[0].key);
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
     open_output(&mut app, OutputId::Job);
@@ -880,9 +919,18 @@ fn ci_names_remain_foreground_and_status_text_contrasts_on_painted_surfaces() {
             terminal
                 .draw(|f| geometry = crate::ui::draw(f, &mut app))
                 .unwrap();
-            for (i, job) in jobs.iter().enumerate() {
-                let y = geometry.ci_tree.y + i as u16 + 1;
-                let status = &terminal.backend().buffer()[(geometry.ci_tree.x + 2, y)];
+            for job in &jobs {
+                let i = app
+                    .ci
+                    .tree
+                    .rows
+                    .iter()
+                    .position(|r| r.target == Some(TreeTarget::Job(job.key)))
+                    .unwrap();
+                let depth = app.ci.tree.rows[i].depth as u16;
+                let y =
+                    geometry.ci_tree.y + (i - app.ci.view.as_ref().unwrap().tree_scroll.top) as u16;
+                let status = &terminal.backend().buffer()[(geometry.ci_tree.x + 2 * depth + 2, y)];
                 assert!(crate::theme::contrast(color(status.fg), color(status.bg)) >= 4.5);
                 assert_eq!(
                     color(status.bg),
@@ -892,7 +940,7 @@ fn ci_names_remain_foreground_and_status_text_contrasts_on_painted_surfaces() {
                         app.theme().bg
                     }
                 );
-                let x = geometry.ci_tree.x + job.status.label().width() as u16 + 1;
+                let x = geometry.ci_tree.x + 2 * depth + 4;
                 assert_eq!(
                     terminal.backend().buffer()[(x, y)].fg,
                     crate::theme::rgb(app.theme().fg)

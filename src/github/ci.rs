@@ -50,6 +50,47 @@ fn run(value: &Value, head: &str) -> Result<Run> {
     })
 }
 impl<T: Api> GitHub<T> {
+    pub fn ci_report(&self, key: ReportKey, head: &str) -> Result<CheckReport> {
+        let job = self.api(
+            &self.endpoint(&format!("actions/jobs/{}", key.job.id)),
+            None,
+        )?;
+        ensure!(
+            id(&job, "id")? == key.job.id
+                && id(&job, "run_id")? == key.job.run.id
+                && id(&job, "run_attempt")? == key.job.run.attempt
+                && job["head_sha"].as_str() == Some(head),
+            "Check report job identity changed"
+        );
+        let endpoint = self.endpoint(&format!("check-runs/{}", key.check));
+        ensure!(
+            job["check_run_url"]
+                .as_str()
+                .is_some_and(|url| url.eq_ignore_ascii_case(&self.api.resource_url(&endpoint))),
+            "Check report does not belong to this job"
+        );
+        let value = self.api(&endpoint, None)?;
+        ensure!(
+            id(&value, "id")? == key.check
+                && value["head_sha"].as_str() == Some(head)
+                && value["check_suite"]["id"].as_u64() == Some(key.suite),
+            "Check report identity changed"
+        );
+        let mut truncated = false;
+        let mut field = |name: &str| {
+            let mut chars = value["output"][name].as_str().unwrap_or("").chars();
+            let text = safe_text(&chars.by_ref().take(16_384).collect::<String>());
+            truncated |= chars.next().is_some();
+            text
+        };
+        Ok(CheckReport {
+            key,
+            title: field("title"),
+            summary: field("summary"),
+            text: field("text"),
+            truncated,
+        })
+    }
     /// Resolve a standalone URL without loading a PR or trusting its query hint.
     pub fn ci_entry(&self, target: crate::domain::ActionsTarget) -> Result<(Run, Option<JobKey>)> {
         let value = self.api(
@@ -100,6 +141,9 @@ impl<T: Api> GitHub<T> {
     }
     /// Preserve useful independent feeds on failure, never empty-success.
     pub fn ci_summary(&self, head: &str) -> Summary {
+        self.ci_summary_progress(head, |_| {})
+    }
+    pub fn ci_summary_progress(&self, head: &str, mut progress: impl FnMut(Summary)) -> Summary {
         let mut result = Summary {
             loaded: true,
             ..Default::default()
@@ -133,6 +177,9 @@ impl<T: Api> GitHub<T> {
                 .warnings
                 .push(format!("Runs unavailable: {}", text(&e.to_string()))),
         }
+        let mut partial = result.clone();
+        partial.loaded = false;
+        progress(partial);
         match self.ci_pages(
             &format!("commits/{head}/check-runs?filter=latest"),
             "check_runs",
@@ -188,6 +235,9 @@ impl<T: Api> GitHub<T> {
                 .warnings
                 .push(format!("Checks unavailable: {}", text(&e.to_string()))),
         }
+        let mut partial = result.clone();
+        partial.loaded = false;
+        progress(partial);
         match self.ci_pages(&format!("commits/{head}/status?"), "statuses", Some(head)) {
             Ok((values, partial)) => {
                 for value in values {
@@ -247,6 +297,15 @@ impl<T: Api> GitHub<T> {
         field: &str,
         head: Option<&str>,
     ) -> Result<(Vec<Value>, bool)> {
+        self.ci_pages_progress(endpoint, field, head, |_| Ok(()))
+    }
+    fn ci_pages_progress(
+        &self,
+        endpoint: &str,
+        field: &str,
+        head: Option<&str>,
+        mut progress: impl FnMut(&[Value]) -> Result<()>,
+    ) -> Result<(Vec<Value>, bool)> {
         let mut values = Vec::new();
         let mut ids = BTreeSet::new();
         let mut expected_total = None;
@@ -281,6 +340,7 @@ impl<T: Api> GitHub<T> {
                 values.push(item.clone());
             }
             ensure!(values.len() as u64 <= total, "CI items exceed total_count");
+            progress(&values)?;
             if values.len() as u64 >= total {
                 return Ok((values, false));
             }
@@ -289,73 +349,38 @@ impl<T: Api> GitHub<T> {
         Ok((values, true))
     }
     pub fn ci_detail(&self, key: RunKey, head: &str) -> Result<Detail> {
+        self.ci_detail_progress(key, head, |_| {})
+    }
+    pub fn ci_detail_progress(
+        &self,
+        key: RunKey,
+        head: &str,
+        mut progress: impl FnMut(Detail),
+    ) -> Result<Detail> {
         let endpoint = self.endpoint(&format!("actions/runs/{}/attempts/{}", key.id, key.attempt));
         let current = run(&self.api(&endpoint, None)?, head)?;
         ensure!(current.key == key, "CI attempt identity changed");
-        let (values, partial) = self.ci_pages(
+        let (values, partial) = self.ci_pages_progress(
             &format!("actions/runs/{}/attempts/{}/jobs?", key.id, key.attempt),
             "jobs",
             None,
-        )?;
-        let mut jobs = Vec::new();
-        for value in values {
-            ensure!(
-                value["run_id"].as_u64() == Some(key.id)
-                    && value["head_sha"].as_str() == Some(head)
-                    && value
-                        .get("run_attempt")
-                        .is_none_or(|attempt| attempt.as_u64() == Some(key.attempt)),
-                "CI job belongs to a different run/attempt/head"
-            );
-            let step_values = value["steps"].as_array().context("CI job missing steps")?;
-            ensure!(step_values.len() <= 300, "CI step budget exceeded");
-            let mut numbers = BTreeSet::new();
-            let mut steps = Vec::new();
-            for step in step_values {
-                let number = id(step, "number")?;
-                ensure!(numbers.insert(number), "Duplicate CI step");
-                steps.push(Step {
-                    number,
-                    name: string(step, "name")?,
-                    status: status(step),
-                    started: optional(step, "started_at"),
-                    completed: optional(step, "completed_at"),
+            |values| {
+                let jobs = values
+                    .iter()
+                    .map(|value| self.ci_job(value, key, head))
+                    .collect::<Result<Vec<_>>>()?;
+                progress(Detail {
+                    run: current.clone(),
+                    jobs,
+                    warnings: vec!["Loading jobs; final attempt verification pending.".into()],
                 });
-            }
-            // Correlation is optional, but only the exact expected resource URL
-            // can grant it. It is never used as an arbitrary request URL.
-            let check_id = value["check_run_url"].as_str().and_then(|url| {
-                let n = url
-                    .rsplit('/')
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|n| *n > 0)?;
-                url.eq_ignore_ascii_case(
-                    &self
-                        .api
-                        .resource_url(&self.endpoint(&format!("check-runs/{n}"))),
-                )
-                .then_some(n)
-            });
-            jobs.push(Job {
-                key: JobKey {
-                    run: key,
-                    id: id(&value, "id")?,
-                },
-                name: string(&value, "name")?,
-                status: status(&value),
-                check_id,
-                steps,
-                runner: optional(&value, "runner_name"),
-                started: optional(&value, "started_at"),
-                completed: optional(&value, "completed_at"),
-                archive_name: value["name"]
-                    .as_str()
-                    .filter(|name| crate::domain::safe_text(name) == *name)
-                    .and_then(super::ci_logs::archive_job_name),
-            });
-        }
+                Ok(())
+            },
+        )?;
+        let jobs = values
+            .iter()
+            .map(|value| self.ci_job(value, key, head))
+            .collect::<Result<Vec<_>>>()?;
         let final_run = run(&self.api(&endpoint, None)?, head)?;
         ensure!(
             final_run.key == key && final_run.suite == current.suite,
@@ -369,6 +394,64 @@ impl<T: Api> GitHub<T> {
             } else {
                 Vec::new()
             },
+        })
+    }
+    fn ci_job(&self, value: &Value, key: RunKey, head: &str) -> Result<Job> {
+        ensure!(
+            value["run_id"].as_u64() == Some(key.id)
+                && value["head_sha"].as_str() == Some(head)
+                && value
+                    .get("run_attempt")
+                    .is_none_or(|attempt| attempt.as_u64() == Some(key.attempt)),
+            "CI job belongs to a different run/attempt/head"
+        );
+        let step_values = value["steps"].as_array().context("CI job missing steps")?;
+        ensure!(step_values.len() <= 300, "CI step budget exceeded");
+        let mut numbers = BTreeSet::new();
+        let mut steps = Vec::new();
+        for step in step_values {
+            let number = id(step, "number")?;
+            ensure!(numbers.insert(number), "Duplicate CI step");
+            steps.push(Step {
+                number,
+                name: string(step, "name")?,
+                status: status(step),
+                started: optional(step, "started_at"),
+                completed: optional(step, "completed_at"),
+            });
+        }
+        // Correlation is optional, but only the exact expected resource URL
+        // can grant it. It is never used as an arbitrary request URL.
+        let check_id = value["check_run_url"].as_str().and_then(|url| {
+            let n = url
+                .rsplit('/')
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)?;
+            url.eq_ignore_ascii_case(
+                &self
+                    .api
+                    .resource_url(&self.endpoint(&format!("check-runs/{n}"))),
+            )
+            .then_some(n)
+        });
+        Ok(Job {
+            key: JobKey {
+                run: key,
+                id: id(value, "id")?,
+            },
+            name: string(value, "name")?,
+            status: status(value),
+            check_id,
+            steps,
+            runner: optional(value, "runner_name"),
+            started: optional(value, "started_at"),
+            completed: optional(value, "completed_at"),
+            archive_name: value["name"]
+                .as_str()
+                .filter(|name| crate::domain::safe_text(name) == *name)
+                .and_then(super::ci_logs::archive_job_name),
         })
     }
     pub fn ci_log(&self, key: JobKey, head: &str) -> Result<Log> {

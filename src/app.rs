@@ -37,6 +37,15 @@ pub struct Editor {
     pub anchor: Option<LineAnchor>,
     /// A projection hint only; never a source/publication coordinate.
     pub row: Option<usize>,
+    pub decision: ReviewDecision,
+    pub review_focus: ReviewFocus,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewFocus {
+    Message,
+    Decision,
+    Preview,
+    Cancel,
 }
 pub struct ThemePicker {
     pub initial: usize,
@@ -84,7 +93,7 @@ pub struct App {
     pub pr: Option<PullRequest>,
     pub file: usize,
     pub rows: Vec<DocRow>,
-    projection_generation: u64,
+    pub(crate) projection_generation: u64,
     pub cursor: usize,
     pub content_view: crate::viewport::Scroll,
     pub sidebar_view: crate::viewport::Scroll,
@@ -128,6 +137,7 @@ pub struct App {
     pub sidebar_cursor: usize,
     pub collapsed: std::collections::BTreeSet<String>,
     pub resizing_sidebar: bool,
+    pub pointer: Option<(u16, u16)>,
     pub diff_pending: bool,
     retry_load: Option<u64>,
     content_width: usize,
@@ -218,6 +228,7 @@ impl App {
             sidebar_cursor: 0,
             collapsed: Default::default(),
             resizing_sidebar: false,
+            pointer: None,
             diff_pending: false,
         }
     }
@@ -350,6 +361,7 @@ impl App {
                 // Refresh is not permission to overwrite an active or unsaved editor.
                 if self.unsaved
                     || self.editor.is_some()
+                    || self.review_dialog.is_some()
                     || self.conversation.active()
                     || self.conversation.unsaved
                 {
@@ -604,6 +616,8 @@ impl App {
             text,
             anchor,
             row: None,
+            decision: ReviewDecision::Comment,
+            review_focus: ReviewFocus::Message,
         });
         self.locate_editor();
         if self
@@ -628,21 +642,45 @@ impl App {
                 .and_then(|a| self.rows.iter().position(|r| r.contains_anchor(a)));
         }
     }
+    fn preview_edited_review(&mut self) -> Result<()> {
+        let decision = self
+            .editor
+            .as_ref()
+            .context("No review composition")?
+            .decision;
+        self.sync_editor(false)?;
+        let draft = self.draft.as_ref().context("Draft unavailable")?;
+        let request = draft.prepare(self.pr.as_ref().context("No PR")?, decision)?;
+        let excluded = draft.comments.iter().filter(|c| !c.staged).count();
+        self.review_dialog = Some(ReviewDialog {
+            request,
+            scroll: 0,
+            excluded,
+        });
+        self.editor = None;
+        self.status = "Exact review preview · not sent".into();
+        Ok(())
+    }
     pub fn can_comment(&self) -> bool {
         self.comment_anchor().is_ok()
     }
     fn comment_anchor(&self) -> Result<LineAnchor> {
-        ensure!(
-            !self.diff_pending,
-            "Wait for the validated diff before editing a review"
-        );
         ensure!(self.focus == Focus::Content, "focus the diff first (Tab)");
         ensure!(
             self.content_view.contains(self.cursor),
             "Selected source is off-screen; z reveals it before commenting"
         );
+        self.comment_anchor_at(self.cursor, self.side)
+    }
+    pub(crate) fn comment_anchor_at(&self, index: usize, side: Side) -> Result<LineAnchor> {
+        ensure!(
+            !self.diff_pending,
+            "Wait for the validated diff before editing a review"
+        );
         let anchor = self
-            .current_anchor()
+            .rows
+            .get(index)
+            .and_then(|r| r.selected_anchor(self.prefs.layout, side))
             .cloned()
             .context("select a source line in the diff; d jumps there")?;
         ensure!(
@@ -1350,7 +1388,49 @@ impl App {
                 )
             })
     }
+    pub(crate) fn active_activity_rows(&self) -> Option<std::ops::Range<usize>> {
+        if self.focus == Focus::Files {
+            let key = self.sidebar_entries.get(self.sidebar_cursor)?.activity()?;
+            return self.activity_range(document::Band::Activity(key));
+        }
+        if self.focus != Focus::Content || !self.content_view.contains(self.cursor) {
+            return None;
+        }
+        self.activity_header(self.cursor)?;
+        let start = self.rows[..=self.cursor]
+            .iter()
+            .rposition(|r| r.band.is_some())?;
+        if !matches!(
+            self.rows[start].band,
+            Some(document::Band::Activity(_) | document::Band::Thread(_))
+        ) {
+            return None;
+        }
+        self.activity_range(self.rows[start].band?)
+    }
+    pub(crate) fn activity_range(&self, owner: document::Band) -> Option<std::ops::Range<usize>> {
+        let start = self.rows.iter().position(|r| r.band == Some(owner))?;
+        let end = self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find(|(_, r)| r.band.is_some() || r.file.is_some())
+            .map_or(self.rows.len(), |(i, _)| i);
+        Some(start..end)
+    }
     fn reset_transient_activity(&mut self) {
+        if let Some(editor) = &mut self.conversation.editor
+            && matches!(
+                editor.owner,
+                conversation::ComposerOwner::Comment(
+                    document::Band::Activity(ActivityKey::Transient(_))
+                        | document::Band::Thread(ActivityKey::Transient(_))
+                )
+            )
+        {
+            editor.owner = conversation::ComposerOwner::Detached;
+        }
         if sidebar::entry_at_row(&self.sidebar_entries, self.sidebar_view.top).is_some_and(|i| {
             matches!(
                 self.sidebar_entries[i].activity(),
@@ -1773,6 +1853,9 @@ impl App {
             return;
         }
         if let Some(editor) = &mut self.editor {
+            if editor.target == EditTarget::Review && editor.review_focus != ReviewFocus::Message {
+                return;
+            }
             editor.text.insert_str(safe_text(text));
             if let Err(e) = self.sync_editor(false) {
                 self.status = format!("SAVE FAILED: {e} · text remains in editor");
@@ -1818,6 +1901,10 @@ impl App {
             return Ok(None);
         }
         if self.editor.is_some() {
+            let overall = self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.target == EditTarget::Review);
             if ctrl && key.code == KeyCode::Char('r') && self.unsaved {
                 self.reload_exported_draft()?;
             } else if key.code == KeyCode::Esc {
@@ -1825,11 +1912,64 @@ impl App {
                 self.editor = None;
                 self.status = "Draft saved · D drafts · s review preview".into();
             } else if ctrl && key.code == KeyCode::Char('s') {
-                self.sync_editor(true)?;
-                self.editor = None;
-                self.status = "Saved / inline comment staged · s review preview".into();
+                if overall {
+                    self.preview_edited_review()?;
+                } else {
+                    self.sync_editor(true)?;
+                    self.editor = None;
+                    self.status = "Saved / inline comment staged · s finish review".into();
+                }
             } else if ctrl && key.code == KeyCode::Char('x') {
                 self.export()?;
+            } else if overall && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                let editor = self.editor.as_mut().unwrap();
+                let choices = [
+                    ReviewFocus::Message,
+                    ReviewFocus::Decision,
+                    ReviewFocus::Preview,
+                    ReviewFocus::Cancel,
+                ];
+                let index = choices
+                    .iter()
+                    .position(|f| *f == editor.review_focus)
+                    .unwrap();
+                editor.review_focus =
+                    choices[(index + if key.code == KeyCode::BackTab { 3 } else { 1 }) % 4];
+            } else if overall && self.editor.as_ref().unwrap().review_focus != ReviewFocus::Message
+            {
+                let focus = self.editor.as_ref().unwrap().review_focus;
+                match (focus, key.code) {
+                    (
+                        ReviewFocus::Decision,
+                        KeyCode::Down | KeyCode::Up | KeyCode::Left | KeyCode::Right,
+                    ) => {
+                        let choices = [
+                            ReviewDecision::Comment,
+                            ReviewDecision::Approve,
+                            ReviewDecision::RequestChanges,
+                        ];
+                        let editor = self.editor.as_mut().unwrap();
+                        let i = choices.iter().position(|d| *d == editor.decision).unwrap();
+                        editor.decision =
+                            choices[(i + if matches!(key.code, KeyCode::Up | KeyCode::Left) {
+                                2
+                            } else {
+                                1
+                            }) % 3];
+                    }
+                    (ReviewFocus::Decision, KeyCode::Enter | KeyCode::Char(' ')) => {
+                        self.editor.as_mut().unwrap().review_focus = ReviewFocus::Preview
+                    }
+                    (ReviewFocus::Preview, KeyCode::Enter | KeyCode::Char(' ')) => {
+                        self.preview_edited_review()?
+                    }
+                    (ReviewFocus::Cancel, KeyCode::Enter | KeyCode::Char(' ')) => {
+                        self.sync_editor(false)?;
+                        self.editor = None;
+                        self.status = "Review draft saved · nothing sent".into();
+                    }
+                    _ => {}
+                }
             } else {
                 self.editor.as_mut().unwrap().text.input(key);
                 self.sync_editor(false)?;
@@ -2269,44 +2409,15 @@ impl App {
                 self.save()?;
             }
             KeyCode::Char('s') => {
-                ensure!(
-                    !self.diff_pending,
-                    "Wait for the validated diff before previewing a review"
-                );
                 ensure!(!self.unsaved, "save/export first");
-                let request = self
-                    .draft
-                    .as_ref()
-                    .context("draft unavailable")?
-                    .prepare(self.pr.as_ref().context("no PR")?, ReviewDecision::Comment);
-                let request = request?;
-                self.review_dialog = Some(ReviewDialog {
-                    request,
-                    scroll: 0,
-                    excluded: self
-                        .draft
-                        .as_ref()
-                        .map_or(0, |d| d.comments.iter().filter(|c| !c.staged).count()),
-                });
+                self.open_editor(EditTarget::Review)?;
+                self.editor.as_mut().unwrap().review_focus = ReviewFocus::Preview;
             }
             KeyCode::Char('A') => {
-                ensure!(
-                    !self.diff_pending,
-                    "Wait for the validated diff before previewing a review"
-                );
-                let request = self
-                    .draft
-                    .as_ref()
-                    .context("draft unavailable")?
-                    .prepare(self.pr.as_ref().context("no PR")?, ReviewDecision::Approve)?;
-                self.review_dialog = Some(ReviewDialog {
-                    request,
-                    scroll: 0,
-                    excluded: self
-                        .draft
-                        .as_ref()
-                        .map_or(0, |d| d.comments.iter().filter(|c| !c.staged).count()),
-                });
+                self.open_editor(EditTarget::Review)?;
+                let editor = self.editor.as_mut().unwrap();
+                editor.decision = ReviewDecision::Approve;
+                editor.review_focus = ReviewFocus::Preview;
             }
             KeyCode::Char('x') => self.export()?,
             _ => {}

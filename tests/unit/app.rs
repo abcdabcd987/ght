@@ -494,6 +494,7 @@ fn late_response_cannot_replace_current_page() {
 fn demo_preview_never_emits_a_write() {
     let (_dir, mut app) = loaded();
     app.key(key('A'));
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(app.key(key('y')).is_none());
     assert!(app.status.contains("demo is read-only"));
 }
@@ -505,6 +506,7 @@ fn send_intent_is_durable_before_effect_and_unknown_blocks_retry() {
     app.paste("review");
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.key(key('s'));
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(matches!(app.key(key('y')), Some(Effect::Submit(_))));
     let saved = app.store.load(&app.repo, 42).unwrap().unwrap();
     assert!(matches!(
@@ -561,6 +563,7 @@ fn failed_intent_save_can_retry_after_storage_repair() {
     let (dir, mut app) = loaded();
     app.demo = false;
     app.key(key('A'));
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     let root = app.store.root().to_path_buf();
     let backup = dir.path().join("backup");
     std::fs::rename(&root, &backup).unwrap();
@@ -590,6 +593,7 @@ fn remote_success_local_save_failure_keeps_uncertain_journal() {
     let (dir, mut app) = loaded();
     app.demo = false;
     app.key(key('A'));
+    app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(matches!(app.key(key('y')), Some(Effect::Submit(_))));
     let root = app.store.root().to_path_buf();
     let backup = dir.path().join("backup");

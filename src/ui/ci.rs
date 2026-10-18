@@ -1,6 +1,7 @@
 use super::*;
 use crate::ci::Status;
 use crate::ci::{GroupId, OutputId, Read};
+use crate::document;
 
 #[derive(Default)]
 pub(crate) struct Cache {
@@ -9,8 +10,35 @@ pub(crate) struct Cache {
     theme: usize,
     rows: Vec<Line<'static>>,
     width: usize,
+    prose_width: usize,
+    markdown: bool,
     job: Option<crate::ci::JobKey>,
-    log_rows: Vec<(crate::ci::GroupId, usize)>,
+    pub(crate) log_rows: Vec<(crate::ci::GroupId, usize)>,
+}
+fn top_landmark(rows: &[(GroupId, usize)], top: usize) -> Option<(GroupId, isize)> {
+    let i = rows
+        .partition_point(|(_, row)| *row <= top)
+        .checked_sub(1)?;
+    let (id, row) = rows[i];
+    // A paused boundary denotes the edge reached, not the moving tail.
+    let anchor = if let GroupId::Boundary(output, earlier) = id {
+        let matches = |(key, _): &&(GroupId, usize)| match (output, key) {
+            (OutputId::Job, GroupId::Line(_)) => true,
+            (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => number == *n,
+            _ => false,
+        };
+        if earlier {
+            rows.iter().find(matches)
+        } else {
+            rows.iter().rev().find(matches)
+        }
+        .or_else(|| rows.iter().find(|(key, _)| *key == output.group()))
+        .copied()
+        .unwrap_or((id, row))
+    } else {
+        (id, row)
+    };
+    Some((anchor.0, top as isize - anchor.1 as isize))
 }
 
 pub(super) fn status_color(status: Status, theme: &Theme, background: [u8; 3]) -> Color {
@@ -86,15 +114,18 @@ fn output_lines(
             Style::default().fg(status_color(status, theme, theme.bg)),
         ),
         Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(
-            if open {
-                " · click to fold"
-            } else {
-                " · click / Space to load"
-            },
-            Style::default().fg(rgb(theme.muted)),
-        ),
+        Span::raw(if open {
+            " · click to fold"
+        } else {
+            " · Click to load"
+        }),
     ]));
+    if view.fallback_steps.contains(&output) {
+        lines.push(Line::raw(
+            "  ↳ Output is available in the job log below (all steps).",
+        ));
+        return;
+    }
     if !open {
         return;
     }
@@ -105,89 +136,79 @@ fn output_lines(
         .map(|r| r.read)
         .or(app.ci.next)
         .is_some_and(|r| matches!(r,Read::Output(p) if p.output==output && Some(p.job)==view.job));
-    if let Some(error) = view.output_errors.get(&output) {
-        lines.push(Line::styled(
-            format!("  Unavailable: {error}"),
-            Style::default().fg(rgb(theme.removed)),
-        ));
-        lines.push(Line::raw(if view.output_pages.contains_key(&output) {
-            "  Previous window retained · ,/. choose or retry a window"
-        } else {
-            "  Close/reopen to retry · whole-job paging is separate below"
-        }));
-    }
-    let page = view.output_pages.get(&output);
+    let buffer = view.output_pages.get(&output);
     let legacy = (output == OutputId::Job)
         .then_some(app.ci.log.as_ref())
         .flatten();
-    if pending {
-        lines.push(Line::raw(if page.is_some() {
-            "  Loading next window… retaining previous output"
-        } else {
-            "  Loading output… (bounded download / decode)"
-        }));
-    }
-    let log = page.map(|p| &p.log).or_else(|| legacy.map(|(_, l)| l));
+    let composed = buffer.map(|b| &b.composed);
+    let log = composed
+        .as_ref()
+        .map(|(l, _)| l)
+        .or_else(|| legacy.map(|(_, l)| l));
     let Some(log) = log else {
-        if !pending && !view.output_errors.contains_key(&output) {
+        if let Some(error) = view.output_errors.get(&output) {
+            lines.push(Line::styled(
+                format!("  Output unavailable: {error}"),
+                Style::default().fg(rgb(theme.removed)),
+            ));
+            lines.push(hints(theme, "  `r` retry"));
+        } else if pending {
+            lines.push(Line::raw("  Loading output…"));
+        } else {
             lines.push(Line::raw(if status.active() {
                 "  Status is polled; console output waits for job completion."
             } else if status == Status::Skipped {
                 "  Skipped / neutral step · no output requested."
             } else {
-                "  Output not loaded · close/reopen to request."
+                "  Waiting to load output…"
             }));
         }
+        log_rows.push((
+            GroupId::Boundary(output, false),
+            lines.len().saturating_sub(1),
+        ));
         return;
     };
-    if let Some(page) = page {
-        lines.push(Line::raw(format!(
-            "  {} · decoded byte window {} / {}",
-            page.source, page.start, page.total
-        )));
-        let mut spans = vec![
-            Span::raw("  "),
-            key(theme, ","),
-            Span::raw(" previous · "),
-            key(theme, "."),
-            Span::raw(if page.next.is_some() {
-                " next window"
+    if buffer.is_some_and(|b| b.previous().is_some()) {
+        log_rows.push((GroupId::Boundary(output, true), lines.len()));
+        if let Some(error) = view.output_errors.get(&output)
+            && buffer.and_then(|b| b.previous()) == view.output_failed.get(&output).copied()
+        {
+            lines.push(Line::styled(
+                format!("  Earlier output unavailable: {error}"),
+                Style::default().fg(rgb(theme.removed)),
+            ));
+            lines.push(hints(theme, "  `r` retry · retained output below"));
+        } else {
+            lines.push(Line::raw(if pending {
+                "  Loading adjacent output…"
             } else {
-                " end of loaded output"
-            }),
-        ];
-        if page.log.truncated {
-            spans.push(Span::raw(" · TRUNCATED line/window"));
+                "  ↑ Earlier output loads as you scroll"
+            }));
         }
-        lines.push(Line::from(std::mem::take(&mut spans)));
     }
     if log.truncated {
-        lines.push(Line::raw(
-            "  TRUNCATED · bounded line/window; next window preserves remaining bytes",
-        ));
+        lines.push(Line::raw("  Some oversized lines were shortened."));
     }
     if log.lines.is_empty() {
-        lines.push(Line::raw("  (Empty returned output window)"));
+        lines.push(Line::raw("  (No visible log text)"));
     }
-    let base = page.map_or(0, |p| p.start as usize);
+    let line_id = |i: usize| composed.as_ref().map_or(i, |(_, ids)| ids[i]);
     let overrides = log
         .groups
         .iter()
         .filter_map(|g| {
             view.groups
-                .get(&output.line(base + g.start))
+                .get(&output.line(line_id(g.start)))
                 .map(|open| (g.id, *open))
         })
         .collect();
     let groups: std::collections::BTreeMap<_, _> =
         log.groups.iter().map(|g| (g.start, g)).collect();
     for i in log.visible(&overrides, view.groups_default_open) {
-        let id = output.line(base + i);
+        let id = output.line(line_id(i));
         log_rows.push((id, lines.len()));
-        let mut spans = vec![Span::styled(
-            format!("  {:>6} ", i + 1),
-            Style::default().fg(rgb(theme.muted)),
-        )];
+        let mut spans = vec![Span::raw("  ")];
         if let Some(Some(elapsed)) = log.elapsed.get(i) {
             spans.push(Span::styled(
                 crate::ci::elapsed_label(*elapsed),
@@ -210,29 +231,68 @@ fn output_lines(
                 format!(
                     " {}{}",
                     group.title,
-                    if group.complete {
-                        ""
-                    } else {
-                        " · incomplete in window"
-                    }
+                    if group.complete { "" } else { " · open group" }
                 ),
                 Style::default().add_modifier(Modifier::BOLD),
             ));
+            if buffer.is_some_and(|b| line_id(i) < b.first().start as usize) {
+                spans.push(Span::raw(if open {
+                    if pending {
+                        " · loading earlier body…"
+                    } else {
+                        " · earlier body omitted"
+                    }
+                } else {
+                    " · expand for earlier body"
+                }));
+            }
         } else {
-            spans.push(Span::raw(log.lines[i].clone()));
+            spans.push(Span::raw(log.display_line(i).to_owned()));
         }
         lines.push(Line::from(spans));
     }
+    // Boundary state belongs after the retained content, where it can actually
+    // be seen while reading forward. Buffer exhaustion is not EOF.
+    if let Some(error) = view.output_errors.get(&output) {
+        lines.push(Line::styled(
+            format!("  Read stopped: {error}"),
+            Style::default().fg(rgb(theme.removed)),
+        ));
+        lines.push(hints(theme, "  Retained output is unchanged · `r` retry"));
+    } else if let Some(buffer) = buffer {
+        lines.push(Line::raw(
+            if let Some(reason) = &buffer.stopped {
+                reason.as_str()
+            } else if buffer.next().is_none() {
+                "  End of log"
+            } else if buffer.prefetched.is_some() {
+                "  ↓ More output ready"
+            } else if pending {
+                "  Loading more output…"
+            } else {
+                "  ↓ More output loads as you scroll"
+            }
+            .to_string(),
+        ));
+    }
+    log_rows.push((
+        GroupId::Boundary(output, false),
+        lines.len().saturating_sub(1),
+    ));
 }
 fn lines(
     app: &App,
     theme: &Theme,
+    prose_width: usize,
     group_rows: &mut Vec<(crate::ci::GroupId, usize)>,
     log_rows: &mut Vec<(crate::ci::GroupId, usize)>,
 ) -> Vec<Line<'static>> {
     let state = &app.ci;
     let view = state.view.as_ref().unwrap();
     let mut lines = Vec::new();
+    if let Some(notice) = &view.output_notice {
+        lines.push(Line::raw(notice.clone()));
+    }
     if let Some((_, error)) = &state.error {
         lines.push(Line::styled(
             format!("Unavailable: {error}"),
@@ -261,6 +321,54 @@ fn lines(
             )));
         }
         lines.push(Line::default());
+        if let Some(key) = app.ci_report_key() {
+            lines.push(Line::styled(
+                format!("CHECK REPORT · check {}", key.check),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            let slot = state.reports.get(&key);
+            if let Some(report) = slot.and_then(|s| s.value.as_ref()) {
+                if report.title.is_empty() && report.summary.is_empty() && report.text.is_empty() {
+                    lines.push(Line::raw(
+                        "No Checks output returned. Runtime step summaries are a separate source.",
+                    ));
+                } else {
+                    for body in [&report.title, &report.summary, &report.text]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                    {
+                        lines.extend(document::prose_lines(
+                            body,
+                            prose_width,
+                            app.prefs.markdown,
+                            theme,
+                        ));
+                    }
+                    if report.truncated {
+                        lines.push(Line::raw(
+                            "Check report truncated (16,384 characters per field).",
+                        ));
+                    }
+                }
+            } else if slot.and_then(|s| s.error.as_ref()).is_none() {
+                lines.push(Line::raw("Loading exact job check report…"));
+            }
+            if let Some(error) = slot.and_then(|s| s.error.as_ref()) {
+                lines.push(Line::raw(format!(
+                    "Check report unavailable: {error} · r retry"
+                )));
+            }
+            if slot.and_then(|s| s.value.as_ref()).is_some()
+                && (slot.is_some_and(|s| s.stale)
+                    || state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|r| r.read == Read::Report(key)))
+            {
+                lines.push(Line::raw("Refreshing check report…"));
+            }
+            lines.push(Line::default());
+        }
         lines.push(Line::styled(
             "STEPS · click a [+] row to load · n/N selects · Space toggles",
             Style::default().add_modifier(Modifier::BOLD),
@@ -291,7 +399,7 @@ fn lines(
             theme,
             OutputLabel {
                 output: OutputId::Job,
-                title: "Whole job (paged) · not step-attributed".into(),
+                title: "Job log · all steps".into(),
                 status: job.status,
             },
             &mut lines,
@@ -350,14 +458,14 @@ fn lines(
             for check in summary
                 .checks
                 .iter()
-                .filter(|c| c.run == Some(run.key) && !c.output.is_empty())
+                .filter(|c| matches!(c.id,crate::ci::CheckId::Check(id) if detail.jobs.iter().any(|j|j.check_id==Some(id))) && !c.output.is_empty())
             {
                 lines.push(Line::default());
                 lines.push(Line::styled(
                     format!("CHECK OUTPUT · {}", check.name),
                     Style::default().add_modifier(Modifier::BOLD),
                 ));
-                lines.extend(check.output.lines().map(|s| Line::raw(s.to_string())));
+                lines.extend(document::prose_lines(&check.output,prose_width,app.prefs.markdown,theme));
             }
         }
     } else if let Some(run) = view.run {
@@ -387,7 +495,12 @@ fn lines(
         ));
         lines.push(Line::raw(check.url.clone()));
         lines.push(Line::default());
-        lines.extend(check.output.lines().map(|s| Line::raw(s.to_string())));
+        lines.extend(document::prose_lines(
+            &check.output,
+            prose_width,
+            app.prefs.markdown,
+            theme,
+        ));
     } else {
         lines.push(Line::raw("CI Summary · current loaded head"));
         if let Some(summary) = app.ci_summary() {
@@ -427,6 +540,7 @@ pub(super) fn draw(
     geometry: &mut Geometry,
     theme: &Theme,
 ) {
+    app.ci_sync_tree();
     let title = app.ci.view.as_ref().and_then(|v| v.run).map_or_else(
         || " CI · current-head checks ".into(),
         |key| {
@@ -462,11 +576,11 @@ pub(super) fn draw(
         title
     };
     let truncated = app.ci.log.as_ref().is_some_and(|(_, l)| l.truncated)
-        || app
-            .ci
-            .view
-            .as_ref()
-            .is_some_and(|v| v.output_pages.values().any(|p| p.log.truncated));
+        || app.ci.view.as_ref().is_some_and(|v| {
+            v.output_pages
+                .values()
+                .any(|b| b.pages.iter().any(|p| p.log.truncated))
+        });
     let mut title = Line::raw(if truncated {
         format!(" TRUNCATED · {title}")
     } else {
@@ -493,9 +607,9 @@ pub(super) fn draw(
     let pending = app.ci.pending.as_ref().map(|r| r.read);
     let tree = block(
         if matches!(pending, Some(Read::Detail(_))) {
-            " Jobs · loading… "
+            " Runs / jobs · loading… "
         } else {
-            " Jobs "
+            " Runs / jobs "
         },
         tree_focus,
         theme,
@@ -503,43 +617,41 @@ pub(super) fn draw(
     let tree_area = tree.inner(columns[0]);
     frame.render_widget(tree, columns[0]);
     geometry.ci_tree = tree_area;
-    let detail = app
-        .ci
-        .detail
-        .as_ref()
-        .filter(|d| Some(d.run.key) == app.ci.view.as_ref().unwrap().run);
-    let jobs = detail.map_or(&[][..], |d| &d.jobs);
-    let selected = app
-        .ci
-        .view
-        .as_ref()
-        .unwrap()
-        .job
-        .and_then(|key| jobs.iter().position(|j| j.key == key))
-        .map_or(0, |i| i + 1);
+    let selected = app.ci.tree.selected;
+    let rows = &app.ci.tree.rows;
     let view = app.ci.view.as_mut().unwrap();
     view.tree_scroll
-        .resize(tree_area.height as usize, jobs.len() + 1);
-    for i in
-        view.tree_scroll.top..(view.tree_scroll.top + tree_area.height as usize).min(jobs.len() + 1)
+        .resize(tree_area.height as usize, rows.len());
+    geometry.ci_revision = app.ci.revision;
+    geometry.ci_tree_start = view.tree_scroll.top;
+    for (i, item) in rows
+        .iter()
+        .enumerate()
+        .skip(view.tree_scroll.top)
+        .take(tree_area.height as usize)
     {
         let y = tree_area.y + (i - view.tree_scroll.top) as u16;
-        let background = if i == selected {
+        let hovered = item.target.is_some()
+            && app
+                .pointer
+                .is_some_and(|(x, py)| py == y && x >= tree_area.x && x < tree_area.right());
+        let background = if item.target == Some(selected) || hovered {
             theme.active_panel()
         } else {
             theme.bg
         };
-        let line = if i == 0 {
-            Line::raw("Summary")
-        } else {
-            Line::from(vec![
-                Span::styled(
-                    format!("{} ", jobs[i - 1].status.label()),
-                    Style::default().fg(status_color(jobs[i - 1].status, theme, background)),
-                ),
-                Span::raw(jobs[i - 1].name.clone()),
-            ])
-        };
+        let mut line = Line::raw(format!(
+            "{}{} ",
+            "  ".repeat(item.depth),
+            item.open.map_or(" ", |open| if open { "−" } else { "+" })
+        ));
+        if let Some(status) = item.status {
+            line.spans.push(Span::styled(
+                format!("{} ", status.label().split(' ').next().unwrap_or("?")),
+                Style::default().fg(status_color(status, theme, background)),
+            ));
+        }
+        line.spans.push(Span::raw(item.label.clone()));
         let style = Style::default().fg(rgb(theme.fg)).bg(rgb(background));
         frame.render_widget(
             Paragraph::new(viewport::window(&line, 0, tree_area.width as usize, style))
@@ -548,9 +660,11 @@ pub(super) fn draw(
         );
     }
     let name = if let Some(key) = view.job {
-        let name = jobs
-            .iter()
-            .find(|j| j.key == key)
+        let name = app
+            .ci
+            .detail
+            .as_ref()
+            .and_then(|d| d.jobs.iter().find(|j| j.key == key))
             .map_or("Job", |j| j.name.as_str());
         format!(
             " {} · {name} ",
@@ -560,7 +674,7 @@ pub(super) fn draw(
         " Summary ".into()
     };
     let content = block(name, !tree_focus, theme).title_bottom(if view.job.is_some() {
-        hints(theme, "`n/N` group · `Space` toggle · `,/.` output")
+        hints(theme, "`n/N` group · `Space` toggle")
     } else {
         Line::default()
     });
@@ -570,6 +684,8 @@ pub(super) fn draw(
     if app.ci_cache.context != app.ci.context
         || app.ci_cache.revision != app.ci.revision
         || app.ci_cache.theme != app.theme_index
+        || app.ci_cache.prose_width != content_area.width as usize
+        || app.ci_cache.markdown != app.prefs.markdown
         || app.ci_cache.rows.is_empty()
     {
         let view = app.ci.view.as_ref().unwrap();
@@ -577,23 +693,51 @@ pub(super) fn draw(
             && app.ci_cache.context == app.ci.context
             && app.ci_cache.job == view.job
         {
-            app.ci_cache
-                .log_rows
-                .binary_search_by_key(&view.scroll.top, |(_, row)| *row)
-                .ok()
-                .map(|i| app.ci_cache.log_rows[i].0)
+            top_landmark(&app.ci_cache.log_rows, view.scroll.top)
         } else {
-            None
+            view.top_landmark.filter(|_| !view.follow)
         };
         let mut groups = Vec::new();
         let mut log_rows = Vec::new();
-        let rows = lines(app, theme, &mut groups, &mut log_rows);
+        let rows = lines(
+            app,
+            theme,
+            content_area.width as usize,
+            &mut groups,
+            &mut log_rows,
+        );
         let width = rows.iter().map(Line::width).max().unwrap_or(0);
         let view = app.ci.view.as_mut().unwrap();
-        if let Some(id) = landmark
+        view.output_ranges.clear();
+        let outputs = log_rows
+            .iter()
+            .filter_map(|(id, _)| {
+                if let GroupId::Boundary(output, _) = id {
+                    Some(*output)
+                } else {
+                    None
+                }
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for output in &outputs {
+            let body = log_rows
+                .iter()
+                .filter(|(id, _)| match (output, id) {
+                    (OutputId::Job, GroupId::Line(_)) => true,
+                    (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => number == n,
+                    (o, GroupId::Boundary(b, _)) => o == b,
+                    _ => false,
+                })
+                .map(|(_, row)| *row)
+                .collect::<Vec<_>>();
+            if let (Some(first), Some(last)) = (body.first(), body.last()) {
+                view.output_ranges.insert(*output, (*first, *last + 1));
+            }
+        }
+        if let Some((id, offset)) = landmark
             && let Some((_, row)) = log_rows.iter().find(|(key, _)| *key == id)
         {
-            view.scroll.top = *row;
+            view.scroll.top = row.saturating_add_signed(offset);
         }
         view.group_rows = groups;
         if let Some(id) = view.reveal_output.take()
@@ -607,6 +751,8 @@ pub(super) fn draw(
             theme: app.theme_index,
             rows,
             width,
+            prose_width: content_area.width as usize,
+            markdown: app.prefs.markdown,
             job: view.job,
             log_rows,
         };
@@ -625,6 +771,7 @@ pub(super) fn draw(
                     .find(|(id, _)| match (output, id) {
                         (OutputId::Job, GroupId::Line(_)) => true,
                         (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => number == *n,
+                        (o, GroupId::Boundary(b, false)) => o == *b,
                         _ => false,
                     })
         {
@@ -638,6 +785,16 @@ pub(super) fn draw(
         .width
         .saturating_sub(content_area.width.saturating_sub(2) as usize);
     view.horizontal = view.horizontal.min(view.horizontal_limit);
+    view.visible_lines = app
+        .ci_cache
+        .log_rows
+        .iter()
+        .filter(|(_, row)| view.scroll.contains(*row))
+        .map(|(id, _)| *id)
+        .collect();
+    view.top_landmark =
+        top_landmark(&app.ci_cache.log_rows, view.scroll.top).filter(|_| !view.follow);
+    geometry.ci_content_start = view.scroll.top;
     for (i, line) in rows
         .iter()
         .skip(view.scroll.top)
@@ -673,136 +830,56 @@ pub(super) fn draw(
             ),
         );
     }
-    draw_picker(frame, app, area, geometry, theme);
-}
-fn draw_picker(
-    frame: &mut Frame,
-    app: &mut App,
-    area: Rect,
-    geometry: &mut Geometry,
-    theme: &Theme,
-) {
-    if !app.ci.view.as_ref().is_some_and(|v| v.run_picker.is_some()) {
-        return;
-    }
-    let runs = app.ci_summary().map(|s| s.runs.clone()).unwrap_or_default();
-    let loaded = app.ci_summary().is_some_and(|s| s.loaded);
-    let head = app
-        .ci_context()
-        .map(|c| c.head.chars().take(12).collect::<String>())
-        .unwrap_or_default();
-    let rect = area;
-    frame.render_widget(Clear, rect);
-    let picker = block(
-        format!(" Runs for loaded head {head} · all workflows "),
-        true,
-        theme,
-    )
-    .title_bottom(hints(theme, "`↑↓` choose · `Enter` select · `Esc` cancel"));
-    let inner = picker.inner(rect);
-    frame.render_widget(picker, rect);
-    let mut rows = if inner.height > 4 {
-        vec![Line::raw(
-            "Same commit · all workflows/events, not PR run history.",
-        )]
-    } else {
-        vec![]
-    };
-    if !loaded {
-        rows.push(Line::raw("Loading run list…"));
-    }
-    if loaded && runs.is_empty() {
-        rows.push(Line::raw("No runs in the available current-head results."));
-    }
-    let state = app.ci.view.as_mut().unwrap().run_picker.as_mut().unwrap();
-    state.scroll.resize(
-        inner.height.saturating_sub(rows.len() as u16) as usize,
-        runs.len(),
-    );
-    if state.reveal {
-        if let Some(i) = runs.iter().position(|r| Some(r.key.id) == state.selected) {
-            state.scroll.reveal(i, runs.len());
+    if let Some((x, y)) = app.pointer
+        && content_area.contains((x, y).into())
+    {
+        let row = app.ci.view.as_ref().unwrap().scroll.top + (y - content_area.y) as usize;
+        if app
+            .ci
+            .view
+            .as_ref()
+            .unwrap()
+            .group_rows
+            .iter()
+            .any(|(_, r)| *r == row)
+        {
+            pointer::highlight(
+                frame,
+                app,
+                Rect::new(content_area.x, y, content_area.width, 1),
+                true,
+            );
         }
-        state.reveal = false;
     }
-    geometry.ci_picker = Rect::new(
-        inner.x,
-        inner.y + rows.len() as u16,
-        inner.width,
-        state.scroll.height as u16,
-    );
-    for run in runs.iter().skip(state.scroll.top).take(state.scroll.height) {
-        let mut row = status_line(
-            run.status,
-            format!(
-                "#{} · run {} · {} · {} attempts",
-                run.number, run.key.id, run.name, run.key.attempt
-            ),
-            theme,
-        );
-        if Some(run.key.id) == state.selected {
-            row = row.style(Style::default().bg(rgb(theme.active_panel())));
-        }
-        rows.push(row);
-    }
-    frame.render_widget(
-        Paragraph::new(rows).style(Style::default().fg(rgb(theme.fg)).bg(rgb(theme.bg))),
-        inner,
-    );
 }
 pub(super) fn mouse(app: &mut App, geometry: Geometry, mouse: crossterm::event::MouseEvent) {
     use crossterm::event::{MouseButton, MouseEventKind};
-    if app.input_suspended {
+    if app.input_suspended || geometry.ci_revision != app.ci.revision {
         return;
     }
     let point = (mouse.column, mouse.row).into();
-    if app.ci.view.as_ref().is_some_and(|v| v.run_picker.is_some()) {
-        if geometry.ci_picker.contains(point)
-            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-        {
-            let top = app
-                .ci
-                .view
-                .as_ref()
-                .unwrap()
-                .run_picker
-                .as_ref()
-                .unwrap()
-                .scroll
-                .top;
-            let i = top + (mouse.row - geometry.ci_picker.y) as usize;
-            let selected = app
-                .ci_summary()
-                .and_then(|s| s.runs.get(i))
-                .map(|r| r.key.id);
-            app.ci
-                .view
-                .as_mut()
-                .unwrap()
-                .run_picker
-                .as_mut()
-                .unwrap()
-                .selected = selected;
-        }
-        return;
-    }
     if geometry.ci_tree.contains(point) {
+        if geometry.ci_tree_start != app.ci.view.as_ref().unwrap().tree_scroll.top {
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let top = app.ci.view.as_ref().unwrap().tree_scroll.top;
                 let i = top + (mouse.row - geometry.ci_tree.y) as usize;
-                let detail = app.ci.detail.as_ref();
-                if i <= detail.map_or(0, |d| d.jobs.len()) {
-                    let job = i
-                        .checked_sub(1)
-                        .and_then(|i| detail?.jobs.get(i))
-                        .map(|j| j.key);
-                    app.ci.select_job(job);
-                    app.ci.view.as_mut().unwrap().tree_focus = true;
+                if let Some(row) = app.ci.tree.rows.get(i)
+                    && let Some(target) = row.target
+                {
+                    let toggle = row.open.is_some()
+                        && mouse.column == geometry.ci_tree.x + 2 * row.depth as u16;
+                    if toggle {
+                        app.ci_tree_toggle(target);
+                    } else {
+                        app.ci_tree_activate(target);
+                    }
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let len = app.ci.detail.as_ref().map_or(1, |d| d.jobs.len() + 1);
+                let len = app.ci.tree.rows.len();
                 app.ci.view.as_mut().unwrap().tree_scroll.scroll(
                     if mouse.kind == MouseEventKind::ScrollDown {
                         3
@@ -820,7 +897,13 @@ pub(super) fn mouse(app: &mut App, geometry: Geometry, mouse: crossterm::event::
             MouseEventKind::ScrollDown => app.ci.scroll(3),
             MouseEventKind::Down(MouseButton::Left) => {
                 let view = app.ci.view.as_mut().unwrap();
+                if geometry.ci_content_start != view.scroll.top {
+                    return;
+                }
                 view.tree_focus = false;
+                view.read_direction = 0;
+                view.follow = false;
+                view.requested_reveal = None;
                 let row = view.scroll.top + (mouse.row - geometry.ci_content.y) as usize;
                 if let Some((group, _)) = view.group_rows.iter().find(|(_, y)| *y == row) {
                     let group = *group;
@@ -830,9 +913,10 @@ pub(super) fn mouse(app: &mut App, geometry: Geometry, mouse: crossterm::event::
                     view.selected_group = Some(match *id {
                         GroupId::Line(_) => GroupId::Output,
                         GroupId::StepLine(n, _) => GroupId::Step(n),
+                        GroupId::Boundary(output, _) => output.group(),
                         id => id,
                     });
-                    view.page_reveal_pending = false;
+                    view.requested_reveal = None;
                     view.follow = false;
                 }
             }

@@ -214,6 +214,24 @@ fn prose(rows: &mut Vec<DocRow>, text: &str, width: usize) {
         rows.extend(wrap_line(Line::raw(line.to_string()), width));
     }
 }
+/// Shared safe prose projection. Remote Markdown never fetches or executes
+/// content; callers retain their own identity and viewport landmarks.
+pub(crate) fn prose_lines(
+    text: &str,
+    width: usize,
+    rich: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    if rich {
+        markdown(&mut rows, text, width, theme)
+    } else {
+        prose(&mut rows, text, width)
+    }
+    rows.into_iter()
+        .map(|r| r.rich.unwrap_or_else(|| Line::raw(r.text)))
+        .collect()
+}
 // Tables have a bounded readability budget independent of the 88-cell prose
 // measure. The viewport clips/scrolls these complete rows, never rewraps them.
 const TABLE_WIDTH: usize = 128;

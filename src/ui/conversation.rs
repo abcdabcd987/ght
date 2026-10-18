@@ -1,6 +1,83 @@
 use super::*;
 use crate::conversation::Action;
 
+pub(super) fn draw_editor(
+    frame: &mut Frame,
+    app: &mut App,
+    geometry: &mut Geometry,
+    theme: &Theme,
+) {
+    let area = geometry.conversation;
+    let detached = app.reply_position().is_none_or(|(_, _, detached)| detached);
+    let state = &mut app.conversation;
+    let Some(editor) = &mut state.editor else {
+        return;
+    };
+    let target = state
+        .book
+        .as_ref()
+        .and_then(|b| b.drafts.iter().find(|d| d.id == editor.id))
+        .map_or_else(|| "Reply target unavailable".into(), |d| d.target.label());
+    let title = format!(
+        " {}{} · {} ",
+        if detached {
+            "DETACHED · original context unavailable · "
+        } else {
+            ""
+        },
+        target,
+        if state.unsaved {
+            "UNSAVED"
+        } else {
+            "saved locally"
+        }
+    );
+    let controls = if state.unsaved {
+        if area.width >= 44 {
+            "`Ctrl+x` export · `Ctrl+r` reload"
+        } else {
+            "`^X` export · `^R` reload"
+        }
+    } else if area.width >= 48 {
+        "`Esc` save · `Ctrl+s` preview"
+    } else {
+        "`Esc` save · `^S` preview"
+    };
+    let panel = overlays::block(
+        viewport::window(
+            &Line::raw(title),
+            0,
+            area.width.saturating_sub(2) as usize,
+            Style::default().fg(rgb(theme.accent)),
+        ),
+        theme,
+    )
+    .title_bottom(hints(theme, controls));
+    editor.text.set_block(panel);
+    editor
+        .text
+        .set_style(Style::default().fg(rgb(theme.fg)).bg(rgb(theme.panel)));
+    editor
+        .text
+        .set_cursor_line_style(Style::default().bg(rgb(theme.active_panel())));
+    // This is reserved document space, never an overlay/dimmed surface.
+    frame.render_widget(&editor.text, area);
+    pointer::shortcuts(
+        frame,
+        app,
+        geometry,
+        &hints(theme, controls),
+        Rect::new(
+            area.x + 1,
+            area.bottom().saturating_sub(1),
+            area.width.saturating_sub(2),
+            1,
+        ),
+        0,
+        None,
+    );
+}
+
 pub(super) fn draw(frame: &mut Frame, app: &mut App, bounds: Rect, theme: &Theme) -> Rect {
     let style = Style::default().fg(rgb(theme.fg)).bg(rgb(theme.panel));
     let max_area = overlays::area(bounds, 88, 24);
@@ -8,9 +85,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, bounds: Rect, theme: &Theme
     let area = overlays::area(
         bounds,
         88,
-        if app.conversation.editor.is_some() {
-            14
-        } else if app.conversation.dialog.is_some() {
+        if app.conversation.dialog.is_some() {
             lines.len().saturating_add(2).min(24) as u16
         } else {
             24
@@ -18,9 +93,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, bounds: Rect, theme: &Theme
     );
     overlays::surface(frame, bounds, area, theme, true);
     let state = &mut app.conversation;
-    let title = if state.editor.is_some() {
-        " Reply draft · independent of staged review "
-    } else if state.dialog.is_some() {
+    let title = if state.dialog.is_some() {
         " Confirm conversation action "
     } else {
         " Saved replies · independent of staged review "
@@ -31,8 +104,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, bounds: Rect, theme: &Theme
         "Awaiting outcome · no automatic retry"
     } else if state.uncertain() {
         "Inspect GitHub · `Ctrl+x` export journal · `Esc` back"
-    } else if state.editor.is_some() {
-        "`Esc` save · `Ctrl+s` preview · `Ctrl+x` export"
     } else if state.dialog.is_some() {
         "`y` confirm · `↑↓` scroll · `Esc` cancel"
     } else {
@@ -42,27 +113,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, bounds: Rect, theme: &Theme
     let inner = panel.inner(area);
     frame.render_widget(panel, area);
     let width = inner.width.saturating_sub(2).max(1) as usize;
-    if let Some(editor) = &mut state.editor {
-        let label = state
-            .book
-            .as_ref()
-            .and_then(|b| b.drafts.iter().find(|d| d.id == editor.id))
-            .map_or_else(|| "Reply unavailable".into(), |d| d.target.label());
-        frame.render_widget(
-            Paragraph::new(safe_text(&label)).style(style),
-            Rect::new(inner.x, inner.y, inner.width, 1),
-        );
-        editor.text.set_style(style);
-        frame.render_widget(
-            &editor.text,
-            Rect::new(
-                inner.x,
-                inner.y + 1,
-                inner.width,
-                inner.height.saturating_sub(1),
-            ),
-        );
-    } else if state.dialog.is_some() {
+    if state.dialog.is_some() {
         state.scroll = state
             .scroll
             .min(lines.len().saturating_sub(inner.height as usize));

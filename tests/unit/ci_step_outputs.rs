@@ -55,6 +55,9 @@ impl Api for &FilesApi {
         ensure!(endpoint == "repos/example/demo/actions/jobs/501/logs");
         let mut file = self.raw.reopen()?;
         let total = file.metadata()?.len();
+        if start >= total {
+            return Err(crate::github::ci_logs::RangeUnsatisfiable.into());
+        }
         file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
         file.take(length as u64).read_to_end(&mut bytes)?;
@@ -82,6 +85,60 @@ fn output(output: OutputId, start: u64) -> OutputRequest {
         },
         output,
         start,
+        expected: None,
+        end: None,
+    }
+}
+#[test]
+fn cold_replay_reaches_aligned_cursor_and_reproves_empty_eof_through_control_suffix() {
+    for terminal in [false, true] {
+        let api = FilesApi {
+            metadata: CiApi::default(),
+            archive: tempfile::NamedTempFile::new().unwrap(),
+            raw: tempfile::NamedTempFile::new().unwrap(),
+            changed: Default::default(),
+        };
+        let start = 3 * 1024 * 1024;
+        let mut write = api.raw.reopen().unwrap();
+        write
+            .write_all("visible\n".repeat(start / 8).as_bytes())
+            .unwrap();
+        if terminal {
+            write.write_all(b"\x1b]52;c;").unwrap();
+            write.write_all(&vec![b'x'; PAGE_BYTES]).unwrap();
+            write.write_all(b"\x07").unwrap();
+        } else {
+            write.write_all(b"AFTER ALIGNED CURSOR\n").unwrap();
+        }
+        let remote = GitHub::with_api("example/demo".parse().unwrap(), &api);
+        let cancel = AtomicBool::new(false);
+        let first = remote
+            .ci_output(
+                output(OutputId::Job, 0),
+                HEAD,
+                &mut Store::default(),
+                &cancel,
+            )
+            .unwrap();
+        let request = OutputRequest {
+            start: start as u64,
+            expected: Some(first.token),
+            end: terminal.then_some(start as u64),
+            ..output(OutputId::Job, 0)
+        };
+        for _ in 0..2 {
+            let restored = remote
+                .ci_output(request, HEAD, &mut Store::default(), &cancel)
+                .unwrap();
+            assert_eq!(restored.start, start as u64);
+            assert_eq!(restored.token, first.token);
+            assert!(restored.next.is_none());
+            if terminal {
+                assert!(restored.log.lines.is_empty());
+            } else {
+                assert_eq!(restored.log.lines, ["AFTER ALIGNED CURSOR"]);
+            }
+        }
     }
 }
 #[test]
@@ -126,26 +183,65 @@ fn ci_real_archive_large_member_and_plaintext_windows_are_bounded_and_versioned(
         .unwrap();
     assert!(one.total <= PAGE_BYTES as u64 + PAGE_BYTES as u64);
     api.changed.set(true);
-    assert!(
-        remote
-            .ci_output(
-                output(OutputId::Job, one.next.unwrap()),
-                HEAD,
-                &mut store,
-                &cancel
-            )
-            .is_err()
-    );
-    api.changed.set(false);
+    let restarted = remote
+        .ci_output(
+            OutputRequest {
+                expected: Some(one.token),
+                ..output(OutputId::Job, one.next.unwrap())
+            },
+            HEAD,
+            &mut store,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(restarted.start, 0);
+    assert_ne!(restarted.token, one.token);
     let two = remote
         .ci_output(
-            output(OutputId::Job, one.next.unwrap()),
+            OutputRequest {
+                expected: Some(restarted.token),
+                ..output(OutputId::Job, restarted.next.unwrap())
+            },
             HEAD,
             &mut store,
             &cancel,
         )
         .unwrap();
     assert!(two.start > 0 && two.log.lines[0].contains("sample"));
+    assert_eq!(two.token, restarted.token);
+    api.changed.set(false);
+    let old_again = remote
+        .ci_output(
+            OutputRequest {
+                expected: Some(two.token),
+                ..output(OutputId::Job, two.next.unwrap())
+            },
+            HEAD,
+            &mut store,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(old_again.start, 0);
+    assert_eq!(old_again.token, one.token);
+    api.raw
+        .reopen()
+        .unwrap()
+        .set_len((PAGE_BYTES / 2) as u64)
+        .unwrap();
+    let shorter = remote
+        .ci_output(
+            OutputRequest {
+                expected: Some(old_again.token),
+                ..output(OutputId::Job, old_again.next.unwrap())
+            },
+            HEAD,
+            &mut store,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(shorter.start, 0);
+    assert!(shorter.next.is_none());
+    assert_ne!(shorter.token, old_again.token);
     let mut a = api.metadata.job();
     a["name"] = json!("a:b");
     let mut b = a.clone();
@@ -153,14 +249,17 @@ fn ci_real_archive_large_member_and_plaintext_windows_are_bounded_and_versioned(
     b["name"] = json!("a_b");
     api.metadata.jobs = Some(vec![a, b]);
     let remote = GitHub::with_api("example/demo".parse().unwrap(), &api);
-    assert!(
-        remote
-            .ci_output(output(step, 0), HEAD, &mut Store::default(), &cancel)
-            .is_err()
+    let ambiguous = remote
+        .ci_output(output(step, 0), HEAD, &mut Store::default(), &cancel)
+        .unwrap();
+    assert_eq!(
+        ambiguous.output,
+        OutputId::Job,
+        "ambiguous archive naming cannot grant step attribution"
     );
 }
 #[test]
-fn ci_missing_archive_step_can_be_retried_without_wrong_whole_job_attribution() {
+fn ci_missing_archive_step_automatically_falls_back_with_actual_scope() {
     let mut api = FilesApi::new();
     api.archive_with("job/system.txt");
     let cancel = AtomicBool::new(false);
@@ -172,16 +271,19 @@ fn ci_missing_archive_step_can_be_retried_without_wrong_whole_job_attribution() 
         },
         0,
     );
-    assert!(
-        GitHub::with_api("example/demo".parse().unwrap(), &api)
-            .ci_output(target, HEAD, &mut store, &cancel)
-            .is_err()
-    );
+    let page = GitHub::with_api("example/demo".parse().unwrap(), &api)
+        .ci_output(target, HEAD, &mut store, &cancel)
+        .unwrap();
+    assert_eq!(page.output, OutputId::Job);
+    assert!(page.next.is_some());
     api.archive_with("job/4_tests.txt");
-    assert!(
-        GitHub::with_api("example/demo".parse().unwrap(), &api)
-            .ci_output(target, HEAD, &mut store, &cancel)
-            .is_ok()
+    let stable = GitHub::with_api("example/demo".parse().unwrap(), &api)
+        .ci_output(target, HEAD, &mut store, &cancel)
+        .unwrap();
+    assert_eq!(stable.output, OutputId::Job);
+    assert_eq!(
+        stable.token, page.token,
+        "a later source must not replace a shared stream"
     );
 }
 #[test]
@@ -190,6 +292,7 @@ fn ci_step_headers_load_lazily_and_collapsing_rejects_late_delivery() {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    settle(&mut app); // Only the small exact check report, not console output.
     assert!(app.ci_next().is_none());
     let (text, g) = frame(&mut app, 120, 36);
     assert!(text.contains("Set up job") && text.contains("Checkout") && text.contains("click"));
@@ -224,11 +327,11 @@ fn ci_step_headers_load_lazily_and_collapsing_rejects_late_delivery() {
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Err("Denied".into()));
     let text = frame(&mut app, 120, 36).0;
-    assert!(text.contains("Unavailable: Denied") && !text.contains("Loading output"));
+    assert!(text.contains("Output unavailable: Denied") && !text.contains("Loading output"));
     assert_eq!(serde_json::to_value(&app.draft).unwrap(), draft);
 }
 #[test]
-fn ci_width_picker_attempts_and_small_geometry_preserve_identity() {
+fn ci_width_tree_attempts_and_small_geometry_preserve_identity() {
     let (_dir, mut app) = fixture();
     app.open_ci(None).unwrap();
     settle(&mut app);
@@ -258,42 +361,36 @@ fn ci_width_picker_attempts_and_small_geometry_preserve_identity() {
     let mut terminal = Terminal::new(TestBackend::new(55, 12)).unwrap();
     let mut g = crate::ui::Geometry::default();
     terminal.draw(|f| g = crate::ui::draw(f, &mut app)).unwrap();
-    let picker_text = (g.ci_picker.y..g.ci_picker.bottom())
-        .flat_map(|y| (g.ci_picker.x..g.ci_picker.right()).map(move |x| (x, y)))
+    let picker_text = (g.ci_tree.y..g.ci_tree.bottom())
+        .flat_map(|y| (g.ci_tree.x..g.ci_tree.right()).map(move |x| (x, y)))
         .map(|p| terminal.backend().buffer()[p].symbol())
         .collect::<String>();
-    assert!(g.ci_picker.height >= 1 && picker_text.contains("139"));
-    let before_top = app
-        .ci
-        .view
-        .as_ref()
-        .unwrap()
-        .run_picker
-        .as_ref()
-        .unwrap()
-        .scroll
-        .top;
-    let top_id = app.ci_summary().unwrap().runs[before_top].key.id;
+    assert!(g.ci_tree.height >= 1 && picker_text.contains("139"));
+    assert!(
+        g.ci_content.width > 0,
+        "the tree never replaces the reading pane"
+    );
+    let before_top = app.ci.view.as_ref().unwrap().tree_scroll.top;
+    let top_id = app.ci.tree.rows[before_top].target;
     let mut reordered = app.ci_summary().unwrap().clone();
     for i in 0..5 {
         reordered.runs.swap(i, 35 + i);
     }
     replace_summary(&mut app, reordered);
     frame(&mut app, 55, 12);
-    let picker = app.ci.view.as_ref().unwrap().run_picker.as_ref().unwrap();
-    assert_eq!(picker.selected, Some(139));
+    assert_eq!(app.ci.tree.selected, TreeTarget::Run(139));
     assert_eq!(
-        app.ci_summary().unwrap().runs[picker.scroll.top].key.id,
+        app.ci.tree.rows[app.ci.view.as_ref().unwrap().tree_scroll.top].target,
         top_id
     );
     let old = app.ci.view.as_ref().unwrap().run;
-    press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Esc);
+    assert!(app.ci.view.is_none());
+    app.open_ci(None).unwrap();
     assert_eq!(app.ci.view.as_ref().unwrap().run, old);
     press(&mut app, KeyCode::Char('w'));
     frame(&mut app, 55, 12);
-    press(&mut app, KeyCode::Up);
-    press(&mut app, KeyCode::Enter);
+    app.ci_tree_activate(TreeTarget::Run(138));
     assert_eq!(app.ci.view.as_ref().unwrap().run.unwrap().id, 138);
 }
 
@@ -339,7 +436,7 @@ fn ci_loading_placeholders_follow_actual_acquisition_and_diff_failure() {
     );
 }
 #[test]
-fn ci_loading_run_picker_stays_open_until_explicit_commit() {
+fn ci_loading_tree_stays_beside_content_and_selects_qualified_first_run() {
     let (_dir, mut app) = fixture();
     app.pr.as_mut().unwrap().ci = None;
     app.open_ci(None).unwrap();
@@ -351,48 +448,87 @@ fn ci_loading_run_picker_stays_open_until_explicit_commit() {
     app.ci_receive(request.clone(), demo::ci_reply(&request));
     frame(&mut app, 55, 12);
     let view = app.ci.view.as_ref().unwrap();
-    assert!(view.run_picker.is_some() && view.run.is_none());
-    assert!(view.run_picker.as_ref().unwrap().selected.is_some());
-    press(&mut app, KeyCode::Enter);
-    assert!(app.ci.view.as_ref().unwrap().run.is_some());
-    assert!(app.ci.view.as_ref().unwrap().run_picker.is_none());
+    assert!(view.tree_focus && view.run.is_some());
+    assert_eq!(app.ci.tree.selected, TreeTarget::Run(100));
+    assert!(
+        app.ci
+            .tree
+            .rows
+            .iter()
+            .any(|r| r.target == Some(TreeTarget::Run(99)))
+    );
 }
 #[test]
-fn ci_page_history_commits_only_after_success_and_repeated_pending_keys_are_inert() {
+fn ci_continuous_output_prefetch_is_bounded_and_backscroll_failure_retains_history() {
     let (_dir, mut app) = fixture();
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Tab);
     open_output(&mut app, OutputId::Job);
     let first = app.ci_next().unwrap();
     let page = |start, next| OutputPage {
-        log: Log::parse(b"first\nsecond\n"),
+        output: OutputId::Job,
+        token: [7; 32],
+        log: Log::parse(
+            (0..60)
+                .map(|i| format!("segment {start} unique line {i}\n"))
+                .collect::<String>()
+                .as_bytes(),
+        ),
         start,
         next,
-        total: 300,
+        total: 5000,
         source: "fixture".into(),
     };
-    app.ci_receive(first, Ok(Reply::Output(page(0, Some(100)))));
-    press(&mut app, KeyCode::Char('.'));
-    let next = app.ci_next().unwrap();
-    press(&mut app, KeyCode::Char('.'));
-    assert!(app.ci.next.is_none());
-    app.ci_receive(next, Ok(Reply::Output(page(100, Some(200)))));
-    press(&mut app, KeyCode::Char(','));
+    app.ci_receive(first, Ok(Reply::Output(page(0, Some(1000)))));
+    frame(&mut app, 120, 12);
+    for start in [1000, 2000, 3000, 4000] {
+        let next = app.ci_next().expect("one adjacent prefetch");
+        assert!(matches!(next.read,Read::Output(o) if o.start==start));
+        assert!(app.ci_next().is_none(), "single in-flight read");
+        app.ci_receive(
+            next,
+            Ok(Reply::Output(page(
+                start,
+                (start < 4000).then_some(start + 1000),
+            ))),
+        );
+        let view = app.ci.view.as_ref().unwrap();
+        assert!(view.output_pages[&OutputId::Job].prefetched.is_some());
+        assert!(view.output_pages[&OutputId::Job].pages.len() <= 3);
+        let (_, tail) = view.output_ranges[&OutputId::Job];
+        let top = view.scroll.top;
+        app.ci
+            .scroll(tail.saturating_sub(2) as isize - top as isize);
+        assert!(app.ci_next().is_none(), "promotion waits for a draw");
+        frame(&mut app, 120, 12);
+    }
+    let view = app.ci.view.as_ref().unwrap();
+    assert_eq!(view.output_pages[&OutputId::Job].before, vec![0, 1000]);
+    let (head, _) = view.output_ranges[&OutputId::Job];
+    let top = view.scroll.top;
+    app.ci.scroll(head as isize - top as isize);
     let prev = app.ci_next().unwrap();
+    assert!(matches!(prev.read,Read::Output(o) if o.start==1000));
     app.ci_receive(prev, Err("temporary failure".into()));
     assert_eq!(
-        app.ci.view.as_ref().unwrap().page_history[&OutputId::Job],
-        vec![0]
+        app.ci.view.as_ref().unwrap().output_pages[&OutputId::Job].before,
+        vec![0, 1000]
     );
-    press(&mut app, KeyCode::Char(','));
-    let prev = app.ci_next().unwrap();
-    app.ci_receive(prev, Ok(Reply::Output(page(0, Some(100)))));
-    assert!(app.ci.view.as_ref().unwrap().page_history[&OutputId::Job].is_empty());
+    press(&mut app, KeyCode::Char('r'));
+    let retry = app.ci_next().unwrap();
+    assert!(matches!(retry.read,Read::Output(o) if o.start==1000));
+    app.ci_receive(retry, Ok(Reply::Output(page(1000, Some(2000)))));
+    assert!(app.ci_next().is_none());
+    frame(&mut app, 120, 12);
+    let buffer = &app.ci.view.as_ref().unwrap().output_pages[&OutputId::Job];
+    assert_eq!(buffer.first().start, 1000);
+    assert_eq!(buffer.before, vec![0]);
 }
 
 #[test]
-fn ci_late_window_keeps_independently_scrolled_step_while_explicit_advance_reveals_start() {
+fn ci_late_prefetch_does_not_replace_or_reveal_independently_scrolled_content() {
     let (_dir, mut app) = fixture();
     app.open_ci(None).unwrap();
     settle(&mut app);
@@ -404,6 +540,8 @@ fn ci_late_window_keeps_independently_scrolled_step_while_explicit_advance_revea
     open_output(&mut app, step);
     let request = app.ci_next().unwrap();
     let page = |start| OutputPage {
+        output: step,
+        token: [3; 32],
         log: Log::parse("line\n".repeat(100).as_bytes()),
         start,
         next: Some(start + 1000),
@@ -412,7 +550,6 @@ fn ci_late_window_keeps_independently_scrolled_step_while_explicit_advance_revea
     };
     app.ci_receive(request, Ok(Reply::Output(page(0))));
     frame(&mut app, 120, 12);
-    press(&mut app, KeyCode::Char('.'));
     let request = app.ci_next().unwrap();
     let b = app
         .ci
@@ -442,18 +579,13 @@ fn ci_late_window_keeps_independently_scrolled_step_while_explicit_advance_revea
         .unwrap()
         .1;
     assert_eq!(top, b);
-    press(&mut app, KeyCode::Char('.'));
-    let request = app.ci_next().unwrap();
-    app.ci_receive(request, Ok(Reply::Output(page(2000))));
-    frame(&mut app, 120, 12);
-    let view = app.ci.view.as_ref().unwrap();
+    // A prefetched segment is not automatically appended merely because it
+    // arrived; selection and the independently scrolled position are untouched.
     assert_eq!(
-        view.scroll.top,
-        view.group_rows
-            .iter()
-            .find(|(id, _)| *id == GroupId::Step(1))
-            .unwrap()
-            .1
+        app.ci.view.as_ref().unwrap().output_pages[&step]
+            .pages
+            .len(),
+        1
     );
-    assert!(view.scroll.top < top);
+    assert_eq!(app.ci.view.as_ref().unwrap().scroll.top, top);
 }

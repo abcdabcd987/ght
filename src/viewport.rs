@@ -44,6 +44,12 @@ impl Scroll {
     }
 }
 
+/// Leading edge-marker cells and capacity available for unclipped text.
+pub fn window_cells(text_width: usize, offset: usize, width: usize) -> (usize, usize) {
+    let left = usize::from(offset > 0).min(width);
+    let right = usize::from(text_width > offset.saturating_add(width.saturating_sub(left)));
+    (left, width.saturating_sub(left + right))
+}
 pub fn window(line: &Line<'_>, offset: usize, width: usize, edge: Style) -> Line<'static> {
     if width == 0 {
         return Line::default();
@@ -51,9 +57,8 @@ pub fn window(line: &Line<'_>, offset: usize, width: usize, edge: Style) -> Line
     // Tokens can split a combining sequence/ZWJ cluster. Segment the whole line;
     // a cluster uses the style of its first codepoint.
     let text = line.to_string();
-    let left = usize::from(offset > 0);
-    let right = usize::from(text.width() > offset.saturating_add(width.saturating_sub(left)));
-    let capacity = width.saturating_sub(left + right);
+    let (left, capacity) = window_cells(text.width(), offset, width);
+    let right = width.saturating_sub(left + capacity);
     let mut spans = Vec::new();
     if left > 0 {
         spans.push(Span::styled("‹", edge));

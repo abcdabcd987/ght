@@ -2,6 +2,10 @@
 use crate::domain::safe_text;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+mod output;
+mod tree;
+pub use output::OutputBuffer;
+pub use tree::{Tree, TreeTarget};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -63,12 +67,12 @@ pub enum CheckId {
     Legacy(u64),
     Workflow(u64),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RunKey {
     pub id: u64,
     pub attempt: u64,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JobKey {
     pub run: RunKey,
     pub id: u64,
@@ -231,6 +235,26 @@ pub struct Detail {
     pub jobs: Vec<Job>,
     pub warnings: Vec<String>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReportKey {
+    pub job: JobKey,
+    pub check: u64,
+    pub suite: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckReport {
+    pub key: ReportKey,
+    pub title: String,
+    pub summary: String,
+    pub text: String,
+    pub truncated: bool,
+}
+#[derive(Default)]
+pub struct ReportSlot {
+    pub stale: bool,
+    pub value: Option<CheckReport>,
+    pub error: Option<String>,
+}
 pub const LOG_BYTES: usize = 4 * 1024 * 1024;
 pub const LOG_LINES: usize = 30_000;
 pub const LOG_LINE_CHARS: usize = 8_192;
@@ -240,6 +264,7 @@ pub enum GroupId {
     Line(usize),
     Step(u64),
     StepLine(u64, usize),
+    Boundary(OutputId, bool),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OutputId {
@@ -251,9 +276,15 @@ pub struct OutputRequest {
     pub job: JobKey,
     pub output: OutputId,
     pub start: u64,
+    pub expected: Option<[u8; 32]>,
+    /// A previously observed decoded boundary, retained across spool eviction.
+    pub end: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputPage {
+    /// Actual content scope, which can be broader than the requested step.
+    pub output: OutputId,
+    pub token: [u8; 32],
     pub log: Log,
     pub start: u64,
     pub next: Option<u64>,
@@ -276,21 +307,32 @@ pub struct Log {
     pub elapsed: Vec<Option<i64>>,
     pub groups: Vec<LogGroup>,
     pub group_ends: BTreeSet<usize>,
+    /// Fragments of oversized physical lines may not create structural markers.
+    continuations: BTreeSet<usize>,
+    pub(crate) structure_limited: bool,
 }
 impl Log {
     pub fn parse(bytes: &[u8]) -> Self {
-        Self::parse_from(bytes, None, true).0
+        Self::parse_from(bytes, None, true, false).0
     }
     pub fn first_timestamp(bytes: &[u8]) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-        Self::parse_from(bytes, None, true).1
+        Self::parse_from(bytes, None, true, false).1
     }
     pub fn parse_at(bytes: &[u8], origin: Option<chrono::DateTime<chrono::FixedOffset>>) -> Self {
-        Self::parse_from(bytes, origin, false).0
+        Self::parse_from(bytes, origin, false, false).0
+    }
+    pub fn parse_fragment(
+        bytes: &[u8],
+        origin: Option<chrono::DateTime<chrono::FixedOffset>>,
+        continuation: bool,
+    ) -> Self {
+        Self::parse_from(bytes, origin, false, continuation).0
     }
     fn parse_from(
         bytes: &[u8],
         mut origin: Option<chrono::DateTime<chrono::FixedOffset>>,
         discover: bool,
+        continuation: bool,
     ) -> (Self, Option<chrono::DateTime<chrono::FixedOffset>>) {
         // Capture is separately bounded by the process boundary. Bound decoded
         // work before parsing controls; no ZIP extraction or terminal execution.
@@ -323,11 +365,11 @@ impl Log {
             lines.push(line);
         }
         let mut elapsed = Vec::new();
-        let mut groups: Vec<LogGroup> = Vec::new();
-        let mut stack: Vec<usize> = Vec::new();
-        let mut group_ends = BTreeSet::new();
-        let len = lines.len();
         for (i, line) in lines.iter_mut().enumerate() {
+            if i == 0 && continuation {
+                elapsed.push(None);
+                continue;
+            }
             if i == 0
                 && let Some(rest) = line.strip_prefix('\u{feff}')
             {
@@ -347,28 +389,15 @@ impl Log {
                 *line = rest;
                 Some(micros)
             }));
-            if let Some(title) = line
-                .strip_prefix("##[group]")
-                .or_else(|| line.strip_prefix("::group::"))
-            {
-                let index = groups.len();
-                groups.push(LogGroup {
-                    id: GroupId::Line(i),
-                    start: i,
-                    end: len,
-                    title: title.to_string(),
-                    depth: stack.len(),
-                    complete: false,
-                });
-                stack.push(index);
-            } else if matches!(line.as_str(), "##[endgroup]" | "::endgroup::")
-                && let Some(index) = stack.pop()
-            {
-                groups[index].end = i + 1;
-                groups[index].complete = true;
-                group_ends.insert(i);
-            }
         }
+        let identities = (0..lines.len()).collect::<Vec<_>>();
+        let continuations = if continuation {
+            BTreeSet::from([0])
+        } else {
+            BTreeSet::new()
+        };
+        let (groups, group_ends, structure_limited) =
+            Self::structure(&lines, &identities, &continuations);
         (
             Self {
                 lines,
@@ -376,11 +405,149 @@ impl Log {
                 elapsed,
                 groups,
                 group_ends,
+                continuations,
+                structure_limited,
             },
             origin,
         )
     }
+    /// Compose adjacent retained segments before interpreting groups. A marker
+    /// split across HTTP reads is completed by the spool before this boundary.
+    pub fn compose<'a>(pages: impl Iterator<Item = &'a OutputPage>) -> (Self, Vec<usize>) {
+        Self::compose_context(pages, &[])
+    }
+    pub(crate) fn compose_context<'a>(
+        pages: impl Iterator<Item = &'a OutputPage>,
+        context: &[output::ContextLine],
+    ) -> (Self, Vec<usize>) {
+        let mut lines = context
+            .iter()
+            .map(|c| c.text.to_string())
+            .collect::<Vec<_>>();
+        let mut elapsed = context.iter().map(|c| c.elapsed).collect::<Vec<_>>();
+        let mut identities = context.iter().map(|c| c.id).collect::<Vec<_>>();
+        let mut truncated = false;
+        let mut continuations = BTreeSet::new();
+        for page in pages {
+            continuations.extend(page.log.continuations.iter().map(|i| lines.len() + i));
+            identities.extend((0..page.log.lines.len()).map(|i| page.start as usize + i));
+            lines.extend(page.log.lines.iter().cloned());
+            elapsed.extend(page.log.elapsed.iter().copied());
+            truncated |= page.log.truncated;
+        }
+        let (groups, group_ends, structure_limited) =
+            Self::structure(&lines, &identities, &continuations);
+        (
+            Self {
+                lines,
+                elapsed,
+                truncated,
+                groups,
+                group_ends,
+                continuations,
+                structure_limited,
+            },
+            identities,
+        )
+    }
+    fn structure(
+        lines: &[String],
+        identities: &[usize],
+        continuations: &BTreeSet<usize>,
+    ) -> (Vec<LogGroup>, BTreeSet<usize>, bool) {
+        let mut groups: Vec<LogGroup> = Vec::new();
+        let mut stack: Vec<(Option<usize>, Option<String>)> = Vec::new();
+        let mut active = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        let mut ends = BTreeSet::new();
+        let mut limited = false;
+        for (i, line) in lines.iter().enumerate() {
+            if continuations.contains(&i) {
+                continue;
+            }
+            let start = line
+                .strip_prefix("##[group]")
+                .or_else(|| line.strip_prefix("::group::"))
+                .map(|title| (title.to_string(), None))
+                .or_else(|| {
+                    action_attributes(line, "start-action").and_then(|attrs| {
+                        let title = attrs.get("display")?;
+                        let id = attrs.get("id")?;
+                        if id.is_empty() || id.len() > 128 {
+                            return None;
+                        }
+                        Some((title.to_string(), Some(id.to_string())))
+                    })
+                });
+            if let Some((title, id)) = start {
+                // Beyond the nesting budget, preserve the remaining literal
+                // content rather than guess which later closing marker owns it.
+                if stack.len() == 256 {
+                    limited = true;
+                    break;
+                }
+                if let Some(id) = &id
+                    && let Some(index) = active.get(id)
+                {
+                    ambiguous.insert(*index);
+                    // A checkpoint of valid headings cannot represent this
+                    // duplicate-ID barrier. Do not discard its literal history.
+                    limited = true;
+                    stack.push((None, Some(id.clone())));
+                    continue;
+                }
+                let index = groups.len();
+                groups.push(LogGroup {
+                    id: GroupId::Line(identities[i]),
+                    start: i,
+                    end: lines.len(),
+                    title,
+                    depth: stack.len(),
+                    complete: false,
+                });
+                if let Some(id) = &id {
+                    active.insert(id.clone(), index);
+                }
+                stack.push((Some(index), id));
+                continue;
+            }
+            let end = if matches!(line.as_str(), "##[endgroup]" | "::endgroup::") {
+                Some(None)
+            } else {
+                action_attributes(line, "end-action")
+                    .and_then(|a| a.get("id").map(|id| Some(id.to_string())))
+            };
+            if let Some(end) = end
+                && stack.last().is_some_and(|(_, id)| *id == end)
+            {
+                let (index, id) = stack.pop().unwrap();
+                if let Some(index) = index {
+                    if let Some(id) = id {
+                        active.remove(&id);
+                    }
+                    if !ambiguous.contains(&index) {
+                        groups[index].end = i + 1;
+                        groups[index].complete = true;
+                        ends.insert(i);
+                    }
+                }
+            }
+        }
+        groups = groups
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, g)| (!ambiguous.contains(&i)).then_some(g))
+            .collect();
+        (groups, ends, limited)
+    }
     /// Raw line identities survive folds. Only matched end markers disappear.
+    pub fn display_line(&self, index: usize) -> &str {
+        if self.continuations.contains(&index) {
+            &self.lines[index]
+        } else {
+            log_text(&self.lines[index])
+        }
+    }
     pub fn visible(&self, overrides: &BTreeMap<GroupId, bool>, default_open: bool) -> Vec<usize> {
         let starts: BTreeMap<_, _> = self.groups.iter().map(|g| (g.start, g)).collect();
         let mut rows = Vec::new();
@@ -398,6 +565,30 @@ impl Log {
             }
         }
         rows
+    }
+}
+fn action_attributes<'a>(line: &'a str, marker: &str) -> Option<BTreeMap<&'a str, &'a str>> {
+    let rest = line
+        .strip_prefix("##[")?
+        .strip_prefix(marker)?
+        .strip_prefix(' ')?
+        .strip_suffix(']')?;
+    let mut values = BTreeMap::new();
+    for attribute in rest.split(';') {
+        let (key, value) = attribute.split_once('=')?;
+        if values.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    Some(values)
+}
+pub fn log_text(line: &str) -> &str {
+    if action_attributes(line, "end-action").is_some_and(|v| v.contains_key("id")) {
+        "Unmatched action end"
+    } else if matches!(line, "##[endgroup]" | "::endgroup::") {
+        "Unmatched group end"
+    } else {
+        line
     }
 }
 pub fn elapsed_label(microseconds: i64) -> String {
@@ -431,6 +622,7 @@ pub enum Read {
     Detail(RunKey),
     Log(JobKey),
     Output(OutputRequest),
+    Report(ReportKey),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -440,15 +632,12 @@ pub struct Request {
 }
 pub enum Reply {
     Summary(Summary),
+    SummaryProgress(Summary),
     Detail(Detail),
+    DetailProgress(Detail),
     Log(Log),
     Output(OutputPage),
-}
-#[derive(Default)]
-pub struct RunPicker {
-    pub selected: Option<u64>,
-    pub scroll: crate::viewport::Scroll,
-    pub reveal: bool,
+    Report(CheckReport),
 }
 #[derive(Default)]
 pub struct View {
@@ -467,14 +656,20 @@ pub struct View {
     pub selected_group: Option<GroupId>,
     pub group_rows: Vec<(GroupId, usize)>,
     pub groups_default_open: bool,
-    pub run_picker: Option<RunPicker>,
-    pub output_pages: BTreeMap<OutputId, OutputPage>,
+    pub select_first_run: bool,
+    pub output_pages: BTreeMap<OutputId, OutputBuffer>,
     pub output_errors: BTreeMap<OutputId, String>,
-    pub page_history: BTreeMap<OutputId, Vec<u64>>,
+    pub output_failed: BTreeMap<OutputId, u64>,
+    pub output_ranges: BTreeMap<OutputId, (usize, usize)>,
+    pub visible_lines: BTreeSet<GroupId>,
+    pub fallback_steps: BTreeSet<OutputId>,
+    pub output_notice: Option<String>,
     pub reveal_output: Option<GroupId>,
     pub follow_output: Option<OutputId>,
     pub sidebar_limit: u16,
-    pub page_reveal_pending: bool,
+    pub requested_reveal: Option<OutputId>,
+    pub read_direction: i8,
+    pub top_landmark: Option<(GroupId, isize)>,
 }
 pub struct Standalone {
     pub run: Run,
@@ -484,8 +679,14 @@ pub struct State {
     pub revision: u64,
     pub context: Option<Context>,
     pub view: Option<View>,
+    pub parked: Option<View>,
+    pub prefetch_run: Option<RunKey>,
     pub expanded: bool,
     pub detail: Option<Detail>,
+    pub details: BTreeMap<RunKey, Detail>,
+    pub tree: Tree,
+    pub(crate) readings: BTreeMap<(Option<RunKey>, Option<JobKey>), View>,
+    pub reports: BTreeMap<ReportKey, ReportSlot>,
     pub log: Option<(JobKey, Log)>,
     pub error: Option<(Read, String)>,
     pub next: Option<Read>,
@@ -500,8 +701,14 @@ impl Default for State {
             revision: 0,
             context: None,
             view: None,
+            parked: None,
+            prefetch_run: None,
             expanded: false,
             detail: None,
+            details: BTreeMap::new(),
+            tree: Tree::default(),
+            readings: BTreeMap::new(),
+            reports: BTreeMap::new(),
             log: None,
             error: None,
             next: None,
@@ -513,24 +720,104 @@ impl Default for State {
     }
 }
 impl State {
+    pub fn select_summary(&mut self) {
+        let tree_scroll = self.retain_view();
+        self.retain_detail();
+        self.view = Some(View {
+            tree_focus: true,
+            tree_scroll,
+            ..Default::default()
+        });
+        self.tree.selected = TreeTarget::Summary;
+        self.tree.reveal = true;
+        self.revision += 1;
+        self.log = None;
+        self.error = None;
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|r| r.read == Read::Summary)
+        {
+            self.pending = None;
+        }
+        self.next = None;
+    }
+    pub fn select_run_for_job(&mut self, job: JobKey) {
+        if self.view.as_ref().and_then(|v| v.run) != Some(job.run) {
+            self.select_run(job.run);
+        }
+    }
+    fn retain_view(&mut self) -> crate::viewport::Scroll {
+        let scroll = self
+            .view
+            .as_ref()
+            .map(|v| v.tree_scroll)
+            .unwrap_or_default();
+        if let Some(mut view) = self.view.take() {
+            view.requested_reveal = None;
+            view.read_direction = 0;
+            view.visible_lines.clear();
+            self.readings.insert((view.run, view.job), view);
+            while self.readings.len() > 4 {
+                let key = *self.readings.keys().next().unwrap();
+                self.readings.remove(&key);
+            }
+        }
+        scroll
+    }
+    fn retain_detail(&mut self) {
+        if let Some(detail) = self.detail.take() {
+            self.details.insert(detail.run.key, detail);
+            while self.details.len() > 8 {
+                let key = *self.details.keys().next().unwrap();
+                self.details.remove(&key);
+            }
+        }
+    }
     pub fn select_run(&mut self, run: RunKey) {
         if self.view.as_ref().is_some_and(|v| v.run == Some(run)) {
             return;
         }
+        self.tree.open_runs.insert(run.id);
+        self.tree.open_attempts.insert(run);
+        self.tree.selected = TreeTarget::Attempt(run);
+        self.tree.reveal = true;
         self.revision += 1;
-        self.pending = None;
-        self.view = Some(View {
+        let pending = self
+            .pending
+            .as_ref()
+            .is_some_and(|r| r.read == Read::Detail(run) || r.read == Read::Summary);
+        if !pending {
+            self.pending = None;
+        }
+        let tree_scroll = self.retain_view();
+        self.retain_detail();
+        self.view = Some(self.readings.remove(&(Some(run), None)).unwrap_or(View {
             run: Some(run),
             tree_focus: true,
             follow: true,
             ..Default::default()
-        });
-        self.detail = None;
+        }));
+        self.view.as_mut().unwrap().tree_scroll = tree_scroll;
+        self.detail = self.details.remove(&run);
+        let cached = self.detail.is_some();
         self.log = None;
         self.error = None;
-        self.next = Some(Read::Detail(run));
+        self.next = if cached
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|r| r.read == Read::Detail(run))
+        {
+            None
+        } else {
+            Some(Read::Detail(run))
+        };
     }
     pub fn select_job(&mut self, job: Option<JobKey>) {
+        if let Some(view) = &mut self.view {
+            view.read_direction = 0;
+        }
         if let Some(view) = &mut self.view
             && view.requested_job.take().is_some()
         {
@@ -541,17 +828,20 @@ impl State {
             return;
         }
         self.revision += 1;
-        let Some(view) = &mut self.view else { return };
-        view.job = job;
-        view.scroll = Default::default();
-        view.horizontal = 0;
-        view.follow = true;
-        view.groups.clear();
-        view.output_pages.clear();
-        view.output_errors.clear();
-        view.page_history.clear();
-        view.selected_group = None;
-        view.group_rows.clear();
+        let Some(run) = self.view.as_ref().and_then(|v| v.run) else {
+            return;
+        };
+        let tree_scroll = self.retain_view();
+        let cached = self.readings.remove(&(Some(run), job));
+        let restored = cached.is_some();
+        self.view = Some(cached.unwrap_or(View {
+            run: Some(run),
+            job,
+            tree_focus: true,
+            ..Default::default()
+        }));
+        let view = self.view.as_mut().unwrap();
+        view.tree_scroll = tree_scroll;
         view.groups_default_open = self.detail.as_ref().is_some_and(|d| {
             d.jobs
                 .iter()
@@ -559,21 +849,39 @@ impl State {
         });
         self.log = None;
         self.error = None;
-        self.pending = None;
-        view.follow = false;
-        view.selected_group = self
-            .detail
+        if !self
+            .pending
             .as_ref()
-            .and_then(|d| d.jobs.iter().find(|j| Some(j.key) == job))
-            .and_then(|j| j.steps.first())
-            .map(|s| GroupId::Step(s.number));
+            .is_some_and(|r| matches!(r.read, Read::Summary) || r.read == Read::Detail(run))
+        {
+            self.pending = None;
+        }
+        if !restored {
+            view.follow = false;
+            view.selected_group = self
+                .detail
+                .as_ref()
+                .and_then(|d| d.jobs.iter().find(|j| Some(j.key) == job))
+                .and_then(|j| j.steps.first())
+                .map(|s| GroupId::Step(s.number));
+        }
+        if let Some(job) = job {
+            self.tree.selected = TreeTarget::Job(job);
+        } else {
+            self.tree.selected = TreeTarget::Attempt(run);
+        }
+        self.tree.reveal = true;
         self.next = None; // Metadata is useful without downloading any output.
     }
     pub fn wants(&self, read: Read) -> bool {
         match read {
             Read::Summary => true,
-            Read::Detail(key) => self.view.as_ref().is_some_and(|v| v.run == Some(key)),
+            Read::Detail(key) => {
+                self.view.as_ref().is_some_and(|v| v.run == Some(key))
+                    || (self.view.is_none() && self.prefetch_run == Some(key))
+            }
             Read::Log(key) => self.view.as_ref().is_some_and(|v| v.job == Some(key)),
+            Read::Report(key) => self.view.as_ref().is_some_and(|v| v.job == Some(key.job)),
             Read::Output(request) => self.view.as_ref().is_some_and(|v| {
                 v.job == Some(request.job)
                     && v.groups
@@ -585,13 +893,23 @@ impl State {
     }
     pub fn scroll(&mut self, amount: isize) {
         if let Some(view) = &mut self.view {
-            view.page_reveal_pending = false;
+            view.requested_reveal = None;
             view.follow = false;
+            view.read_direction = amount.signum() as i8;
             view.scroll.scroll(amount, view.len);
         }
     }
     pub fn toggle_group(&mut self, group: GroupId) {
         let Some(view) = &mut self.view else { return };
+        view.read_direction = 0;
+        if view.fallback_steps.iter().any(|o| o.group() == group) {
+            view.groups.insert(GroupId::Output, true);
+            view.selected_group = Some(GroupId::Output);
+            view.reveal_output = Some(GroupId::Output);
+            view.follow = false;
+            self.revision += 1;
+            return;
+        }
         let Some((_, row)) = view.group_rows.iter().find(|(id, _)| *id == group) else {
             return;
         };
@@ -606,6 +924,43 @@ impl State {
         view.follow = false;
         view.scroll.reveal(row, view.len);
         self.revision += 1;
+        if matches!(group, GroupId::Line(_) | GroupId::StepLine(_, _)) {
+            let output = view
+                .output_pages
+                .keys()
+                .find(|output| match (output, group) {
+                    (OutputId::Job, GroupId::Line(_)) => true,
+                    (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => *number == n,
+                    _ => false,
+                })
+                .copied();
+            if let Some(output) = output
+                && let Some(buffer) = view.output_pages.get_mut(&output)
+            {
+                if !open
+                    && let Some(start) = buffer.seek_group(group)
+                    && let Some(job) = view.job
+                {
+                    view.output_errors.remove(&output);
+                    view.output_failed.remove(&output);
+                    view.requested_reveal = Some(output);
+                    self.next = Some(Read::Output(OutputRequest {
+                        job,
+                        output,
+                        start,
+                        expected: Some(buffer.first().token),
+                        end: buffer.end_for(start),
+                    }));
+                    self.pending = None;
+                } else if open && buffer.seek.is_some_and(|(_, id)| id == group) {
+                    buffer.seek = None;
+                    view.requested_reveal = None;
+                    self.pending = None;
+                    self.next = None;
+                }
+            }
+            return;
+        }
         let output = match group {
             GroupId::Output => Some(OutputId::Job),
             GroupId::Step(number) => self
@@ -633,11 +988,15 @@ impl State {
                 });
             if !open && eligible && !view.output_pages.contains_key(&output) {
                 view.output_errors.remove(&output);
+                view.output_failed.remove(&output);
+                view.requested_reveal = Some(output);
                 if let Some(job) = view.job {
                     self.next = Some(Read::Output(OutputRequest {
                         job,
                         output,
                         start: 0,
+                        expected: None,
+                        end: None,
                     }));
                     self.pending = None;
                 }
@@ -657,6 +1016,9 @@ impl State {
     }
     pub fn follow_tail(&mut self) {
         if let Some(view) = &mut self.view {
+            view.read_direction = 0;
+            view.requested_reveal = None;
+            view.reveal_output = None;
             view.follow = true;
             view.scroll.scroll(isize::MAX, view.len);
             // Follow only already loaded output, never fetch every folded step.
@@ -694,17 +1056,17 @@ impl State {
                     .copied()
             });
             if let Some(output) = view.follow_output
-                && let Some(page) = view.output_pages.get(&output)
+                && let Some(buffer) = view.output_pages.get(&output)
             {
                 view.groups.insert(output.group(), true);
-                if let Some(last) = (0..page.log.lines.len())
+                let (log, ids) = &buffer.composed;
+                if let Some(last) = (0..log.lines.len())
                     .rev()
-                    .find(|i| !page.log.group_ends.contains(i))
+                    .find(|i| !log.group_ends.contains(i))
                 {
-                    for g in &page.log.groups {
+                    for g in &log.groups {
                         if g.start <= last && last < g.end {
-                            view.groups
-                                .insert(output.line(page.start as usize + g.start), true);
+                            view.groups.insert(output.line(ids[g.start]), true);
                         }
                     }
                 }
@@ -714,72 +1076,112 @@ impl State {
     }
     pub fn fold_loaded(&mut self, open: bool) {
         let Some(view) = &mut self.view else { return };
+        view.read_direction = 0;
+        view.requested_reveal = None;
+        view.reveal_output = None;
+        if !open {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|r| matches!(r.read, Read::Output(_)))
+            {
+                self.pending = None;
+            }
+            if matches!(self.next, Some(Read::Output(_))) {
+                self.next = None;
+            }
+            for buffer in view.output_pages.values_mut() {
+                buffer.seek = None;
+            }
+        }
         for (id, _) in &view.group_rows {
             view.groups.insert(
                 *id,
                 open && !matches!(id, GroupId::Step(_) | GroupId::Output),
             );
         }
-        for (output, page) in &view.output_pages {
+        for (output, buffer) in &view.output_pages {
             view.groups.insert(output.group(), open);
-            for group in &page.log.groups {
-                view.groups
-                    .insert(output.line(page.start as usize + group.start), open);
+            let (log, ids) = &buffer.composed;
+            for group in &log.groups {
+                view.groups.insert(output.line(ids[group.start]), open);
             }
         }
         view.follow = false;
         self.revision += 1;
     }
-    pub fn page_output(&mut self, next: bool) {
-        let Some(view) = &mut self.view else { return };
-        let Some(output) = view.selected_group.and_then(|g| match g {
-            GroupId::Output | GroupId::Line(_) => Some(OutputId::Job),
-            GroupId::Step(n) | GroupId::StepLine(n, _) => self
-                .detail
-                .as_ref()?
-                .jobs
-                .iter()
-                .find(|j| Some(j.key) == view.job)?
-                .steps
-                .iter()
-                .position(|s| s.number == n)
-                .map(|position| OutputId::Step {
-                    number: n,
-                    position,
-                }),
-        }) else {
-            return;
-        };
-        let Some(page) = view.output_pages.get(&output) else {
-            return;
-        };
-        if !view.groups.get(&output.group()).copied().unwrap_or(false) {
-            return;
-        }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|r| matches!(r.read,Read::Output(p) if p.output==output))
-            || self
-                .next
-                .is_some_and(|r| matches!(r,Read::Output(p) if p.output==output))
-        {
-            return;
-        }
-        let start = if next {
-            page.next
-        } else {
-            view.page_history
+    /// Fetch interest follows the independently scrolled viewport, not selection.
+    pub fn output_read(&mut self) -> Option<Read> {
+        let view = self.view.as_mut()?;
+        let job = view.job?;
+        let top = view.scroll.top;
+        let bottom = top.saturating_add(view.scroll.height);
+        let margin = view.scroll.height.max(1).saturating_mul(2);
+        let mut order = view.output_pages.keys().copied().collect::<Vec<_>>();
+        order.sort_by_key(|o| {
+            view.output_ranges
+                .get(o)
+                .is_none_or(|(a, b)| *a > bottom || *b < top)
+        });
+        for output in order {
+            if !view.groups.get(&output.group()).copied().unwrap_or(false) {
+                continue;
+            }
+            let (first, last) = view
+                .output_ranges
                 .get(&output)
-                .and_then(|v| v.last().copied())
-        };
-        if let (Some(start), Some(job)) = (start, view.job) {
-            view.page_reveal_pending = true;
-            view.follow = false;
-            self.pending = None;
-            self.next = Some(Read::Output(OutputRequest { job, output, start }));
-            self.revision += 1;
+                .copied()
+                .unwrap_or((usize::MAX, 0));
+            let near_head =
+                view.read_direction < 0 && top <= first.saturating_add(margin) && bottom >= first;
+            let near_tail = (view.read_direction > 0
+                || (view.follow && view.follow_output == Some(output)))
+                && bottom.saturating_add(margin) >= last
+                && top <= last;
+            let buffer = view.output_pages.get_mut(&output).unwrap();
+            let stopped = buffer.stopped.is_some();
+            let following = view.follow && view.follow_output == Some(output);
+            if (near_head && buffer.promote(true, &view.visible_lines, following))
+                || (near_tail && buffer.promote(false, &view.visible_lines, following))
+            {
+                self.revision += 1;
+                view.read_direction = 0;
+                // A draw restores the typed top and recomputes boundary geometry
+                // before another promotion can use it.
+                return None;
+            }
+            if !stopped && buffer.stopped.is_some() {
+                self.revision += 1;
+                view.read_direction = 0;
+                return None;
+            }
+            if view.output_errors.contains_key(&output) || (buffer.stopped.is_some() && !near_head)
+            {
+                continue;
+            }
+            let start = if near_head && buffer.previous().is_some() {
+                buffer.previous()
+            } else if near_tail || buffer.prefetched.is_none() {
+                buffer.next()
+            } else {
+                None
+            };
+            if let Some(start) = start
+                && buffer
+                    .prefetched
+                    .as_ref()
+                    .is_none_or(|page| page.start != start)
+            {
+                return Some(Read::Output(OutputRequest {
+                    job,
+                    output,
+                    start,
+                    expected: Some(buffer.first().token),
+                    end: buffer.end_for(start),
+                }));
+            }
         }
+        None
     }
 }
 impl OutputId {

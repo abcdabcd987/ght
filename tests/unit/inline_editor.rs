@@ -455,8 +455,9 @@ fn light_and_dark_composer_borders_have_explicit_theme_surfaces_and_overall_stay
             select_replacement(&mut app, Side::Right);
             press(&mut app, if inline { 'c' } else { 'r' });
             let g = render(&mut terminal, &mut app);
-            for y in g.editor.y..g.editor.bottom() {
-                for x in [g.editor.x, g.editor.right() - 1] {
+            let border = if inline { g.editor } else { g.review_composer };
+            for y in border.y..border.bottom() {
+                for x in [border.x, border.right() - 1] {
                     let cell = &terminal.backend().buffer()[(x, y)];
                     assert_eq!(cell.bg, rgb(app.theme().panel));
                     assert_eq!(cell.fg, rgb(app.theme().accent));
@@ -465,7 +466,7 @@ fn light_and_dark_composer_borders_have_explicit_theme_surfaces_and_overall_stay
             if !inline {
                 assert!(app.editor.as_ref().unwrap().anchor.is_none());
                 assert!(g.editor.x < g.content.x);
-                assert!(text(&terminal, g.editor).contains("Review message"));
+                assert!(text(&terminal, g.review_composer).contains("Finish your review"));
             }
             assert!(
                 text(

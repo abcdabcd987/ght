@@ -1,10 +1,17 @@
-//! Modal conversation workflow; independent from review/staging.
+//! Contextual composition and frozen confirmation, independent from review/staging.
 use super::*;
 use crate::conversation::{Action, Book, Operation, Receipt, Target};
 
 pub struct Composer {
     pub id: u64,
     pub text: TextArea<'static>,
+    pub owner: ComposerOwner,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerOwner {
+    Comment(document::Band),
+    Pr,
+    Detached,
 }
 #[derive(Default)]
 pub struct State {
@@ -86,7 +93,7 @@ impl App {
         }
         Ok(())
     }
-    fn edit_reply(&mut self, id: u64) -> Result<()> {
+    fn edit_reply(&mut self, id: u64, display_owner: Option<ComposerOwner>) -> Result<()> {
         let book = self.conversation_book()?;
         book.editable()?;
         let draft = book
@@ -94,6 +101,23 @@ impl App {
             .iter()
             .find(|d| d.id == id)
             .context("reply draft missing")?;
+        let owner = match draft.target {
+            Target::Pr => ComposerOwner::Pr,
+            Target::Inline { root_id } => self
+                .pr
+                .as_ref()
+                .and_then(|pr| {
+                    pr.discussion
+                        .iter()
+                        .enumerate()
+                        .find(|(_, e)| {
+                            e.id == Some(root_id) && matches!(e.kind, DiscussionKind::Inline(_))
+                        })
+                        .map(|(i, e)| ComposerOwner::Comment(document::Band::Activity(e.key(i))))
+                })
+                .unwrap_or(ComposerOwner::Detached),
+        };
+        let owner = display_owner.unwrap_or(owner);
         self.conversation.editor = Some(Composer {
             id,
             text: TextArea::from(
@@ -103,17 +127,72 @@ impl App {
                     .map(str::to_owned)
                     .collect::<Vec<_>>(),
             ),
+            owner,
         });
         self.conversation.list = false;
         self.conversation.dialog = None;
         self.conversation.scroll = 0;
+        self.focus = Focus::Content;
+        let row = match owner {
+            ComposerOwner::Comment(band) => self.activity_range(band).map(|r| {
+                if r.contains(&self.cursor) {
+                    self.cursor
+                } else {
+                    r.start
+                }
+            }),
+            _ => self.rows.iter().position(|r| {
+                r.band == Some(document::Band::Section(document::Section::Discussion))
+            }),
+        };
+        if let Some(row) = row {
+            self.select_content(row, None);
+        }
         Ok(())
+    }
+    /// Projection only. The frozen ReplyDraft target remains the send authority.
+    pub(crate) fn reply_position(&self) -> Option<(usize, document::RowPlacement, bool)> {
+        let editor = self.conversation.editor.as_ref()?;
+        if let ComposerOwner::Comment(owner) = editor.owner
+            && let Some(range) = self.activity_range(owner)
+        {
+            return Some((
+                range.end.saturating_sub(1),
+                self.rows[range.start].placement,
+                false,
+            ));
+        }
+        let section = self
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::Section(document::Section::Discussion)))?;
+        let end = self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(section + 1)
+            .find(|(_, r)| matches!(r.band, Some(document::Band::Section(_))))
+            .map_or(self.rows.len(), |(i, _)| i);
+        Some((
+            end.saturating_sub(1),
+            document::RowPlacement::FullWidth,
+            editor.owner != ComposerOwner::Pr,
+        ))
     }
     pub(super) fn open_reply(&mut self, new_pr_comment: bool) -> Result<()> {
         ensure!(
             !self.unsaved,
             "Preserve unsaved review text before opening replies"
         );
+        let display_owner = match self.focus {
+            Focus::Content => self.activity_header(self.cursor).and_then(|r| r.band),
+            Focus::Files => self
+                .sidebar_entries
+                .get(self.sidebar_cursor)
+                .and_then(|e| e.activity())
+                .map(document::Band::Activity),
+            Focus::Drafts => None,
+        };
         let target = if new_pr_comment {
             Target::Pr
         } else {
@@ -135,8 +214,16 @@ impl App {
             }
         };
         self.conversation_book()?.editable()?;
+        let inline = matches!(target, Target::Inline { .. });
         let id = self.conversation.book.as_mut().unwrap().open(target)?;
-        self.edit_reply(id)?;
+        let owner = if inline {
+            display_owner
+                .map(ComposerOwner::Comment)
+                .unwrap_or(ComposerOwner::Detached)
+        } else {
+            ComposerOwner::Pr
+        };
+        self.edit_reply(id, Some(owner))?;
         self.save_conversation()?;
         self.status = "Reply draft · saved locally · not sent".into();
         Ok(())
@@ -359,7 +446,7 @@ impl App {
                         .get(self.conversation.selected)
                         .context("No saved reply")?
                         .id;
-                    self.edit_reply(id)?;
+                    self.edit_reply(id, None)?;
                 }
                 _ => {}
             }

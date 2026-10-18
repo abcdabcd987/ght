@@ -136,7 +136,7 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "r",
-                "Edit the overall review message; it is always included.",
+                "Finish your review: overall message and review decision.",
             ),
             ("c", "Comment on a visible API-authorized source line."),
             ("D", "Open saved drafts and the staged-review overview."),
@@ -159,9 +159,12 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Esc", "Save and close the editor; never publish."),
             (
                 "Ctrl+s",
-                "Save and stage an inline comment; save overall message.",
+                "Save/stage inline comment; preview the overall review form.",
             ),
-            ("s / A", "Open exact review preview / approval preview."),
+            (
+                "s / A",
+                "Open review form / preselect Approve; Preview freezes the request.",
+            ),
             ("a/c/r", "In preview: approve / comment / request changes."),
             (
                 "y",
@@ -222,7 +225,7 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "w",
-                "CI Summary / jobs; [ ] runs, { } attempts, Tab focus, r refresh.",
+                "CI run/job tree; [ ] width, { } attempts, Tab focus, r retry.",
             ),
             ("End", "CI log tail follow; scrolling pauses."),
         ],

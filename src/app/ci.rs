@@ -29,6 +29,16 @@ impl App {
             .map(|s| &s.summary)
             .or_else(|| self.pr.as_ref()?.ci.as_ref())
     }
+    pub(crate) fn ci_report_key(&self) -> Option<crate::ci::ReportKey> {
+        let job = self.ci.view.as_ref()?.job?;
+        let detail = self.ci.detail.as_ref().filter(|d| d.run.key == job.run)?;
+        let check = detail.jobs.iter().find(|j| j.key == job)?.check_id?;
+        Some(crate::ci::ReportKey {
+            job,
+            check,
+            suite: detail.run.suite,
+        })
+    }
     pub fn open_ci_entry(&mut self, run: crate::ci::Run, job: Option<crate::ci::JobKey>) {
         self.local.enabled = false;
         self.ci_standalone = Some(crate::ci::Standalone {
@@ -42,6 +52,8 @@ impl App {
         self.ci.select_run(run.key);
         // Kept until exact attempt jobs confirm membership, not a numeric cursor.
         self.ci.view.as_mut().unwrap().requested_job = job;
+        self.ci.pending = None;
+        self.ci.next = Some(Read::Detail(run.key));
         self.status = "Actions · read-only · exact run/attempt".into();
     }
     pub fn open_ci(&mut self, check: Option<CheckId>) -> Result<()> {
@@ -57,24 +69,71 @@ impl App {
         } else {
             summary.and_then(|s| s.runs.first()).map(|r| r.key)
         };
-        self.ci.context = self.ci_context();
-        self.ci.view = None;
+        let context = self.ci_context();
+        if self.ci.context != context {
+            if self
+                .ci
+                .context
+                .as_ref()
+                .zip(context.as_ref())
+                .is_some_and(|(a, b)| a.origin == b.origin && a.head == b.head)
+            {
+                self.ci.context = context;
+                self.ci.pending = None;
+                self.ci.next = Some(Read::Summary);
+                self.ci.revision += 1;
+            } else {
+                self.ci = crate::ci::State {
+                    context,
+                    ..Default::default()
+                };
+            }
+        }
+        if self.ci.view.is_none() {
+            self.ci.view = self.ci.parked.take();
+        }
+        if check.is_none() && self.ci.view.is_some() {
+            return Ok(());
+        }
         if let Some(run) = run {
             self.ci.select_run(run);
             self.ci.view.as_mut().unwrap().check = check;
+            if let Some(CheckId::Check(id)) = check
+                && let Some(job) = self
+                    .ci
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.jobs.iter().find(|j| j.check_id == Some(id)))
+                    .map(|j| j.key)
+            {
+                self.ci.select_job(Some(job));
+                self.ci.view.as_mut().unwrap().check = None;
+            }
         } else {
             self.ci.revision += 1;
-            self.ci.pending = None;
+            let summary_pending = self
+                .ci
+                .pending
+                .as_ref()
+                .is_some_and(|r| r.read == Read::Summary);
+            if !summary_pending {
+                self.ci.pending = None;
+            }
             self.ci.detail = None;
             self.ci.log = None;
             self.ci.error = None;
             self.ci.view = Some(View {
                 check,
+                select_first_run: check.is_none(),
                 tree_focus: true,
                 follow: true,
                 ..Default::default()
             });
-            self.ci.next = Some(Read::Summary);
+            self.ci.next = if summary_pending {
+                None
+            } else {
+                Some(Read::Summary)
+            };
         }
         Ok(())
     }
@@ -163,88 +222,128 @@ impl App {
         {
             return;
         }
-        self.ci.pending = None;
+        let (result, terminal) = match result {
+            Ok(Reply::SummaryProgress(value)) => (Ok(Reply::Summary(value)), false),
+            Ok(Reply::DetailProgress(value)) => (Ok(Reply::Detail(value)), false),
+            other => (other, true),
+        };
+        if terminal {
+            self.ci.pending = None;
+        }
         if !self.ci.wants(request.read) {
             return;
         }
         self.ci.revision += 1;
-        if request.read == Read::Summary {
+        if terminal && request.read == Read::Summary {
             self.ci.summary_at = Instant::now();
-        } else {
+        } else if terminal && matches!(request.read, Read::Detail(_)) {
             self.ci.detail_at = Instant::now();
         }
+        if let Read::Report(key) = request.read {
+            if self.ci.reports.len() >= 16
+                && !self.ci.reports.contains_key(&key)
+                && let Some(old) = self.ci.reports.keys().next().copied()
+            {
+                self.ci.reports.remove(&old);
+            }
+            self.ci.reports.entry(key).or_default().stale = false;
+        }
         match (request.read, result) {
-            (Read::Summary, Ok(Reply::Summary(summary))) => {
-                let picker_anchor = self
-                    .ci
-                    .view
-                    .as_ref()
-                    .and_then(|v| v.run_picker.as_ref())
-                    .map(|p| {
-                        let runs = self.ci_summary().map(|s| &s.runs);
-                        (
-                            runs.and_then(|r| r.get(p.scroll.top)).map(|r| r.key.id),
-                            runs.and_then(|r| r.iter().position(|r| Some(r.key.id) == p.selected))
-                                .is_some_and(|i| p.scroll.contains(i)),
-                        )
-                    });
+            (Read::Report(key), Ok(Reply::Report(report))) if report.key == key => {
+                self.ci.reports.insert(
+                    key,
+                    crate::ci::ReportSlot {
+                        value: Some(report),
+                        error: None,
+                        stale: false,
+                    },
+                );
+            }
+            (Read::Report(key), Err(error)) => {
+                self.ci.reports.entry(key).or_default().error = Some(safe_text(&error))
+            }
+            (Read::Report(key), _) => {
+                self.ci.reports.entry(key).or_default().error =
+                    Some("Mismatched check report; cached report is unchanged".into())
+            }
+            (Read::Summary, Ok(Reply::Summary(mut summary))) => {
+                if !terminal {
+                    // Progress is additive, not proof that a later source is
+                    // empty. Only the terminal qualified snapshot may remove
+                    // a cached check/status or run.
+                    if let Some(old) = self.ci_summary() {
+                        for check in &old.checks {
+                            if !summary.checks.iter().any(|c| c.id == check.id) {
+                                summary.checks.push(check.clone());
+                            }
+                        }
+                        for run in &old.runs {
+                            if !summary.runs.iter().any(|r| r.key.id == run.key.id) {
+                                summary.runs.push(run.clone());
+                            }
+                        }
+                    }
+                } else if summary.loaded
+                    && summary.warnings.is_empty()
+                    && self
+                        .ci
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.run)
+                        .is_some_and(|run| !summary.runs.iter().any(|r| r.key.id == run.id))
+                {
+                    self.ci.select_summary();
+                    self.ci.view.as_mut().unwrap().output_notice = Some(
+                        "Selected run is no longer in this head's listing; showing Summary.".into(),
+                    );
+                }
                 if self
                     .ci
                     .view
                     .as_ref()
-                    .is_some_and(|v| v.run.is_none() && v.check.is_none() && v.run_picker.is_none())
+                    .is_some_and(|v| v.run.is_none() && v.check.is_none() && v.select_first_run)
                     && let Some(run) = summary.runs.first()
                 {
                     self.ci.select_run(run.key);
                 }
                 self.install_ci_summary(summary);
-                if let Some((top, visible)) = picker_anchor {
-                    let runs = self
-                        .ci_summary()
-                        .map(|s| s.runs.iter().map(|r| r.key.id).collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    if let Some(p) = self.ci.view.as_mut().and_then(|v| v.run_picker.as_mut()) {
-                        if p.selected.is_none() {
-                            p.selected = runs.first().copied();
-                        }
-                        p.scroll.top = top
-                            .and_then(|id| runs.iter().position(|r| *r == id))
-                            .unwrap_or(0);
-                        if visible && let Some(i) = runs.iter().position(|r| Some(*r) == p.selected)
-                        {
-                            p.scroll.reveal(i, runs.len());
-                        } else {
-                            p.scroll.resize(p.scroll.height, runs.len());
-                        }
-                    }
-                }
             }
             (Read::Detail(key), Ok(Reply::Detail(detail)))
                 if detail.run.key == key && detail.run.head == request.context.head =>
             {
-                let (old_top, selected_visible) =
-                    self.ci.view.as_ref().map_or((None, false), |view| {
-                        let old = self.ci.detail.as_ref();
-                        let top = view
-                            .tree_scroll
-                            .top
-                            .checked_sub(1)
-                            .and_then(|i| old?.jobs.get(i))
-                            .map(|j| j.key);
-                        let selected = view
-                            .job
-                            .and_then(|key| old?.jobs.iter().position(|j| j.key == key))
-                            .map_or(0, |i| i + 1);
-                        (top, view.tree_scroll.contains(selected))
-                    });
+                if let Some(old) = self.ci.detail.as_ref().filter(|d| d.run.key == key) {
+                    for job in &detail.jobs {
+                        if old
+                            .jobs
+                            .iter()
+                            .find(|j| j.key == job.key)
+                            .is_some_and(|prior| {
+                                prior.status != job.status || prior.completed != job.completed
+                            })
+                        {
+                            for (key, slot) in &mut self.ci.reports {
+                                if key.job == job.key {
+                                    slot.stale = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(view) = &mut self.ci.view
-                    && view
-                        .job
-                        .is_some_and(|job| !detail.jobs.iter().any(|j| j.key == job))
+                    && view.job.is_some_and(|job| {
+                        terminal
+                            && detail.warnings.is_empty()
+                            && !detail.jobs.iter().any(|j| j.key == job)
+                    })
                 {
                     view.job = None;
                     view.scroll = Default::default();
                     view.horizontal = 0;
+                    view.output_notice = Some(
+                        "Selected job is no longer in this attempt; showing its run summary."
+                            .into(),
+                    );
+                    self.ci.tree.selected = crate::ci::TreeTarget::Attempt(key);
                     self.ci.log = None;
                 }
                 if let Some(view) = &mut self.ci.view {
@@ -252,18 +351,15 @@ impl App {
                         .jobs
                         .iter()
                         .any(|j| Some(j.key) == view.job && j.status.active());
-                    view.tree_scroll.top = old_top
-                        .and_then(|key| detail.jobs.iter().position(|j| j.key == key))
-                        .map_or(0, |i| i + 1);
-                    if selected_visible {
-                        let selected = view
-                            .job
-                            .and_then(|key| detail.jobs.iter().position(|j| j.key == key))
-                            .map_or(0, |i| i + 1);
-                        view.tree_scroll.reveal(selected, detail.jobs.len() + 1);
-                    } else {
-                        view.tree_scroll
-                            .resize(view.tree_scroll.height, detail.jobs.len() + 1);
+                }
+                let mut detail = detail;
+                if (!terminal || !detail.warnings.is_empty())
+                    && let Some(old) = &self.ci.detail
+                {
+                    for job in &old.jobs {
+                        if old.run.key == key && !detail.jobs.iter().any(|j| j.key == job.key) {
+                            detail.jobs.push(job.clone());
+                        }
                     }
                 }
                 self.ci.detail = Some(detail);
@@ -286,7 +382,7 @@ impl App {
                             .unwrap()
                             .tree_scroll
                             .reveal(index + 1, len);
-                    } else {
+                    } else if terminal {
                         self.ci.error = Some((
                             Read::Detail(key),
                             format!(
@@ -324,61 +420,119 @@ impl App {
             }
             (Read::Output(output), Ok(Reply::Output(page))) => {
                 if let Some(view) = &mut self.ci.view {
-                    if let Some(old) = view.output_pages.get(&output.output)
-                        && old.start != page.start
+                    use crate::ci::{GroupId, OutputBuffer, OutputId};
+                    let actual = page.output;
+                    if (actual != output.output
+                        && !(matches!(output.output, OutputId::Step { .. })
+                            && actual == OutputId::Job))
+                        || page.next.is_some_and(|next| next <= page.start)
                     {
-                        let history = view.page_history.entry(output.output).or_default();
-                        if history.last() == Some(&page.start) {
-                            history.pop();
-                        } else {
-                            history.push(old.start);
-                        }
-                        view.groups.retain(|id, _| match (output.output, id) {
-                            (crate::ci::OutputId::Job, crate::ci::GroupId::Line(_)) => false,
-                            (
-                                crate::ci::OutputId::Step { number, .. },
-                                crate::ci::GroupId::StepLine(n, _),
-                            ) => number != *n,
-                            _ => true,
-                        });
-                        if view.page_reveal_pending
-                            && view
-                                .selected_group
-                                .is_some_and(|id| match (output.output, id) {
-                                    (
-                                        crate::ci::OutputId::Job,
-                                        crate::ci::GroupId::Output | crate::ci::GroupId::Line(_),
-                                    ) => true,
-                                    (
-                                        crate::ci::OutputId::Step { number, .. },
-                                        crate::ci::GroupId::Step(n)
-                                        | crate::ci::GroupId::StepLine(n, _),
-                                    ) => number == n,
-                                    _ => false,
-                                })
+                        view.output_errors.insert(
+                            output.output,
+                            "Mismatched log response; retained output is unchanged".into(),
+                        );
+                        return;
+                    }
+                    let fallback = actual != output.output;
+                    if fallback {
+                        view.fallback_steps.insert(output.output);
+                        view.output_pages.remove(&output.output);
+                        view.groups.insert(output.output.group(), false);
+                        if view.requested_reveal == Some(output.output)
+                            || view.groups.get(&GroupId::Output) != Some(&false)
                         {
-                            view.reveal_output = Some(output.output.group());
-                            view.selected_group = Some(output.output.group());
+                            view.groups.insert(GroupId::Output, true);
+                        }
+                        if view.requested_reveal == Some(output.output) {
+                            view.reveal_output = Some(GroupId::Output);
+                            view.selected_group = Some(GroupId::Output);
                         }
                     }
                     view.output_errors.remove(&output.output);
-                    // Bounded parsed retention, independent of disk spools.
-                    if view.output_pages.len() >= 4
-                        && !view.output_pages.contains_key(&output.output)
-                        && let Some(old) = view.output_pages.keys().next().copied()
-                    {
-                        view.output_pages.remove(&old);
-                        view.page_history.remove(&old);
-                        view.output_errors.remove(&old);
-                        view.groups.insert(old.group(), false);
+                    view.output_failed.remove(&output.output);
+                    view.output_errors.remove(&actual);
+                    view.output_failed.remove(&actual);
+                    let changed = view
+                        .output_pages
+                        .get(&actual)
+                        .is_some_and(|old| old.first().token != page.token);
+                    if changed {
+                        view.output_pages.remove(&actual);
+                        view.groups.retain(|id, _| match (actual, id) {
+                            (OutputId::Job, GroupId::Line(_)) => false,
+                            (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => {
+                                number != *n
+                            }
+                            _ => true,
+                        });
+                        view.output_notice =
+                            Some("Log content changed; restarted from the beginning.".into());
+                        if view.output_ranges.get(&actual).is_some_and(|(a, b)| {
+                            view.scroll.top <= *b && view.scroll.top + view.scroll.height >= *a
+                        }) {
+                            view.reveal_output = Some(actual.group());
+                            view.selected_group = Some(actual.group());
+                        }
                     }
-                    view.output_pages.insert(output.output, page);
+                    // Bounded parsed retention, independent of disk spools.
+                    if view.output_pages.len() >= 4 && !view.output_pages.contains_key(&actual) {
+                        let old = view.output_pages.keys().copied().find(|o| {
+                            !view.output_ranges.get(o).is_some_and(|(a, b)| {
+                                view.scroll.top <= *b && view.scroll.top + view.scroll.height >= *a
+                            })
+                        });
+                        let Some(old) = old else {
+                            view.output_errors.insert(actual,"Reading-window limit reached; fold an earlier output to free its view".into());
+                            view.output_failed.insert(actual, 0);
+                            return;
+                        };
+                        view.output_pages.remove(&old);
+                        view.output_errors.remove(&old);
+                        view.output_failed.remove(&old);
+                        view.groups.insert(old.group(), false);
+                        view.groups.retain(|id, _| match (old, id) {
+                            (OutputId::Job, GroupId::Line(_)) => false,
+                            (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => {
+                                number != *n
+                            }
+                            _ => true,
+                        });
+                        view.output_notice=Some("An off-screen output view was released to bound memory; expand it to reload.".into());
+                    }
+                    if let Some(buffer) = view.output_pages.get_mut(&actual) {
+                        let seek = buffer.seek.filter(|(start, _)| *start == page.start);
+                        if seek.is_some() && view.requested_reveal != Some(actual) {
+                            buffer.seek = None;
+                            return;
+                        }
+                        // A second step resolving to the shared job stream does
+                        // not replace it or append its prefix a second time.
+                        if !fallback && !buffer.receive(page) {
+                            view.output_errors.insert(
+                                actual,
+                                "Log response was not adjacent; retained output is unchanged"
+                                    .into(),
+                            );
+                            view.output_failed.insert(actual, output.start);
+                        } else if let Some((_, id)) = seek {
+                            view.reveal_output = Some(id);
+                        }
+                    } else if page.start == 0 {
+                        view.output_pages.insert(actual, OutputBuffer::new(page));
+                    } else {
+                        view.output_errors.insert(actual, "Log source changed without its beginning; retained output is unchanged".into());
+                        view.output_failed.insert(actual, 0);
+                    }
+                    if view.requested_reveal == Some(output.output) {
+                        view.requested_reveal = None;
+                    }
                 }
                 self.ci.error = None;
             }
             (Read::Output(output), Err(error)) => {
                 if let Some(view) = &mut self.ci.view {
                     view.output_errors.insert(output.output, safe_text(&error));
+                    view.output_failed.insert(output.output, output.start);
                 }
             }
             (read, Err(error)) => self.ci.error = Some((read, safe_text(&error))),
@@ -393,11 +547,30 @@ impl App {
                     && self.ci.context.as_ref().is_some_and(|old| {
                         old.origin == context.origin && old.head == context.head
                     });
-            self.ci = Default::default();
+            let reusable = self
+                .ci
+                .context
+                .as_ref()
+                .is_some_and(|old| old.origin == context.origin && old.head == context.head);
+            if reusable {
+                self.ci.pending = None;
+                self.ci.revision += 1;
+            } else {
+                self.ci = Default::default();
+            }
             self.ci.expanded = expanded;
             self.ci.context = Some(context.clone());
             self.ci.next = Some(Read::Summary);
             self.rebuild_sidebar();
+        }
+        if self
+            .ci
+            .pending
+            .as_ref()
+            .is_some_and(|r| r.read == Read::Summary)
+            && self.ci.next.is_none_or(|r| r == Read::Summary)
+        {
+            return None;
         }
         // Explicit run/job switching preempts old work. Polling never does.
         let read = if let Some(read) = self.ci.next.take() {
@@ -405,6 +578,35 @@ impl App {
         } else {
             if self.ci.pending.is_some() {
                 return None;
+            }
+            let revision = self.ci.revision;
+            if let Some(read) = self.ci.output_read() {
+                return self.ci_request(context, read);
+            }
+            if self.ci.revision != revision {
+                return None; // Draw the promoted neighborhood before more work.
+            }
+            if let Some(key) = self.ci_report_key()
+                && self.ci.reports.get(&key).is_none_or(|s| s.stale)
+            {
+                return self.ci_request(context, Read::Report(key));
+            }
+            if self.ci.view.is_none()
+                && self.ci.detail.is_none()
+                && let Some(run) = self
+                    .ci
+                    .parked
+                    .as_ref()
+                    .and_then(|v| v.run)
+                    .or_else(|| self.ci_summary()?.runs.first().map(|r| r.key))
+                && !self
+                    .ci
+                    .error
+                    .as_ref()
+                    .is_some_and(|(read, _)| *read == Read::Detail(run))
+            {
+                self.ci.prefetch_run = Some(run);
+                return self.ci_request(context, Read::Detail(run));
             }
             let summary = self.ci_summary();
             let partial = summary.is_some_and(|s| !s.warnings.is_empty());
@@ -442,6 +644,8 @@ impl App {
                                     job: job.key,
                                     output,
                                     start: 0,
+                                    expected: None,
+                                    end: None,
                                 }),
                             );
                         }
@@ -483,6 +687,73 @@ impl App {
         self.ci.revision += 1;
         Some(request)
     }
+    pub(crate) fn ci_sync_tree(&mut self) {
+        if self.ci.tree.revision != Some(self.ci.revision) {
+            let rows = self.ci.tree_rows(self.ci_summary());
+            self.ci.sync_tree(rows);
+        }
+    }
+    pub(crate) fn ci_tree_activate(&mut self, target: crate::ci::TreeTarget) {
+        use crate::ci::TreeTarget as T;
+        match target {
+            T::Summary => self.ci.select_summary(),
+            T::Run(id) => {
+                if let Some(key) = self
+                    .ci_summary()
+                    .and_then(|s| s.runs.iter().find(|r| r.key.id == id))
+                    .map(|r| r.key)
+                {
+                    self.ci.select_run(key);
+                    self.ci.select_job(None);
+                } else {
+                    return;
+                }
+            }
+            T::Attempt(key) => {
+                self.ci.select_run(key);
+                self.ci.select_job(None);
+            }
+            T::Job(key) => {
+                self.ci.select_run_for_job(key);
+                self.ci.select_job(Some(key));
+            }
+        }
+        self.ci.tree.selected = target;
+        self.ci.tree.reveal = true;
+        self.ci.revision += 1;
+        if let Some(view) = &mut self.ci.view {
+            view.tree_focus = true;
+            view.read_direction = 0;
+        }
+        self.ci_sync_tree();
+    }
+    pub(crate) fn ci_tree_toggle(&mut self, target: crate::ci::TreeTarget) {
+        use crate::ci::TreeTarget as T;
+        let open = match target {
+            T::Run(id) => {
+                if self.ci.tree.open_runs.remove(&id) {
+                    false
+                } else {
+                    self.ci.tree.open_runs.insert(id);
+                    true
+                }
+            }
+            T::Attempt(key) => {
+                if self.ci.tree.open_attempts.remove(&key) {
+                    false
+                } else {
+                    self.ci.tree.open_attempts.insert(key);
+                    true
+                }
+            }
+            _ => return,
+        };
+        if open {
+            self.ci_tree_activate(target);
+        }
+        self.ci.revision += 1;
+        self.ci_sync_tree();
+    }
     pub fn ci_key(&mut self, key: KeyEvent) -> Result<()> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Char('q') || (ctrl && key.code == KeyCode::Char('c')) {
@@ -496,59 +767,46 @@ impl App {
         if self.input_suspended {
             return Ok(());
         }
-        if self
-            .ci
-            .view
-            .as_ref()
-            .is_some_and(|v| v.run_picker.is_some())
+        if !matches!(
+            key.code,
+            KeyCode::Down
+                | KeyCode::Up
+                | KeyCode::Char('j' | 'k' | 'g')
+                | KeyCode::Home
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        ) && let Some(view) = &mut self.ci.view
         {
-            let runs = self
-                .ci_summary()
-                .map(|s| s.runs.iter().map(|r| r.key).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let picker = self.ci.view.as_mut().unwrap().run_picker.as_mut().unwrap();
-            match key.code {
-                KeyCode::Esc => self.ci.view.as_mut().unwrap().run_picker = None,
-                KeyCode::Enter => {
-                    let chosen = runs
-                        .iter()
-                        .find(|k| picker.scroll.height > 0 && Some(k.id) == picker.selected)
-                        .copied();
-                    self.ci.view.as_mut().unwrap().run_picker = None;
-                    if let Some(run) = chosen {
-                        self.ci.select_run(run);
-                    }
-                }
-                KeyCode::Down | KeyCode::Up | KeyCode::Char('j' | 'k') => {
-                    let i = runs
-                        .iter()
-                        .position(|k| Some(k.id) == picker.selected)
-                        .unwrap_or(0);
-                    let i = i
-                        .saturating_add_signed(
-                            if matches!(key.code, KeyCode::Down | KeyCode::Char('j')) {
-                                1
-                            } else {
-                                -1
-                            },
-                        )
-                        .min(runs.len().saturating_sub(1));
-                    picker.selected = runs.get(i).map(|k| k.id);
-                    picker.scroll.reveal(i, runs.len());
-                }
-                _ => {}
-            }
-            return Ok(());
+            view.read_direction = 0;
         }
+        self.ci_sync_tree();
         match key.code {
             KeyCode::Esc => {
                 if self.ci_standalone.is_some() {
                     self.quit = true;
                     return Ok(());
                 }
-                self.ci.view = None;
-                self.ci.next = None;
-                self.ci.pending = None;
+                if let Some(mut view) = self.ci.view.take() {
+                    self.ci.prefetch_run = view.run;
+                    view.requested_reveal = None;
+                    view.read_direction = 0;
+                    self.ci.parked = Some(view);
+                }
+                if self
+                    .ci
+                    .pending
+                    .as_ref()
+                    .is_some_and(|r| !matches!(r.read, Read::Summary | Read::Detail(_)))
+                {
+                    self.ci.pending = None;
+                }
+                if self
+                    .ci
+                    .next
+                    .is_some_and(|r| !matches!(r, Read::Summary | Read::Detail(_)))
+                {
+                    self.ci.next = None;
+                }
             }
             KeyCode::Tab => {
                 if let Some(view) = &mut self.ci.view {
@@ -557,7 +815,69 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.ci.revision += 1;
-                self.ci.error = None;
+                if let Some(view) = &mut self.ci.view
+                    && !view.tree_focus
+                    && let Some(job) = view.job
+                    && let Some((&output, &start)) = view
+                        .output_failed
+                        .iter()
+                        .find(|(o, _)| {
+                            view.output_ranges.get(o).is_some_and(|(a, b)| {
+                                view.scroll.top <= *b && view.scroll.top + view.scroll.height >= *a
+                            })
+                        })
+                        .or_else(|| {
+                            view.output_failed.iter().find(|(o, _)| {
+                                view.selected_group.is_some_and(|g| {
+                                    g == o.group()
+                                        || match (o, g) {
+                                            (
+                                                crate::ci::OutputId::Job,
+                                                crate::ci::GroupId::Line(_),
+                                            ) => true,
+                                            (
+                                                crate::ci::OutputId::Step { number, .. },
+                                                crate::ci::GroupId::StepLine(n, _),
+                                            ) => *number == n,
+                                            _ => false,
+                                        }
+                                })
+                            })
+                        })
+                {
+                    view.output_errors.remove(&output);
+                    view.output_failed.remove(&output);
+                    view.read_direction = if view
+                        .output_pages
+                        .get(&output)
+                        .is_some_and(|b| start < b.first().start)
+                    {
+                        -1
+                    } else {
+                        1
+                    };
+                    self.ci.next = Some(Read::Output(crate::ci::OutputRequest {
+                        job,
+                        output,
+                        start,
+                        expected: view.output_pages.get(&output).map(|b| b.first().token),
+                        end: view
+                            .output_pages
+                            .get(&output)
+                            .and_then(|b| b.end_for(start)),
+                    }));
+                    return Ok(());
+                }
+                if let Some((read, _)) = self.ci.error.as_ref()
+                    && matches!(read, Read::Detail(_) | Read::Summary)
+                {
+                    self.ci.next = Some(*read);
+                    return Ok(());
+                }
+                if let Some(key) = self.ci_report_key() {
+                    self.ci.next = Some(Read::Report(key));
+                    return Ok(());
+                }
                 self.ci.next = Some(
                     self.ci
                         .view
@@ -587,20 +907,18 @@ impl App {
                 );
                 self.save_preferences()?;
             }
+            KeyCode::Char('m') => {
+                self.prefs.markdown = !self.prefs.markdown;
+                self.save_preferences()?;
+                self.ci.revision += 1;
+            }
             KeyCode::Char('w') => {
-                let first = self
-                    .ci_summary()
-                    .and_then(|s| s.runs.first())
-                    .map(|r| r.key.id);
                 if let Some(view) = &mut self.ci.view {
-                    view.run_picker = Some(crate::ci::RunPicker {
-                        selected: view.run.map(|r| r.id).or(first),
-                        reveal: true,
-                        ..Default::default()
-                    });
+                    view.tree_focus = true;
+                    self.ci.tree.reveal = true;
+                    self.ci.revision += 1;
                 }
             }
-            KeyCode::Char(',' | '.') => self.ci.page_output(key.code == KeyCode::Char('.')),
             KeyCode::Char('{' | '}') => {
                 if let Some(mut run) = self.ci.view.as_ref().and_then(|v| v.run) {
                     let latest = self
@@ -621,20 +939,22 @@ impl App {
             KeyCode::Down | KeyCode::Up | KeyCode::Char('j' | 'k') => {
                 let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
                 if self.ci.view.as_ref().is_some_and(|v| v.tree_focus) {
-                    let job = self.ci.view.as_ref().and_then(|v| v.job);
-                    if let Some(detail) = &self.ci.detail {
-                        let len = detail.jobs.len();
-                        let i = job
-                            .and_then(|key| detail.jobs.iter().position(|j| j.key == key))
-                            .map_or(0, |i| i + 1);
-                        let i = i
-                            .saturating_add_signed(if down { 1 } else { -1 })
-                            .min(detail.jobs.len());
-                        let selected = i.checked_sub(1).map(|i| detail.jobs[i].key);
-                        self.ci.select_job(selected);
-                        if let Some(view) = &mut self.ci.view {
-                            view.tree_scroll.reveal(i, len + 1);
-                        }
+                    let targets = self
+                        .ci
+                        .tree
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.target)
+                        .collect::<Vec<_>>();
+                    let current = targets
+                        .iter()
+                        .position(|t| *t == self.ci.tree.selected)
+                        .unwrap_or(0);
+                    let next = current
+                        .saturating_add_signed(if down { 1 } else { -1 })
+                        .min(targets.len().saturating_sub(1));
+                    if let Some(target) = targets.get(next) {
+                        self.ci_tree_activate(*target);
                     }
                 } else {
                     self.ci.scroll(if down { 1 } else { -1 });
@@ -659,6 +979,7 @@ impl App {
                         view.selected_group = Some(id);
                         view.tree_focus = false;
                         view.follow = false;
+                        view.requested_reveal = None;
                         view.scroll.reveal(row, view.len);
                     }
                 }
@@ -680,13 +1001,16 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
-                if self
-                    .ci
-                    .view
-                    .as_ref()
-                    .is_some_and(|v| v.tree_focus && v.job.is_none())
-                {
-                    self.ci.select_job(None);
+                if self.ci.view.as_ref().is_some_and(|v| v.tree_focus) {
+                    if matches!(
+                        self.ci.tree.selected,
+                        crate::ci::TreeTarget::Run(_) | crate::ci::TreeTarget::Attempt(_)
+                    ) {
+                        self.ci_tree_toggle(self.ci.tree.selected);
+                    } else if let Some(view) = &mut self.ci.view {
+                        view.tree_focus = false;
+                    }
+                    return Ok(());
                 }
                 let group = self
                     .ci
@@ -701,6 +1025,23 @@ impl App {
                     view.tree_focus = false;
                 }
             }
+            KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Char('g' | 'G')
+                if self.ci.view.as_ref().is_some_and(|v| v.tree_focus) =>
+            {
+                let view = self.ci.view.as_mut().unwrap();
+                let len = self.ci.tree.rows.len();
+                let delta = match key.code {
+                    KeyCode::Home | KeyCode::Char('g') => -isize::MAX,
+                    KeyCode::End | KeyCode::Char('G') => isize::MAX,
+                    KeyCode::PageUp => -(view.tree_scroll.height as isize),
+                    _ => view.tree_scroll.height as isize,
+                };
+                view.tree_scroll.scroll(delta, len);
+            }
             KeyCode::Home | KeyCode::Char('g') => self.ci.scroll(-isize::MAX),
             KeyCode::End | KeyCode::Char('G') => {
                 self.ci.follow_tail();
@@ -714,6 +1055,25 @@ impl App {
                 });
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                if self.ci.view.as_ref().is_some_and(|v| v.tree_focus) {
+                    let right = matches!(key.code, KeyCode::Right | KeyCode::Char('l'));
+                    let target = self.ci.tree.selected;
+                    if let Some(open) = self
+                        .ci
+                        .tree
+                        .rows
+                        .iter()
+                        .find(|r| r.target == Some(target))
+                        .and_then(|r| r.open)
+                    {
+                        if open != right {
+                            self.ci_tree_toggle(target);
+                        }
+                    } else if !right {
+                        self.ci_tree_activate(target.parent());
+                    }
+                    return Ok(());
+                }
                 if let Some(view) = &mut self.ci.view {
                     let right = matches!(key.code, KeyCode::Right | KeyCode::Char('l'));
                     view.horizontal = view

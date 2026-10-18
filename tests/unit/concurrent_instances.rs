@@ -129,6 +129,8 @@ fn only_one_competing_send_intent_can_dispatch_and_uncertainty_survives() {
     let mut second = app(dir.path());
     key(&mut first, 's');
     key(&mut second, 's');
+    first.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    second.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(
         matches!(key(&mut first, 'y'), Some(Effect::Submit(_))),
         "{}",

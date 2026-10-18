@@ -63,11 +63,19 @@ impl Api for GhApi {
             "-H",
             &format!("Range: bytes={start}-{end}"),
         ]);
-        crate::process::download(command, file.try_clone()?, &self.cancel, length + 64 * 1024)
-            .context("Bounded log range unavailable")?;
+        let result =
+            crate::process::download(command, file.try_clone()?, &self.cancel, length + 64 * 1024);
         file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        if let Err(error) = result {
+            if let Err(range) = ci_logs::parse_range(&bytes, start, length)
+                && range.is::<ci_logs::RangeUnsatisfiable>()
+            {
+                return Err(range);
+            }
+            return Err(error).context("Bounded log range unavailable");
+        }
         ci_logs::parse_range(&bytes, start, length)
     }
     fn bytes(&self, endpoint: &str) -> Result<Vec<u8>> {

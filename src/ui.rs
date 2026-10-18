@@ -2,7 +2,9 @@
 pub(crate) mod ci;
 mod conversation;
 mod overlays;
+mod pointer;
 mod review;
+mod review_composer;
 use crate::{
     app::*,
     domain::{LineKind, Side, safe_text},
@@ -23,7 +25,6 @@ use ratatui::{
 #[derive(Default, Clone, Copy)]
 pub struct Geometry {
     pub ci_tree: Rect,
-    pub ci_picker: Rect,
     pub ci_content: Rect,
     pub sidebar: Rect,
     pub content: Rect,
@@ -42,6 +43,16 @@ pub struct Geometry {
     pub draft_overview: bool,
     pub review_preview: Rect,
     pub conversation: Rect,
+    pub review_choices: [Rect; 3],
+    pub review_submit: Rect,
+    pub review_cancel: Rect,
+    pub review_composer: Rect,
+    pub(crate) shortcuts: [Option<pointer::ShortcutHit>; 32],
+    pub add_comment: Option<(Rect, usize, Side)>,
+    pub ci_revision: u64,
+    pub ci_tree_start: usize,
+    pub ci_content_start: usize,
+    pub projection_generation: u64,
 }
 
 fn block<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme) -> Block<'a> {
@@ -135,6 +146,21 @@ fn status_line(app: &App, theme: &Theme) -> Line<'static> {
             }
             .spans,
         );
+    }
+    line
+}
+fn activity_controls(row: &crate::document::DocRow, blocked: Option<&str>) -> Line<'static> {
+    let mut line = row
+        .rich
+        .clone()
+        .unwrap_or_else(|| Line::raw(row.text.clone()));
+    if blocked.is_some() {
+        for span in &mut line.spans {
+            if span.style.bg.is_some() && matches!(span.content.trim(), "R" | "U") {
+                span.content = "".into();
+                span.style = Style::default().add_modifier(Modifier::DIM);
+            }
+        }
     }
     line
 }
@@ -249,7 +275,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             || app.menu.is_some()
             || app.search.is_some()
             || app.local.pane.is_some()
-            || app.ci.view.as_ref().is_some_and(|v| v.run_picker.is_some())
         {
             "`Esc` back"
         } else if app.ci.view.is_some() {
@@ -275,14 +300,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     );
     let safety_width = Line::raw(&safety).width().min(size.width as usize) as u16;
     let controls_y = layout[2].bottom() - 1;
+    let controls_line = hints(&theme, controls);
+    let controls_area = Rect::new(
+        0,
+        controls_y,
+        size.width.saturating_sub(safety_width + 2),
+        1,
+    );
     frame.render_widget(
-        Paragraph::new(hints(&theme, controls)).style(Style::default().fg(muted)),
-        Rect::new(
-            0,
-            controls_y,
-            size.width.saturating_sub(safety_width + 2),
-            1,
-        ),
+        Paragraph::new(controls_line.clone()).style(Style::default().fg(muted)),
+        controls_area,
+    );
+    pointer::shortcuts(
+        frame,
+        app,
+        &mut geometry,
+        &controls_line,
+        controls_area,
+        0,
+        None,
     );
     frame.render_widget(
         Paragraph::new(safety).style(Style::default().fg(
@@ -368,7 +404,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         let side_block = pane(
             hints(
                 &theme,
-                if drafts {
+                if !canonical_keys_available(app) {
+                    " Files "
+                } else if drafts {
                     " Drafts · `Enter` edit · `Space` stage "
                 } else {
                     if app.prefs.tree {
@@ -387,7 +425,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         geometry.sidebar = side_block.inner(columns[0]);
         frame.render_widget(side_block, columns[0]);
         geometry.sidebar_start = draw_sidebar(frame, app, geometry.sidebar, &theme);
-        let mut content_title = if drafts {
+        let mut content_title = if !canonical_keys_available(app) {
+            Line::raw(" PR page ")
+        } else if drafts {
             hints(&theme, " Review drafts · `s` exact preview · `A` approval ")
         } else {
             app.current_anchor().map_or_else(
@@ -413,6 +453,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 .spans
                 .extend(hints(&theme, " · `F` fold · `V` reviewed").spans);
         }
+        let mut title_hits = content_title.clone();
+        if app.focus == Focus::Content {
+            title_hits.spans.insert(0, Span::raw("▌"));
+        }
         let content_block = pane(content_title, app.focus == Focus::Content, &theme, false);
         geometry.content = content_block.inner(columns[1]);
         app.set_content_width(geometry.content.width as usize);
@@ -430,6 +474,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             );
         app.horizontal = app.horizontal.min(app.horizontal_limit);
         frame.render_widget(content_block, columns[1]);
+        pointer::shortcuts(
+            frame,
+            app,
+            &mut geometry,
+            &title_hits,
+            Rect::new(columns[1].x, columns[1].y, columns[1].width, 1),
+            0,
+            None,
+        );
         if drafts {
             geometry.draft_overview = true;
             let inner = geometry.content;
@@ -456,12 +509,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             );
         } else {
             let height = geometry.content.height as usize;
-            let inline_row = app.editor.as_ref().and_then(|e| e.row);
+            let reply_position = app.reply_position();
+            let inline_row = app
+                .editor
+                .as_ref()
+                .and_then(|e| e.row)
+                .or(reply_position.map(|p| p.0));
             let editor_height = if inline_row.is_some() {
                 app.editor
                     .as_ref()
-                    .map_or(0, |e| e.text.lines().len().clamp(2, 8) + 2)
-                    .min(height.saturating_sub(2))
+                    .map(|e| e.text.lines().len().clamp(2, 8) + 2)
+                    .or_else(|| {
+                        app.conversation
+                            .editor
+                            .as_ref()
+                            .map(|e| e.text.lines().len().clamp(2, 8) + 3)
+                    })
+                    .unwrap_or(0)
+                    .min(height.saturating_sub(1))
             } else {
                 0
             };
@@ -478,6 +543,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             }
             let start = app.content_view.top;
             geometry.content_start = start;
+            let active_activity = app.active_activity_rows();
             for (index, row) in app
                 .rows
                 .iter()
@@ -507,11 +573,43 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                         side: app.side,
                         file_review: main_file_review(app, row),
                         actions_blocked: app.conversation_action_block(),
-                        actions_active: canonical_keys_available(app),
+                        actions_active: canonical_keys_available(app)
+                            && active_activity
+                                .as_ref()
+                                .is_some_and(|range| range.contains(&index)),
                     },
                     &theme,
                     &mut colors,
                 );
+                if canonical_keys_available(app) {
+                    if active_activity
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&index))
+                        && row.activity_role == crate::document::ActivityRow::Controls
+                    {
+                        let line = activity_controls(row, app.conversation_action_block());
+                        let mut area = if row.is_split_right(app.prefs.layout) {
+                            right_pane(rect)
+                        } else {
+                            rect
+                        };
+                        if row.review_rail != crate::document::ReviewRail::None {
+                            let indent = area.width.min(3);
+                            area.x += indent;
+                            area.width -= indent;
+                        }
+                        pointer::shortcuts(
+                            frame,
+                            app,
+                            &mut geometry,
+                            &line,
+                            area,
+                            app.horizontal,
+                            Some(index),
+                        );
+                    }
+                    pointer::diff_comment(frame, app, &mut geometry, index, rect);
+                }
                 if canonical_keys_available(app)
                     && app.horizontal == 0
                     && matches!(row.band, Some(crate::document::Band::Gap { .. }))
@@ -542,11 +640,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                     .editor
                     .as_ref()
                     .and_then(|e| e.anchor.as_ref())
-                    .unwrap()
-                    .side();
+                    .map(|anchor| anchor.side());
                 let half = space.width.saturating_sub(1) / 2;
-                geometry.editor = if app.prefs.layout == DiffLayout::Split && half >= 28 {
-                    if side == Side::Left {
+                let split = app.prefs.layout == DiffLayout::Split
+                    && half >= 28
+                    && (side.is_some()
+                        || reply_position.is_some_and(|(_, placement, _)| {
+                            placement == crate::document::RowPlacement::SplitRight
+                        }));
+                let area = if split {
+                    if side == Some(Side::Left) {
                         Rect::new(space.x, space.y, half, space.height)
                     } else {
                         Rect::new(
@@ -559,6 +662,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 } else {
                     space // narrow terminals retain the anchor and a usable composer
                 };
+                if app.conversation.editor.is_some() {
+                    geometry.conversation = area;
+                } else {
+                    geometry.editor = area;
+                }
             }
         }
     }
@@ -576,7 +684,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             layout[2],
         );
     }
-    if let Some(editor) = &mut app.editor {
+    if app
+        .editor
+        .as_ref()
+        .is_some_and(|e| e.target == EditTarget::Review)
+    {
+        geometry.shortcuts = [None; 32];
+        review_composer::draw(frame, app, layout[1], &mut geometry, &theme);
+    } else if let Some(editor) = &mut app.editor {
         let attached = editor.row.is_some();
         let area = if attached {
             geometry.editor
@@ -642,6 +757,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             .text
             .set_cursor_line_style(Style::default().bg(rgb(theme.active_panel())));
         frame.render_widget(&editor.text, area);
+        pointer::shortcuts(
+            frame,
+            app,
+            &mut geometry,
+            &hints(&theme, controls),
+            Rect::new(
+                area.x + 1,
+                area.bottom().saturating_sub(1),
+                area.width.saturating_sub(2),
+                1,
+            ),
+            0,
+            None,
+        );
     }
     if let Some(dialog) = &mut app.review_dialog {
         let area = overlays::area(layout[1], 94, 27);
@@ -737,7 +866,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             &mut state,
         );
     }
-    if app.conversation.active() {
+    if app.conversation.editor.is_some() {
+        conversation::draw_editor(frame, app, &mut geometry, &theme);
+    } else if app.conversation.active() {
         geometry.conversation = conversation::draw(frame, app, layout[1], &theme);
     }
     if app.help {
@@ -774,6 +905,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                 ),
                 tab,
             );
+            pointer::highlight(frame, app, tab, true);
         }
         let body = Rect::new(
             inner.x + 1,
@@ -900,11 +1032,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         );
         for (i, item) in items.iter().enumerate().skip(start).take(count) {
             let y = area.y + 1 + (i - start) as u16;
-            let style = Style::default().fg(fg).bg(if i == menu.item {
-                select
-            } else {
-                rgb(theme.panel)
-            });
+            let rect = Rect::new(area.x + 1, y, width - 2, 1);
+            let style = Style::default()
+                .fg(fg)
+                .bg(if i == menu.item || pointer::over(app, rect) {
+                    select
+                } else {
+                    rgb(theme.panel)
+                });
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::raw(format!(
@@ -915,14 +1050,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                     key(&theme, item.shortcut),
                 ]))
                 .style(style),
-                Rect::new(area.x + 1, y, width - 2, 1),
+                rect,
             );
+            pointer::highlight(frame, app, rect, true);
         }
     }
     if app.local.pane.is_some() {
         geometry.local = draw_local(frame, app, layout[1], &theme, &mut colors);
     }
     app.paint_colors = colors;
+    geometry.projection_generation = app.projection_generation;
     geometry
 }
 fn draw_local(
@@ -1136,7 +1273,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         geometry.menus[i] = rect;
         frame.render_widget(
             Paragraph::new(format!(" {label} ")).style(
-                if app.menu.is_some_and(|m| m.category == i) {
+                if app.menu.is_some_and(|m| m.category == i)
+                    || ((canonical_keys_available(app) || app.menu.is_some())
+                        && pointer::over(app, rect))
+                {
                     muted.bg(rgb(theme.active_panel())).fg(rgb(theme.focus))
                 } else {
                     muted
@@ -2121,17 +2261,11 @@ fn paint_row(
                 Style::default().fg(rgb(theme.muted)),
             );
         } else if row.activity_role == crate::document::ActivityRow::Controls {
-            for span in &mut line.spans {
-                if span.style.bg.is_some()
-                    && (!view.actions_active
-                        || (view.actions_blocked.is_some()
-                            && matches!(span.content.trim(), "R" | "U")))
-                {
-                    span.style = Style::default()
-                        .fg(rgb(theme.muted))
-                        .add_modifier(Modifier::DIM);
-                }
-            }
+            line = if view.actions_active {
+                activity_controls(row, view.actions_blocked)
+            } else {
+                Line::default()
+            };
         }
         if selected {
             for span in &mut line.spans {
@@ -2228,6 +2362,37 @@ pub fn mouse(
     mouse: crossterm::event::MouseEvent,
 ) -> Option<Effect> {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+    app.pointer = Some((mouse.column, mouse.row));
+    if mouse.kind == MouseEventKind::Moved {
+        return None;
+    }
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && !app.input_suspended
+        && geometry.projection_generation == app.projection_generation
+    {
+        let point = (mouse.column, mouse.row).into();
+        if let Some((rect, index, side)) = geometry.add_comment
+            && rect.contains(point)
+            && canonical_keys_available(app)
+            && app.comment_anchor_at(index, side).is_ok()
+        {
+            app.focus = Focus::Content;
+            app.select_content(index, Some(side));
+            return app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        }
+        if let Some(hit) = geometry
+            .shortcuts
+            .iter()
+            .flatten()
+            .find(|h| h.area.contains(point))
+            && hit.input == pointer::input_owner(app)
+            && hit
+                .owner
+                .is_none_or(|i| app.active_activity_rows().is_some_and(|r| r.contains(&i)))
+        {
+            return app.key(hit.key);
+        }
+    }
     if app.ci.view.is_some() {
         ci::mouse(app, geometry, mouse);
         return None;
@@ -2262,6 +2427,35 @@ pub fn mouse(
     }
     // Editor owns input even though surrounding source remains visible.
     // Delegate scrolling inside it to the mature textarea, not source geometry.
+    if !app.input_suspended
+        && app
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.target == EditTarget::Review)
+        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+    {
+        let point = (mouse.column, mouse.row).into();
+        if let Some(index) = geometry
+            .review_choices
+            .iter()
+            .position(|r| r.contains(point))
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.decision = [
+                crate::domain::ReviewDecision::Comment,
+                crate::domain::ReviewDecision::Approve,
+                crate::domain::ReviewDecision::RequestChanges,
+            ][index];
+            editor.review_focus = ReviewFocus::Decision;
+        } else if geometry.review_submit.contains(point) {
+            return app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        } else if geometry.review_cancel.contains(point) {
+            return app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        } else if geometry.editor.contains(point) {
+            app.editor.as_mut().unwrap().review_focus = ReviewFocus::Message;
+        }
+        return None;
+    }
     if !app.input_suspended
         && let Some(editor) = &mut app.editor
     {
@@ -2387,6 +2581,8 @@ pub fn mouse(
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if contains(geometry.menu_popup)
+                    && mouse.column > geometry.menu_popup.x
+                    && mouse.column < geometry.menu_popup.right() - 1
                     && mouse.row > geometry.menu_popup.y
                     && mouse.row < geometry.menu_popup.bottom() - 1
                 {
@@ -2550,7 +2746,10 @@ pub fn mouse(
                 }
             } else {
                 let divider = geometry.content.x + geometry.content.width.saturating_sub(1) / 2;
-                let side = if app.prefs.layout == DiffLayout::Split {
+                let index = geometry.content_start + (mouse.row - geometry.content.y) as usize;
+                let side = if app.prefs.layout == DiffLayout::Split
+                    && app.rows.get(index).is_some_and(|r| r.file.is_some())
+                {
                     if mouse.column == divider {
                         return None;
                     }
@@ -2562,7 +2761,6 @@ pub fn mouse(
                 } else {
                     None
                 };
-                let index = geometry.content_start + (mouse.row - geometry.content.y) as usize;
                 if index < app.rows.len() {
                     app.select_content(index, side);
                 }
@@ -2582,6 +2780,9 @@ mod activity_navigation_tests;
 #[cfg(test)]
 #[path = "../tests/unit/activity_review.rs"]
 mod activity_review_tests;
+#[cfg(test)]
+#[path = "../tests/unit/context_composition.rs"]
+mod context_composition_tests;
 #[cfg(test)]
 #[path = "../tests/unit/discoverability.rs"]
 mod discoverability_tests;

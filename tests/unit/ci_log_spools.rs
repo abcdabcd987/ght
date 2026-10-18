@@ -53,7 +53,24 @@ fn sanitizer_and_page_boundaries_preserve_unicode_tabs_controls_and_elapsed_orig
     file.reopen().unwrap().read_to_string(&mut plain).unwrap();
     assert!(!plain.contains("xxx") && plain.contains("ü    last"));
     let origin = Log::first_timestamp(plain.as_bytes());
-    let first = page(&file, 0, origin, false, "test".into()).unwrap();
+    let first = page(
+        &file,
+        OutputRequest {
+            job: JobKey {
+                run: RunKey { id: 1, attempt: 1 },
+                id: 1,
+            },
+            output: OutputId::Job,
+            start: 0,
+            expected: None,
+            end: None,
+        },
+        origin,
+        false,
+        "test".into(),
+        [1; 32],
+    )
+    .unwrap();
     assert_eq!(first.log.elapsed, vec![Some(0), Some(1_000_002)]);
     let cancel = AtomicBool::new(true);
     assert!(decode(&bytes[..], &cancel).is_err());
