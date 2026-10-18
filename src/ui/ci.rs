@@ -341,7 +341,7 @@ fn lines(
             "Status and steps refresh while running. Select a job for steps and logs.",
         ));
         lines.push(Line::raw(
-            "Summary uses API metadata; GitHub-uploaded step summaries are not exposed.",
+            "Runtime job summaries (GitHub's Markdown reports) are not yet loaded in this view.",
         ));
         if let Some(summary) = app.ci_summary() {
             for warning in &summary.warnings {
@@ -474,7 +474,7 @@ pub(super) fn draw(
     });
     title
         .spans
-        .extend(hints(theme, " · `{` / `}` attempts · `w` runs · `[` / `]` width").spans);
+        .extend(hints(theme, " · `{` / `}` attempts · `w` runs").spans);
     let outer = block(title, true, theme);
     let inner = outer.inner(area);
     app.ci.view.as_mut().unwrap().sidebar_limit = inner.width.saturating_sub(20);
@@ -559,7 +559,11 @@ pub(super) fn draw(
     } else {
         " Summary ".into()
     };
-    let content = block(name, !tree_focus, theme);
+    let content = block(name, !tree_focus, theme).title_bottom(if view.job.is_some() {
+        hints(theme, "`n/N` group · `Space` toggle · `,/.` output")
+    } else {
+        Line::default()
+    });
     let content_area = content.inner(columns[1]);
     frame.render_widget(content, columns[1]);
     geometry.ci_content = content_area;
@@ -693,7 +697,8 @@ fn draw_picker(
         format!(" Runs for loaded head {head} · all workflows "),
         true,
         theme,
-    );
+    )
+    .title_bottom(hints(theme, "`↑↓` choose · `Enter` select · `Esc` cancel"));
     let inner = picker.inner(rect);
     frame.render_widget(picker, rect);
     let mut rows = if inner.height > 4 {

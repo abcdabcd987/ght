@@ -594,7 +594,10 @@ fn split_comments_paint_and_hit_only_right_without_changing_left_source_identity
                     .is_empty()
             );
             if index != header {
-                assert_eq!(cells(&terminal, right, y, right_width).trim(), row.text);
+                assert_eq!(
+                    cells(&terminal, right, y, right_width).trim(),
+                    row.text.trim()
+                );
             }
         }
         // Header, body and spacer all have inert matching space on the left.
@@ -826,7 +829,16 @@ fn split_comment_tables_and_header_suffix_remain_reachable_at_narrow_width() {
             geometry.content.y,
             geometry.content.right() - right,
         );
-        assert!(line.contains("reply") && !line.contains('›'), "{line}");
+        assert!(
+            line.contains("previous.rs") && !line.contains('›'),
+            "{line}"
+        );
+        assert!(
+            app.rows[header + 1..]
+                .iter()
+                .take_while(|r| r.band.is_none())
+                .any(|r| r.text.contains("Reply"))
+        );
         assert!(app.current_anchor().is_none());
     }
 }

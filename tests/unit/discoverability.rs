@@ -598,7 +598,7 @@ fn folded_unicode_filename_tail_remains_reachable_and_blank_tail_is_not_selectab
     app.prefs.sidebar_width = 30;
     press(&mut app, 'd');
     press(&mut app, 'F');
-    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut t = Terminal::new(TestBackend::new(120, 96)).unwrap();
     render(&mut t, &mut app);
     app.focus = Focus::Files;
     app.sidebar_horizontal = app.sidebar_horizontal_limit;

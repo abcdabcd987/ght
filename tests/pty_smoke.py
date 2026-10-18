@@ -65,9 +65,13 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         wait_for(master, b"Summary")
         drain(master, 0.2)
         os.write(master, b"j")
-        wait_for(master, b"Job output")
+        wait_for(master, b"Run checks")
+        # Completed steps start folded; select the fourth metadata-backed step
+        # and explicitly load it rather than expecting an eager whole-job log.
+        os.write(master, b"nnn ")
+        wait_for(master, b"SAMPLE \xc2\xb7 Run checks")
         os.write(master, b"ZG")
-        wait_for(master, b"exact_expiration_boundary")
+        wait_for(master, b"sample_line_060")
         os.write(master, b"\x1b[H")  # Home pauses and reveals job/steps.
         wait_for(master, b"PAUSED")
         os.write(master, b"]")
@@ -83,7 +87,53 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         assert termios.tcgetattr(slave) == before
         assert not list(pathlib.Path(root).rglob("42.json"))
         assert not list(pathlib.Path(root).rglob("42.conversation.json"))
-        print("CI-PTY PASS: Summary/job logs, pause, run navigation, no draft writes and terminal restoration")
+        print("CI-PTY PASS: Summary, folded step selection/lazy output, nested folds/follow/pause, sidebar width, no draft writes and terminal restoration")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+
+with tempfile.TemporaryDirectory(prefix="ght-review-group-pty-") as root:
+    process, master, slave, before = launch(root)
+    try:
+        wait_for(master, b"Loaded")
+        os.write(master, b"P")
+        wait_for(master, b"2026-10-15 02:12 PDT")
+        # Activity heading -> standalone comment -> review -> one-row child.
+        # Enter activates that exact child, not the surrounding review.
+        for key in [b"\t", b"j", b"j", b"j", b"\r"]:
+            os.write(master, key)
+            drain(master)
+        os.write(master, b"R")
+        wait_for(master, b"Reply draft")
+        os.write(master, b"\x1b[200~Reply to this review child\x1b[201~")
+        drain(master)
+        os.write(master, b"\x13")
+        preview = wait_for(master, b"Confirm conversation action")
+        preview += drain(master)
+        text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", preview)
+        assert b"root comment #2" in text, text
+        saved = list(pathlib.Path(root).rglob("42.conversation.json"))
+        assert len(saved) == 1
+        book = json.loads(saved[0].read_text())
+        assert book["drafts"][0]["target"] == {"Inline": {"root_id": 2}}
+        assert book["drafts"][0]["body"] == "Reply to this review child"
+        assert book["journal"] == "Idle"
+        os.write(master, b"\x1b")
+        drain(master)
+        os.write(master, b"U")
+        wait_for(master, b"Resolve review thread DEMO_THREAD_2")
+        os.write(master, b"\x1b")
+        drain(master)
+        os.write(master, b"q")
+        drain(master)
+        assert process.wait(timeout=5) == 0
+        assert termios.tcgetattr(slave) == before
+        assert json.loads(saved[0].read_text()) == book
+        assert not list(pathlib.Path(root).rglob("42.json"))
+        print("REVIEW-GROUP-PTY PASS: one-row child navigation, exact inline reply root and thread-resolution preview, cancelled confirmation, independent saved reply and terminal restoration")
     finally:
         if process.poll() is None:
             process.kill()

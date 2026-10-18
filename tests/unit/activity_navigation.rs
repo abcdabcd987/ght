@@ -94,6 +94,7 @@ fn metadata_shares_author_row_and_long_suffix_is_reachable() {
     let mut events = demo::pull_request().discussion;
     events[2].author = "author\nwith\ttabs\u{1b}".into();
     if let DiscussionKind::Inline(location) = &mut events[2].kind {
+        location.review_id = None; // This test covers an ungrouped comment's metadata.
         location.path = Some(format!("{}FINAL_PATH_SUFFIX.rs", "long/".repeat(40)));
         location.in_reply_to = Some(77);
     }

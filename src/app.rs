@@ -628,7 +628,14 @@ impl App {
                 .and_then(|a| self.rows.iter().position(|r| r.contains_anchor(a)));
         }
     }
-    fn new_comment(&mut self) -> Result<()> {
+    pub fn can_comment(&self) -> bool {
+        self.comment_anchor().is_ok()
+    }
+    fn comment_anchor(&self) -> Result<LineAnchor> {
+        ensure!(
+            !self.diff_pending,
+            "Wait for the validated diff before editing a review"
+        );
         ensure!(self.focus == Focus::Content, "focus the diff first (Tab)");
         ensure!(
             self.content_view.contains(self.cursor),
@@ -644,11 +651,16 @@ impl App {
                 .is_some_and(|pr| pr.allows_review_anchor(&anchor)),
             "Local Git source is read-only for inline review publication; choose an original API patch line"
         );
-        let draft = self.draft.as_mut().context("draft store unavailable")?;
+        let draft = self.draft.as_ref().context("draft store unavailable")?;
         ensure!(
             !matches!(draft.submission, SubmissionState::Uncertain { .. }),
             "previous send uncertain; x exports"
         );
+        Ok(anchor)
+    }
+    fn new_comment(&mut self) -> Result<()> {
+        let anchor = self.comment_anchor()?;
+        let draft = self.draft.as_mut().context("draft store unavailable")?;
         let id = if let Some(c) = draft.comments.iter().find(|c| c.anchor == anchor) {
             c.id
         } else {
@@ -1134,6 +1146,16 @@ impl App {
         self.save_preferences()
     }
     pub fn rebuild_sidebar(&mut self) {
+        let top =
+            sidebar::entry_at_row(&self.sidebar_entries, self.sidebar_view.top).and_then(|i| {
+                let i = (i..self.sidebar_entries.len())
+                    .find(|&i| self.sidebar_entries[i].selectable())?;
+                Some((
+                    self.sidebar_entries[i].target.clone(),
+                    self.sidebar_view.top as isize
+                        - sidebar::row_range(&self.sidebar_entries, i).start as isize,
+                ))
+            });
         let selection_visible = sidebar::visible(
             &self.sidebar_entries,
             self.sidebar_cursor,
@@ -1177,6 +1199,23 @@ impl App {
                     .position(|e| e.file() == Some(self.file))
             })
             .unwrap_or(0);
+        if let Some((target, offset)) = top {
+            if let Some(i) = self.sidebar_entries.iter().position(|e| e.target == target) {
+                self.sidebar_view.top = sidebar::row_range(&self.sidebar_entries, i)
+                    .start
+                    .saturating_add_signed(offset.clamp(
+                        -1,
+                        self.sidebar_entries[i].height().saturating_sub(1) as isize,
+                    ));
+            } else if matches!(target, sidebar::Target::Activity(_))
+                && let Some(i) = self
+                    .sidebar_entries
+                    .iter()
+                    .position(|e| e.section() == Some(document::Section::Discussion))
+            {
+                self.sidebar_view.top = sidebar::row_range(&self.sidebar_entries, i).start;
+            }
+        }
         if selection_visible {
             sidebar::reveal(
                 &self.sidebar_entries,
@@ -1312,6 +1351,18 @@ impl App {
             })
     }
     fn reset_transient_activity(&mut self) {
+        if sidebar::entry_at_row(&self.sidebar_entries, self.sidebar_view.top).is_some_and(|i| {
+            matches!(
+                self.sidebar_entries[i].activity(),
+                Some(ActivityKey::Transient(_))
+            )
+        }) && let Some(i) = self
+            .sidebar_entries
+            .iter()
+            .position(|e| e.section() == Some(document::Section::Discussion))
+        {
+            self.sidebar_view.top = sidebar::row_range(&self.sidebar_entries, i).start;
+        }
         let section = self
             .rows
             .iter()

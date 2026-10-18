@@ -484,3 +484,37 @@ fn light_and_dark_composer_borders_have_explicit_theme_surfaces_and_overall_stay
         }
     }
 }
+
+#[test]
+fn narrow_unsaved_inline_editor_keeps_export_and_reload_meanings_local() {
+    for width in [55, 96] {
+        let (_dir, mut app) = fixture();
+        app.prefs.layout = DiffLayout::Split;
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        render(&mut terminal, &mut app);
+        select_replacement(&mut app, Side::Right);
+        press(&mut app, 'c');
+        app.unsaved = true;
+        let g = render(&mut terminal, &mut app);
+        let controls = text(
+            &terminal,
+            Rect::new(g.editor.x, g.editor.bottom() - 1, g.editor.width, 1),
+        );
+        assert!(
+            controls.contains("export") && controls.contains("reload"),
+            "{controls}"
+        );
+        assert!(
+            controls.contains("^X") || controls.contains("Ctrl+x"),
+            "{controls}"
+        );
+        assert!(
+            controls.contains("^R") || controls.contains("Ctrl+r"),
+            "{controls}"
+        );
+        let global = text(&terminal, Rect::new(0, 23, width, 1));
+        assert!(
+            !global.contains("export") && !global.contains("reload") && !global.contains("Esc")
+        );
+    }
+}

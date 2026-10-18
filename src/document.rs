@@ -41,6 +41,18 @@ pub enum RowPlacement {
     FullWidth,
     SplitRight,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewRail {
+    None,
+    Body,
+    End,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityRow {
+    Content,
+    Controls,
+    Notice,
+}
 /// The left column gets the floor half; one cell separates the two columns.
 pub fn split_right_width(width: usize) -> usize {
     width.saturating_sub(width.saturating_sub(1) / 2 + 1)
@@ -57,6 +69,9 @@ pub struct DocRow {
     pub statistics: Option<(u64, u64)>,
     pub gutter_digits: usize,
     pub placement: RowPlacement,
+    /// Display-only grouping; individual activity bands still own every action.
+    pub review_rail: ReviewRail,
+    pub activity_role: ActivityRow,
 }
 impl DocRow {
     fn prose(line: Line<'static>) -> Self {
@@ -72,6 +87,8 @@ impl DocRow {
             statistics: None,
             gutter_digits: 4,
             placement: RowPlacement::FullWidth,
+            review_rail: ReviewRail::None,
+            activity_role: ActivityRow::Content,
         }
     }
     fn divider(text: String, file: Option<usize>, band: Band) -> Self {
@@ -81,10 +98,11 @@ impl DocRow {
         row
     }
     pub fn is_divider(&self) -> bool {
-        matches!(
-            self.band,
-            Some(Band::Section(_) | Band::File | Band::Activity(..) | Band::Thread(..))
-        )
+        self.review_rail == ReviewRail::None
+            && matches!(
+                self.band,
+                Some(Band::Section(_) | Band::File | Band::Activity(..) | Band::Thread(..))
+            )
     }
     pub fn is_split_right(&self, layout: DiffLayout) -> bool {
         layout == DiffLayout::Split && self.placement == RowPlacement::SplitRight
@@ -111,6 +129,10 @@ impl DocRow {
         )
     }
     pub fn width(&self, layout: DiffLayout) -> usize {
+        if self.activity_role == ActivityRow::Notice {
+            // Paint-time local-state diagnostics remain horizontally reachable.
+            return 64;
+        }
         if self.left.is_some() || self.right.is_some() {
             let code = self
                 .left
@@ -135,6 +157,11 @@ impl DocRow {
                 .statistics
                 .map_or(0, |(a, d)| format!("+{a} −{d}").chars().count() + 2)
                 + unicode_width::UnicodeWidthStr::width(self.text.as_str())
+                + if self.review_rail == ReviewRail::None {
+                    0
+                } else {
+                    3
+                }
         }
     }
     pub fn selected_anchor(&self, layout: DiffLayout, side: Side) -> Option<&LineAnchor> {
@@ -363,6 +390,8 @@ fn diff_row(
         statistics: None,
         gutter_digits: 4,
         placement: RowPlacement::FullWidth,
+        review_rail: ReviewRail::None,
+        activity_role: ActivityRow::Content,
     }
 }
 /// Hunk ranges describe omitted context, never commentable source cells.
@@ -660,11 +689,7 @@ pub fn build_folded(
                 for index in comments {
                     let thread_start = rows.len();
                     let entry = &pr.discussion[index];
-                    let mut header = activity_heading(entry, theme);
-                    header.spans.push(Span::styled(
-                        " · e source · R reply",
-                        Style::default().fg(rgb(theme.muted)),
-                    ));
+                    let header = activity_heading(entry, theme);
                     let mut band =
                         DocRow::divider(header.to_string(), None, Band::Thread(entry.key(index)));
                     band.rich = Some(header);
@@ -674,6 +699,7 @@ pub fn build_folded(
                     } else {
                         prose(&mut rows, &entry.body, thread_width);
                     }
+                    activity_actions(&mut rows, entry, pr, theme, thread_width);
                     rows.push(DocRow::prose(Line::raw("")));
                     for row in &mut rows[thread_start..] {
                         row.placement = RowPlacement::SplitRight;
@@ -699,7 +725,7 @@ pub fn build_folded(
             DiscussionState::Loading => "Loading activity… Available entries appear below.",
             DiscussionState::Partial => "PARTIAL activity · some feeds are unavailable or limited.",
             DiscussionState::Complete => {
-                "Local time · posted-time order · undated last · not the complete GitHub event timeline."
+                "Local time · reviews grouped by submission · not the complete GitHub event timeline."
             }
         },
         width,
@@ -714,30 +740,194 @@ pub fn build_folded(
             width,
         );
     }
-    for (index, entry) in pr.discussion.iter().enumerate() {
+    for block in crate::activity::blocks(&pr.discussion) {
+        let index = block.entry;
+        let entry = &pr.discussion[index];
         rows.push(DocRow::prose(Line::raw("")));
         let header = activity_heading(entry, theme);
         let mut band = DocRow::divider(header.to_string(), None, Band::Activity(entry.key(index)));
         band.rich = Some(header);
         rows.push(band);
-        if let DiscussionKind::Inline(location) = &entry.kind {
-            recorded_context(&mut rows, location, theme, width);
-        }
-        if entry.body.trim().is_empty() {
-            rows.push(DocRow::prose(Line::styled(
-                "(No message)",
-                Style::default()
-                    .fg(rgb(theme.muted))
-                    .add_modifier(Modifier::ITALIC),
-            )));
-        }
-        if prefs.markdown {
-            markdown(&mut rows, &entry.body, width, theme);
+        let body_start = rows.len();
+        let body_width = if block.comments.is_empty() {
+            width
         } else {
-            prose(&mut rows, &entry.body, width);
+            width.saturating_sub(3)
+        };
+        if !entry.body.trim().is_empty() || block.comments.is_empty() {
+            activity_body(&mut rows, entry, pr, theme, body_width, prefs.markdown);
+        } else {
+            activity_actions(&mut rows, entry, pr, theme, body_width);
+        }
+        for index in &block.comments {
+            let child = &pr.discussion[*index];
+            rows.push(DocRow::prose(Line::raw("")));
+            let DiscussionKind::Inline(location) = &child.kind else {
+                unreachable!()
+            };
+            let mut header = Line::from(vec![
+                Span::styled(
+                    crate::activity::inline_location(location, false),
+                    Style::default()
+                        .fg(rgb(theme.fg))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · @{}", crate::activity::label(&child.author)),
+                    Style::default().fg(rgb(theme.muted)),
+                ),
+            ]);
+            if let Some(thread) = &location.thread {
+                header.spans.push(Span::styled(
+                    match thread.resolved {
+                        Some(true) => " · Resolved",
+                        Some(false) => " · Unresolved",
+                        None => " · Resolution unknown",
+                    },
+                    Style::default().fg(rgb(theme.muted)),
+                ));
+            }
+            if location.in_reply_to.is_some() {
+                header.spans.push(Span::styled(
+                    " · Reply",
+                    Style::default().fg(rgb(theme.muted)),
+                ));
+            }
+            let mut row =
+                DocRow::divider(header.to_string(), None, Band::Activity(child.key(*index)));
+            row.rich = Some(header);
+            rows.push(row);
+            activity_body(&mut rows, child, pr, theme, body_width, prefs.markdown);
+        }
+        if !block.comments.is_empty() {
+            for row in &mut rows[body_start..] {
+                row.review_rail = ReviewRail::Body;
+            }
+            let mut end = DocRow::prose(Line::raw(""));
+            end.review_rail = ReviewRail::End;
+            rows.push(end);
         }
     }
     rows
+}
+
+fn activity_body(
+    rows: &mut Vec<DocRow>,
+    entry: &DiscussionEntry,
+    pr: &PullRequest,
+    theme: &Theme,
+    width: usize,
+    rich: bool,
+) {
+    if let DiscussionKind::Inline(location) = &entry.kind {
+        recorded_context(rows, location, theme, width);
+    }
+    if entry.body.trim().is_empty() {
+        rows.push(DocRow::prose(Line::styled(
+            "(No message)",
+            Style::default()
+                .fg(rgb(theme.muted))
+                .add_modifier(Modifier::ITALIC),
+        )));
+    } else if rich {
+        markdown(rows, &entry.body, width, theme);
+    } else {
+        prose(rows, &entry.body, width);
+    }
+    activity_actions(rows, entry, pr, theme, width);
+}
+
+fn activity_actions(
+    rows: &mut Vec<DocRow>,
+    entry: &DiscussionEntry,
+    pr: &PullRequest,
+    theme: &Theme,
+    width: usize,
+) {
+    let mut line = Line::default();
+    let mut action = |key, label| {
+        if !line.spans.is_empty() {
+            line.spans.push(Span::raw(" · "));
+        }
+        line.spans.push(crate::shortcuts::key(theme, key));
+        line.spans.push(Span::raw(label));
+    };
+    match &entry.kind {
+        DiscussionKind::Inline(location) => {
+            if location
+                .thread
+                .as_ref()
+                .map(|t| t.root_id)
+                .or(location.in_reply_to)
+                .or(entry.id)
+                .is_some_and(|id| id > 0)
+            {
+                action("R", " Reply");
+            }
+            if let Some(thread) = &location.thread {
+                match thread.resolved {
+                    Some(false) if thread.can_resolve == Some(true) => action("U", " Resolve"),
+                    Some(true) if thread.can_unresolve == Some(true) => action("U", " Unresolve"),
+                    _ => {}
+                }
+                if thread.anchor(pr).is_some() {
+                    action("e", " Source");
+                }
+            }
+        }
+        _ => action("R", " Reply to PR"),
+    }
+    if let DiscussionKind::Inline(location) = &entry.kind {
+        let mut reason = |text| {
+            if !line.spans.is_empty() {
+                line.spans.push(Span::raw(" · "));
+            }
+            line.spans
+                .push(Span::styled(text, Style::default().fg(rgb(theme.muted))));
+        };
+        if !location
+            .thread
+            .as_ref()
+            .map(|t| t.root_id)
+            .or(location.in_reply_to)
+            .or(entry.id)
+            .is_some_and(|id| id > 0)
+        {
+            reason("Reply identity unavailable");
+        }
+        if let Some(thread) = &location.thread {
+            let permission = match thread.resolved {
+                Some(true) => thread.can_unresolve,
+                Some(false) => thread.can_resolve,
+                None => None,
+            };
+            if thread.resolved.is_none() {
+                reason("Resolution state unknown");
+            } else if permission == Some(false) {
+                reason("Resolution not permitted");
+            } else if permission.is_none() {
+                reason("Resolution permission unknown");
+            }
+            if thread.anchor(pr).is_none() {
+                reason(if thread.outdated == Some(true) {
+                    "Source outdated"
+                } else {
+                    "Source not in loaded diff"
+                });
+            }
+        } else {
+            reason("Thread/source metadata unavailable");
+        }
+    }
+    if !line.spans.is_empty() {
+        rows.extend(wrap_line(line, width).into_iter().map(|mut row| {
+            row.activity_role = ActivityRow::Controls;
+            row
+        }));
+        let mut notice = DocRow::prose(Line::default());
+        notice.activity_role = ActivityRow::Notice;
+        rows.push(notice);
+    }
 }
 
 pub fn ci_rows(ci: &crate::ci::Summary, width: usize, theme: &Theme) -> Vec<DocRow> {

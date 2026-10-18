@@ -506,6 +506,9 @@ fn parse_activity(value: &Value, feed: &str) -> DiscussionEntry {
             _ => PublishedReviewState::Unknown,
         }),
         "inline" => DiscussionKind::Inline(InlineLocation {
+            review_id: value["pull_request_review_id"]
+                .as_u64()
+                .filter(|&id| id > 0),
             path: value["path"]
                 .as_str()
                 .filter(|p| !p.is_empty())

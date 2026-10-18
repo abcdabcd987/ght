@@ -59,13 +59,15 @@ ght OWNER/REPO --pr 123 --no-local-git
   expanded details/summary) uses an inert HTML parser. No CSS/JavaScript, image
   downloads or browser layout. Fenced/inline code stays literal; raw mode retains
   the original markup. CRLF prose is normalized without enabling terminal controls.
-- Separated activity entries for conversation comments, reviews, and inline
-  comments/replies, ordered by posting time. Dates use the machine's local
+- Activity groups each submitted review's decision, overall message, and inline
+  comments by GitHub's explicit review ID. Top-level entries retain posting-time
+  order; children remain inside their review. Unmatched comments stay visible.
+  Dates use the machine's local
   timezone with its abbreviation (for example PDT/PST), on the same header line as the username
   and available location/ID metadata (horizontal scrolling reveals long headers).
-  Review decisions are
+  Grouped inline children omit their individual timestamps. Review decisions are
   bold and colored; empty review messages still retain their decision.
-  Undated entries are last, and failed/limited feeds remain visibly partial.
+  Undated top-level entries are last, and failed/limited feeds remain visibly partial.
   This is not the complete GitHub event timeline or an aggregate review status.
 - `C` shows/hides loaded inline comments beside their qualified current diff
   lines. In split view, comment cards occupy the right pane with matching blank
@@ -78,8 +80,11 @@ ght OWNER/REPO --pr 123 --no-local-git
   deduplicated loaded inline **comments**, including replies/resolved threads.
   Comment badges follow filenames without changing tree indentation. Zero-count
   badges are omitted; `[N+]` is a lower bound when discussion is partial.
-- Independent saved replies (`R`, `T`, `I`) and explicit thread-resolution
-  confirmation (`U`). These never alter your staged review. GitHub PR
+- Independent saved replies (`R`, `T`, `I`) and explicit resolve/unresolve
+  confirmation (`U`). Comment cards show local **R Reply**, **U Resolve/Unresolve**
+  and **e Source** keycaps when available, with local reasons for unavailable
+  actions. The bottom key bar is for global navigation; card/pane/dialog actions
+  stay with their content. These never alter your staged review. GitHub PR
   conversation comments are not native nested replies.
 - Unified or side-by-side patches, source line numbers, full-width line cursor,
   syntax highlighting, and selected-file or continuous all-files reading.
@@ -99,8 +104,10 @@ ght OWNER/REPO --pr 123 --no-local-git
 - Selectable PR Description and individual Activity destinations, with sidebar
   dividers separating description, changed files and activity. Known activity
   IDs survive refresh; missing destinations return to Activity rather than code.
-  Activity cards group three lines: bold username + event type, right-aligned
-  local date/time, and a message preview. Every line selects the same event.
+  Review and PR-comment cards use three lines: bold username + event type,
+  right-aligned local date/time, and an overall message preview. Review children
+  use one line each: `filename:line — comment preview`, with no individual time.
+  Each child keeps its own reply/thread/source target; grouping grants no authority.
   Uniform bold
   keycap hints, a blank split seam, and a compact preview-friendly theme picker.
 - Foldable diff files and manually toggled **local reviewed** marks with M/N
@@ -174,7 +181,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `D` | Drafts + staged-review overview; `Space` stages/unstages inline drafts; `PgUp/PgDn` or wheel over the preview scrolls its text |
 | `C` / `e` | Toggle inline comments in diff / jump selected current inline activity to source |
 | `R` / `T` | Reply to selected activity / compose a new PR conversation comment |
-| `I` / `U` | Saved reply drafts / preview resolving the selected inline thread |
+| `I` / `U` | Saved reply drafts / preview resolve or unresolve for the selected inline thread |
 | `Ctrl+s` in reply editor | Save and preview reply; only `y` in preview sends |
 | `Esc` in editor | Save text and return; never publish |
 | `Ctrl+s` in editor | Save; also stage an inline comment |
@@ -481,7 +488,7 @@ This is local persistence, not encrypted storage or cross-device backup.
 Conversation actions use `<PR>.conversation.json`, separate from
 `<PR>.json` review drafts. `I` opens saved replies; `Ctrl+x` exports that book.
 The same export-then-`Ctrl+r` recovery applies to concurrent reply conflicts.
-After an uncertain reply or resolve, inspect GitHub first, close all instances,
+After an uncertain reply, resolve, or unresolve, inspect GitHub first, close all instances,
 then use `--archive-conversation` (with the same repo/PR/state-dir) to preserve
 the book and journal before starting anew. Archival never retries a mutation.
 
@@ -523,7 +530,8 @@ Keep archives until you have verified the outcome.
   checking PR/base/head on every page and once afterward. Root-only GraphQL
   comment lookup is not a full thread-body fetch; REST feeds supply bounded
   bodies. Unmapped/outdated entries remain readable in Activity. No issue
-  browsing, per-thread collapse, or unresolve action yet.
+  browsing or per-thread collapse yet. Resolve/unresolve requires qualified
+  thread metadata, the respective permission, and explicit confirmation.
 - Inline replies, new PR conversation comments, and resolution use independent
   frozen previews, account/target preflight, durable intent, and checked receipts.
   Permission can change after preflight; failed/ambiguous outcomes stay uncertain.

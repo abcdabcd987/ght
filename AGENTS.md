@@ -45,9 +45,11 @@ from the current implementation. Newer explicit corrections override older desig
   context; dialogs must be compact and must not obscure content without a reason.
 - **Be consistent and selectively discoverable.** Familiar keyboard and mouse
   actions must agree across views; `[`/`]` resize width, not select runs. Show
-  relevant primary shortcuts at their point of use with consistent bold/background
-  keycaps. Do not put `[ / ] width` in CI log chrome or flood it with global controls.
-  Help supplements local cues; no F-key-only actions.
+  every available local action at its point of use with consistent bold/background
+  keycaps, including inline reply and resolve/unresolve. The bottom key bar is for
+  global navigation/actions only, not item-specific commands. Do not put `[ / ] width`
+  in CI log chrome or flood it with global controls. Help must never be required
+  to discover the ordinary action space; no F-key-only actions.
 - **Make visual hierarchy serve reading.** Use strong contrast, clear section
   boundaries, obvious selection/fold controls and readable prose/table widths.
   Keep overflow reachable and metadata compact; omit meaningless zero badges.

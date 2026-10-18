@@ -93,10 +93,11 @@ fn inline(
 }
 
 #[test]
-fn three_lines_share_a_card_surface_and_all_click_to_the_same_activity() {
+fn inline_sidebar_is_one_filename_preview_row_without_individual_timestamp() {
     for theme in ["github-light", "github-dark-default"] {
         let (_dir, mut app, mut t) = fixture();
         app.set_theme(theme).unwrap();
+        app.prefs.sidebar_width = 62;
         let target = inline(
             &mut app,
             Some("@@ -1 +1 @@\n-old\n+new\n"),
@@ -106,9 +107,9 @@ fn three_lines_share_a_card_surface_and_all_click_to_the_same_activity() {
         );
         let g = render(&mut t, &mut app);
         let range = sidebar::row_range(&app.sidebar_entries, app.sidebar_cursor);
-        assert_eq!(range.len(), 3);
+        assert_eq!(range.len(), 1);
         let y = g.sidebar.y + (range.start - g.sidebar_start) as u16;
-        for (offset, rail) in ["╭", "│", "╰"].into_iter().enumerate() {
+        for (offset, rail) in ["·"].into_iter().enumerate() {
             let y = y + offset as u16;
             assert_eq!(t.backend().buffer()[(g.sidebar.x, y)].symbol(), "▌");
             assert_eq!(t.backend().buffer()[(g.sidebar.x + 1, y)].symbol(), rail);
@@ -130,17 +131,14 @@ fn three_lines_share_a_card_surface_and_all_click_to_the_same_activity() {
             assert_eq!(app.rows[app.cursor].band, Some(Band::Activity(target)));
             assert_eq!(app.focus, Focus::Files);
         }
-        assert!(text(&t, Rect::new(g.sidebar.x, y, g.sidebar.width, 1)).contains("@reader"));
-        assert!(text(&t, Rect::new(g.sidebar.x, y + 1, g.sidebar.width, 1)).contains("2026-10"));
+        let row = text(&t, Rect::new(g.sidebar.x, y, g.sidebar.width, 1));
+        assert!(row.contains("historical.rs:1 — Please retain"));
+        assert!(!row.contains("@reader") && !row.contains("2026-10"));
         assert!(
             t.backend().buffer()[(g.sidebar.x + 3, y)]
                 .modifier
                 .contains(Modifier::BOLD)
         );
-        assert!(
-            text(&t, Rect::new(g.sidebar.x, y + 2, g.sidebar.width, 1)).contains("Please retain")
-        );
-        assert!(!text(&t, g.sidebar).contains("historical.rs"));
     }
 }
 

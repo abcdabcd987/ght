@@ -90,18 +90,25 @@ impl<T: Api> GitHub<T> {
                     .to_owned();
                 Ok(Receipt::Comment { id, url })
             }
-            Action::Resolve { thread_id } => {
+            Action::Resolve { thread_id } | Action::Unresolve { thread_id } => {
+                let resolve = matches!(&op.action, Action::Resolve { .. });
                 let value = self.api("graphql", Some(json!({
-                    "query":"query($id:ID!) { node(id:$id) { ... on PullRequestReviewThread { id isResolved viewerCanResolve pullRequest { number repository { nameWithOwner } } } } }",
+                    "query":"query($id:ID!) { node(id:$id) { ... on PullRequestReviewThread { id isResolved viewerCanResolve viewerCanUnresolve pullRequest { number repository { nameWithOwner } } } } }",
                     "variables":{"id":thread_id}
                 })))?;
                 ensure!(value.get("errors").is_none(), "thread preflight failed");
                 let node = &value["data"]["node"];
                 ensure!(
                     node["id"].as_str() == Some(thread_id)
-                        && node["isResolved"].as_bool() == Some(false)
-                        && node["viewerCanResolve"].as_bool() == Some(true),
-                    "thread unavailable, already resolved, or resolution not permitted"
+                        && node["isResolved"].as_bool() == Some(!resolve)
+                        && node[if resolve {
+                            "viewerCanResolve"
+                        } else {
+                            "viewerCanUnresolve"
+                        }]
+                        .as_bool()
+                            == Some(true),
+                    "thread unavailable, resolution state changed, or action not permitted"
                 );
                 ensure!(
                     node["pullRequest"]["number"].as_u64() == Some(op.number)
@@ -110,22 +117,46 @@ impl<T: Api> GitHub<T> {
                             .is_some_and(|s| s.eq_ignore_ascii_case(&op.repo)),
                     "thread belongs to a different PR"
                 );
-                let value = self.api("graphql", Some(json!({
-                    "query":"mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id isResolved } } }",
-                    "variables":{"id":thread_id}
-                })))?;
+                let query = if resolve {
+                    "mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id isResolved viewerCanResolve viewerCanUnresolve } } }"
+                } else {
+                    "mutation($id:ID!) { unresolveReviewThread(input:{threadId:$id}) { thread { id isResolved viewerCanResolve viewerCanUnresolve } } }"
+                };
+                let value = self.api(
+                    "graphql",
+                    Some(json!({
+                        "query":query,
+                        "variables":{"id":thread_id}
+                    })),
+                )?;
                 ensure!(
                     value.get("errors").is_none(),
                     "resolution failed; outcome uncertain"
                 );
-                let node = &value["data"]["resolveReviewThread"]["thread"];
+                let node = &value["data"][if resolve {
+                    "resolveReviewThread"
+                } else {
+                    "unresolveReviewThread"
+                }]["thread"];
                 ensure!(
                     node["id"].as_str() == Some(thread_id)
-                        && node["isResolved"].as_bool() == Some(true),
+                        && node["isResolved"].as_bool() == Some(resolve),
                     "resolution receipt mismatch; outcome uncertain"
                 );
-                Ok(Receipt::Resolved {
-                    thread_id: thread_id.clone(),
+                let can_resolve = node["viewerCanResolve"].as_bool();
+                let can_unresolve = node["viewerCanUnresolve"].as_bool();
+                Ok(if resolve {
+                    Receipt::Resolved {
+                        thread_id: thread_id.clone(),
+                        can_resolve,
+                        can_unresolve,
+                    }
+                } else {
+                    Receipt::Unresolved {
+                        thread_id: thread_id.clone(),
+                        can_resolve,
+                        can_unresolve,
+                    }
                 })
             }
         }

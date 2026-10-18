@@ -415,6 +415,9 @@ impl PublishedReviewState {
 /// Remote display metadata, deliberately not a LineAnchor.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InlineLocation {
+    /// Explicit REST review membership, for display grouping only.
+    #[serde(default)]
+    pub review_id: Option<u64>,
     pub path: Option<String>,
     pub line: Option<u32>,
     pub side: Option<Side>,
@@ -439,6 +442,8 @@ pub struct ThreadInfo {
     pub outdated: Option<bool>,
     pub resolved: Option<bool>,
     pub can_resolve: Option<bool>,
+    #[serde(default)]
+    pub can_unresolve: Option<bool>,
 }
 impl ThreadInfo {
     pub fn current_location<'a>(&'a self, pr: &PullRequest) -> Option<(&'a str, Side, u32)> {

@@ -16,7 +16,7 @@ impl<T: Api> GitHub<T> {
         let mut complete = false;
         for _ in 0..3 {
             let value = self.api("graphql", Some(json!({
-                "query": "query($owner:String!,$name:String!,$number:Int!,$after:String) { repository(owner:$owner,name:$name) { nameWithOwner pullRequest(number:$number) { number headRefOid baseRefOid reviewThreads(first:100,after:$after) { totalCount pageInfo { hasNextPage endCursor } nodes { id path line diffSide isOutdated isResolved viewerCanResolve comments(first:1) { totalCount pageInfo { hasNextPage } nodes { fullDatabaseId replyTo { id } } } } } } } }",
+                "query": "query($owner:String!,$name:String!,$number:Int!,$after:String) { repository(owner:$owner,name:$name) { nameWithOwner pullRequest(number:$number) { number headRefOid baseRefOid reviewThreads(first:100,after:$after) { totalCount pageInfo { hasNextPage endCursor } nodes { id path line diffSide isOutdated isResolved viewerCanResolve viewerCanUnresolve comments(first:1) { totalCount pageInfo { hasNextPage } nodes { fullDatabaseId replyTo { id } } } } } } } }",
                 "variables": {"owner":self.repo.owner(),"name":self.repo.name(),"number":number,"after":after}
             })))?;
             ensure!(value.get("errors").is_none(), "thread query failed");
@@ -87,6 +87,7 @@ impl<T: Api> GitHub<T> {
                         outdated: node["isOutdated"].as_bool(),
                         resolved: node["isResolved"].as_bool(),
                         can_resolve: node["viewerCanResolve"].as_bool(),
+                        can_unresolve: node["viewerCanUnresolve"].as_bool(),
                     },
                 );
             }

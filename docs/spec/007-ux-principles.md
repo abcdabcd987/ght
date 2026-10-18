@@ -70,8 +70,10 @@ as a substitute for ordinary navigation; preserve useful content behind previews
 ### 6. Discoverability means relevant cues, not more shortcut text
 
 Use familiar keys and support mouse interaction. Preserve the same meaning across
-views: `[`/`]` is sidebar resizing, not CI run selection. Put primary cues next to
-the thing they act on, consistently styled as bold/background keycaps.
+views: `[`/`]` is sidebar resizing, not CI run selection. Show all available local
+actions next to the thing they act on, consistently styled as bold/background
+keycaps. Inline comment cards must expose Reply and Resolve/Unresolve, not require
+Help or memorization. The bottom key bar is reserved for global, non-local actions.
 
 Do not promote every global command into every title/footer. In particular,
 `[ / ] width` does not belong in CI log chrome; width remains a layout operation.

@@ -83,7 +83,7 @@ pub fn items(category: usize) -> &'static [Item] {
             item("Reply to selected activity", "R", Char('R')),
             item("New PR conversation comment", "T", Char('T')),
             item("Saved reply drafts", "I", Char('I')),
-            item("Resolve selected thread", "U", Char('U')),
+            item("Resolve / unresolve selected thread", "U", Char('U')),
             item("Mark local reviewed-head checkpoint", "B", Char('B')),
             item("Changes since local checkpoint", "b", Char('b')),
         ],

@@ -441,7 +441,7 @@ fn resizing_wraps_prose_but_keeps_source_anchor() {
     assert!(
         app.rows
             .iter()
-            .filter(|r| r.anchor.is_none() && r.kind == LineKind::Meta && !r.is_divider())
+            .filter(|r| r.anchor.is_none() && r.kind == LineKind::Meta && r.band.is_none())
             // Authored demo table rows intentionally exceed prose width.
             .filter(|r| !r.text.starts_with(['┌', '│', '├', '└']))
             .all(|r| r.text.chars().count() <= geometry.content.width as usize)
@@ -628,7 +628,7 @@ fn dividers_fill_the_view_separate_files_and_never_acquire_source_anchors() {
         .collect();
     assert_eq!(
         dividers.len(),
-        6 + app.pr.as_ref().unwrap().discussion.len()
+        6 + crate::activity::blocks(&app.pr.as_ref().unwrap().discussion).len()
             + app
                 .rows
                 .iter()

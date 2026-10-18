@@ -232,80 +232,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     } else {
         format!("{conversation_safety} · {safety}")
     };
-    let controls = if app.ci.view.is_some() {
-        if app.ci.view.as_ref().is_some_and(|v| v.run_picker.is_some()) {
-            "`↑↓` choose run · `Enter` select · `Esc` cancel"
-        } else if app.ci.view.as_ref().is_some_and(|v| v.job.is_none()) {
+    // Object-specific controls belong to cards/panes/dialogs, never this global bar.
+    let controls =
+        if app.conversation.sending(app.busy) || (app.busy && app.review_dialog.is_some()) {
+            "Awaiting confirmed outcome"
+        } else if (app.unsaved && app.editor.is_some())
+            || (app.conversation.unsaved && app.conversation.active())
+        {
+            "Unsaved work · recovery controls in editor"
+        } else if app.conversation.active()
+            || app.review_dialog.is_some()
+            || app.editor.is_some()
+            || app.theme_picker.is_some()
+            || app.help
+            || app.diagnostics.is_some()
+            || app.menu.is_some()
+            || app.search.is_some()
+            || app.local.pane.is_some()
+            || app.ci.view.as_ref().is_some_and(|v| v.run_picker.is_some())
+        {
+            "`Esc` back"
+        } else if app.ci.view.is_some() {
             if app.ci_standalone.is_some() {
-                "`Esc` quit · `Tab` focus · `[]` width · `w` runs · `{}` attempts"
+                "`Esc` quit · `Tab` focus"
             } else {
-                "`Esc` PR · `Tab` focus · `[]` width · `w` runs · `{}` attempts"
+                "`Esc` PR · `Tab` focus"
             }
+        } else if app.page == Page::List {
+            "`Ctrl+r` refresh · `Ctrl+p` menu · `q` quit"
         } else {
-            "`n/N` group · `Space` toggle · `,/.` pages · `[]` width · `w` runs"
-        }
-    } else if app.conversation.active() {
-        if app.conversation.unsaved {
-            "Reply UNSAVED · `Ctrl+x` export · `Ctrl+r` reload"
-        } else if app.conversation.uncertain() {
-            "Conversation action UNCERTAIN · inspect GitHub before retry"
-        } else {
-            "Conversation · independent of staged review · `Esc` back"
-        }
-    } else if app.theme_picker.is_some() {
-        "`j/k` preview · `Enter` save · `Esc` cancel"
-    } else if app.review_dialog.is_some() {
-        if app.busy {
-            "Sending review · await outcome · `q` quit (outcome may be uncertain)"
-        } else if app.demo {
-            "DEMO · `Esc` back · `a/c/r` decision"
-        } else {
-            "`y` publish · `Esc` cancel · `a/c/r` decision"
-        }
-    } else if app.help {
-        "`↑↓` scroll · `←→` help pages · `Esc` close"
-    } else if app.diagnostics.is_some() {
-        "`↑↓` scroll · `PgUp/PgDn` page · `Esc` back"
-    } else if app.menu.is_some() {
-        "`↑↓` choose · `←→` menu · `Enter` open · `Esc` close"
-    } else if app.search.is_some() {
-        "`Enter` search · `Esc` cancel"
-    } else if app.editor.is_some() {
-        if app.unsaved {
-            "`Ctrl+x` export · `Ctrl+r` reload exported"
-        } else {
-            "`Ctrl+s` save/stage · `Ctrl+x` export"
-        }
-    } else if app.page == Page::List {
-        "`Enter` open · `↑↓` select · `Ctrl+r` retry · `Ctrl+p` menu"
-    } else if let Some(pane) = &app.local.pane {
-        match pane {
-            crate::reading::Pane::Document(_) if app.local.context.is_some() => {
-                "`j/k` move · `h/l` scroll · `o` expand/full · `Esc` back"
-            }
-            crate::reading::Pane::Document(_) => "`j/k` move · `h/l` scroll · `Esc` back",
-            crate::reading::Pane::Search(_) => {
-                "`j/k` select · `Enter` open · `/` new query · `Esc` back"
-            }
-            crate::reading::Pane::Query(_) => "`Enter` search · `Esc` back",
-            _ => "`Esc` back · `Ctrl+g` pause Git",
-        }
-    } else {
-        match app.focus {
-            Focus::Content
-                if app.current_anchor().is_none_or(|a| {
-                    app.pr.as_ref().is_none_or(|pr| !pr.allows_review_anchor(a))
-                }) =>
-            {
-                "`Tab` files · `p` description · `d` changes · `P` activity"
-            }
-            Focus::Content => "`Tab` files · `c` comment · `J/K` file · `z` reveal · `?` help",
-            Focus::Files => "`Tab` diff · `Enter` open/fold · `h/l` scroll · `[/]` resize",
-            Focus::Drafts => {
-                "`Enter` edit · `Space` stage · `PgUp/PgDn` text · `s` preview · `Tab` diff"
-            }
-        }
-    };
+            "`Tab` focus · `p` description · `d` changes · `P` activity"
+        };
     frame.render_widget(
         Paragraph::new(status_line(app, &theme)).style(Style::default().fg(
             if app.unsaved || app.draft_error.is_some() || app.conversation.unsaved {
@@ -360,7 +317,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     if app.ci.view.is_some() {
         ci::draw(frame, app, layout[1], &mut geometry, &theme);
     } else if app.page == Page::List {
-        let pane = block(" Open pull requests · first 100 ", true, &theme);
+        let pane = block(" Open pull requests · first 100 ", true, &theme)
+            .title_bottom(hints(&theme, "`↑↓` select · `Enter` open"));
         let inner = pane.inner(layout[1]);
         geometry.content = inner;
         frame.render_widget(pane, layout[1]);
@@ -411,12 +369,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             hints(
                 &theme,
                 if drafts {
-                    " Drafts · `Enter` edit "
+                    " Drafts · `Enter` edit · `Space` stage "
                 } else {
                     if app.prefs.tree {
-                        " Files · tree · `f` flat "
+                        " Files · `Enter` open/fold · `f` flat "
                     } else {
-                        " Files · flat · `f` tree "
+                        " Files · `Enter` open/fold · `f` tree "
                     }
                 },
             ),
@@ -441,6 +399,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                         title
                             .spans
                             .extend(hints(&theme, " (offscreen · `z`)").spans);
+                    }
+                    if canonical_keys_available(app) && app.can_comment() {
+                        title.spans.extend(hints(&theme, " · `c` Comment").spans);
                     }
                     title.spans.extend(hints(&theme, " · `/` search ").spans);
                     title
@@ -545,6 +506,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                         horizontal: app.horizontal,
                         side: app.side,
                         file_review: main_file_review(app, row),
+                        actions_blocked: app.conversation_action_block(),
+                        actions_active: canonical_keys_available(app),
                     },
                     &theme,
                     &mut colors,
@@ -651,7 +614,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             area.width.saturating_sub(2) as usize,
             Style::default().fg(accent),
         );
-        let controls = if area.width >= 50 {
+        let controls = if app.unsaved {
+            if area.width >= 44 {
+                "`Ctrl+x` export · `Ctrl+r` reload exported"
+            } else {
+                "`^X` export · `^R` reload"
+            }
+        } else if area.width >= 50 {
             if editor.anchor.is_some() {
                 "`Esc` save · `Ctrl+s` stage · `Ctrl+x` export"
             } else {
@@ -925,6 +894,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         );
         frame.render_widget(
             overlays::block(hints(&theme, " `↑↓` choose · `←→` menu "), &theme)
+                .title_bottom(hints(&theme, "`Enter` open · `Esc` close"))
                 .style(Style::default().fg(fg).bg(rgb(theme.panel))),
             area,
         );
@@ -979,6 +949,7 @@ fn draw_local(
         true,
         theme,
     )
+    .title_bottom(context_hint.map_or_else(Line::default, |text| hints(theme, text)))
     .style(Style::default().fg(rgb(theme.fg)).bg(rgb(theme.bg)));
     let inner = pane.inner(area);
     frame.render_widget(pane, area);
@@ -1119,6 +1090,8 @@ fn draw_local(
                         horizontal: doc.horizontal,
                         side: doc.side,
                         file_review: None,
+                        actions_blocked: None,
+                        actions_active: false,
                     },
                     theme,
                     colors,
@@ -1549,6 +1522,43 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                 continue;
             }
             if let Some(key) = entry.activity() {
+                if let crate::sidebar::Content::Inline {
+                    line,
+                    location_bytes,
+                    last_child,
+                } = &entry.content
+                {
+                    let cue = base.fg(rgb(if i == selected {
+                        theme.accent
+                    } else {
+                        theme.separator()
+                    }));
+                    frame.render_widget(
+                        Paragraph::new(match last_child {
+                            Some(true) => "└",
+                            Some(false) => "├",
+                            None => "·",
+                        })
+                        .style(cue),
+                        Rect::new(area.x + 1, y, 1, 1),
+                    );
+                    let (location, preview) = line.split_at(*location_bytes);
+                    let text = Line::from(vec![
+                        Span::styled(location, base.add_modifier(Modifier::BOLD)),
+                        Span::styled(preview, base),
+                    ]);
+                    frame.render_widget(
+                        Paragraph::new(viewport::window(
+                            &text,
+                            app.sidebar_horizontal,
+                            area.width.saturating_sub(4) as usize,
+                            base,
+                        ))
+                        .style(base),
+                        Rect::new(area.x + 3, y, area.width.saturating_sub(4), 1),
+                    );
+                    continue;
+                }
                 let color = app
                     .pr
                     .as_ref()
@@ -1562,7 +1572,18 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                     .unwrap_or(theme.muted);
                 for line_index in first_line..end_line {
                     let y = y + (line_index - first_line) as u16;
-                    let rail = ["╭", "│", "╰"][line_index];
+                    let has_children = matches!(
+                        &entry.content,
+                        crate::sidebar::Content::Activity {
+                            has_children: true,
+                            ..
+                        }
+                    );
+                    let rail = if has_children {
+                        ["╭", "│", "│"]
+                    } else {
+                        ["╭", "│", "╰"]
+                    }[line_index];
                     let cue = base.fg(rgb(if i == selected {
                         theme.accent
                     } else {
@@ -1783,6 +1804,8 @@ struct RowView {
     horizontal: usize,
     side: Side,
     file_review: Option<FileReview>,
+    actions_blocked: Option<&'static str>,
+    actions_active: bool,
 }
 impl From<&App> for RowView {
     fn from(app: &App) -> Self {
@@ -1792,6 +1815,8 @@ impl From<&App> for RowView {
             side: app.side,
             // Alternate local snapshots must not inherit main-PR progress.
             file_review: None,
+            actions_blocked: app.conversation_action_block(),
+            actions_active: canonical_keys_available(app),
         }
     }
 }
@@ -1822,6 +1847,25 @@ fn paint_row(
             Rect::new(right.x.saturating_sub(1), area.y, 1, area.height),
         );
         right
+    } else {
+        area
+    };
+    let area = if row.review_rail != crate::document::ReviewRail::None {
+        let indent = area.width.min(3);
+        frame.render_widget(
+            Paragraph::new(if row.review_rail == crate::document::ReviewRail::End {
+                " └─"
+            } else {
+                " │ "
+            })
+            .style(
+                Style::default()
+                    .fg(rgb(theme.separator()))
+                    .bg(rgb(theme.bg)),
+            ),
+            Rect::new(area.x, area.y, indent, area.height),
+        );
+        Rect::new(area.x + indent, area.y, area.width - indent, area.height)
     } else {
         area
     };
@@ -2067,9 +2111,35 @@ fn paint_row(
             .rich
             .clone()
             .unwrap_or_else(|| Line::raw(row.text.clone()));
+        if row.activity_role == crate::document::ActivityRow::Notice {
+            line = Line::styled(
+                if view.actions_active {
+                    view.actions_blocked.unwrap_or("")
+                } else {
+                    ""
+                },
+                Style::default().fg(rgb(theme.muted)),
+            );
+        } else if row.activity_role == crate::document::ActivityRow::Controls {
+            for span in &mut line.spans {
+                if span.style.bg.is_some()
+                    && (!view.actions_active
+                        || (view.actions_blocked.is_some()
+                            && matches!(span.content.trim(), "R" | "U")))
+                {
+                    span.style = Style::default()
+                        .fg(rgb(theme.muted))
+                        .add_modifier(Modifier::DIM);
+                }
+            }
+        }
         if selected {
             for span in &mut line.spans {
-                span.style = span.style.bg(bg);
+                if row.activity_role != crate::document::ActivityRow::Controls
+                    || span.style.bg.is_none()
+                {
+                    span.style = span.style.bg(bg);
+                }
             }
         }
         frame.render_widget(
@@ -2518,6 +2588,9 @@ mod discoverability_tests;
 #[cfg(test)]
 #[path = "../tests/unit/inline_editor.rs"]
 mod inline_editor_tests;
+#[cfg(test)]
+#[path = "../tests/unit/review_grouping.rs"]
+mod review_grouping_tests;
 #[cfg(test)]
 #[path = "../tests/unit/ui.rs"]
 mod tests;

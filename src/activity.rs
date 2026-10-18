@@ -1,6 +1,65 @@
 //! Read-only activity presentation. Remote metadata is never a source anchor.
 use crate::{domain::*, theme::Theme};
 
+/// Read-only projection. Indices always refer to the original discussion vector,
+/// including for transient keys; review membership never grants reply authority.
+pub struct Block {
+    pub entry: usize,
+    pub comments: Vec<usize>,
+}
+pub fn blocks(entries: &[DiscussionEntry]) -> Vec<Block> {
+    let mut reviews = std::collections::BTreeMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if matches!(entry.kind, DiscussionKind::Review(_))
+            && let Some(id) = entry.id.filter(|&id| id > 0)
+        {
+            reviews
+                .entry(id)
+                .and_modify(|index| *index = None)
+                .or_insert(Some(i));
+        }
+    }
+    let mut children = vec![Vec::new(); entries.len()];
+    let mut grouped = vec![false; entries.len()];
+    for (i, entry) in entries.iter().enumerate() {
+        if let DiscussionKind::Inline(location) = &entry.kind
+            && let Some(parent) = location
+                .review_id
+                .and_then(|id| reviews.get(&id))
+                .copied()
+                .flatten()
+        {
+            children[parent].push(i);
+            grouped[i] = true;
+        }
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !grouped[*i])
+        .map(|(i, _)| Block {
+            entry: i,
+            comments: std::mem::take(&mut children[i]),
+        })
+        .collect()
+}
+
+pub fn inline_location(location: &InlineLocation, compact: bool) -> String {
+    let path = location.path.as_deref().unwrap_or("Path unavailable");
+    let path = if compact {
+        path.rsplit('/').next().unwrap_or(path)
+    } else {
+        path
+    };
+    let coordinate = match location.line {
+        Some(line) => format!("{line}"),
+        None => location
+            .original_line
+            .map_or_else(|| "?".into(), |line| format!("{line} (old)")),
+    };
+    format!("{}:{coordinate}", label(path))
+}
+
 pub fn label(text: &str) -> String {
     safe_text(text).replace('\n', "⏎").replace('\t', "⇥")
 }

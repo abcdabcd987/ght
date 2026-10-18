@@ -8,6 +8,8 @@ human corrections and take precedence over historical interaction proposals.
 The [CI log and opening-latency investigation](design/030-ci-reading-diagnosis.md)
 records reproduced slice029 failures and the remaining correction order; it is
 diagnosis, not a claim that those fixes have shipped.
+The [review groups and local actions iteration](design/031-review-groups-and-local-actions.md)
+records exact review membership, contextual controls, and explicit unresolve confirmation.
 
 For the delivered slice, see [prototype qualification](design/008-prototype-qualification.md)
 and the [README](../README.md) for installation, keys, and recovery.

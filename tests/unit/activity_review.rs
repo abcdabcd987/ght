@@ -60,7 +60,7 @@ impl Api for ActivityApi {
         }
         anyhow::ensure!(endpoint.contains("/comments?"), "unexpected endpoint");
         Ok(json!([
-            {"id":7,"user":{"login":"inline"},"created_at":"2026-10-15T08:20:00Z","path":"src/cache.rs","line":null,"original_line":9,"side":"RIGHT","body":"**inline**","diff_hunk":"@@ -9 +9 @@\n-before\n+after\n"},
+            {"id":7,"pull_request_review_id":7,"user":{"login":"inline"},"created_at":"2026-10-15T08:20:00Z","path":"src/cache.rs","line":null,"original_line":9,"side":"RIGHT","body":"**inline**","diff_hunk":"@@ -9 +9 @@\n-before\n+after\n"},
             {"id":8,"created_at":"2026-10-15T08:21:00Z","path":"","line":0,"original_line":999999999999u64,"side":"FUTURE_SIDE","in_reply_to_id":7,"body":"reply","diff_hunk":{"unexpected":true}},
             {"id":null,"created_at":null,"in_reply_to_id":0,"body":"missing metadata"}
         ]))
@@ -157,6 +157,7 @@ fn available_feeds_preserve_typed_metadata_raw_bodies_and_utc_order() {
     };
     assert_eq!(entries[2].body, "**inline**");
     assert_eq!(location.line, None);
+    assert_eq!(location.review_id, Some(7));
     assert_eq!(location.original_line, Some(9));
     assert_eq!(
         location.diff_hunk.as_deref(),
@@ -218,7 +219,13 @@ fn activity_cards_are_separated_colored_and_never_source_targets() {
             );
             assert!(app.current_anchor().is_none());
             let painted = text(&t, Rect::new(g.content.x, g.content.y, g.content.width, 1));
-            assert!(painted.contains("─"));
+            assert!(
+                painted.contains(if row.review_rail == crate::document::ReviewRail::Body {
+                    "│"
+                } else {
+                    "─"
+                })
+            );
             if row.text.starts_with("APPROVED") {
                 let cell = &t.backend().buffer()[(g.content.x + 2, g.content.y)];
                 assert_eq!(cell.fg, rgb(app.theme().added));

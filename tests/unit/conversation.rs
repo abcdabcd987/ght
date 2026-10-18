@@ -12,10 +12,17 @@ struct ConversationApi {
     wrong_pr: bool,
     reply_is_not_root: bool,
     null_permission: bool,
+    false_permission: bool,
     already_resolved: bool,
     bad_receipt: bool,
     lost_response: bool,
     membership_url: Option<String>,
+    unresolves: Cell<usize>,
+    wrong_thread: bool,
+    wrong_state_receipt: bool,
+    null_thread: bool,
+    resolve_permission: Option<Option<bool>>,
+    unresolve_permission: Option<Option<bool>>,
 }
 impl Api for &ConversationApi {
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {
@@ -27,24 +34,45 @@ impl Api for &ConversationApi {
             let payload = payload.context("missing query")?;
             let query = payload["query"].as_str().unwrap();
             if query.starts_with("query") {
+                let default_permission = if self.null_permission {
+                    Value::Null
+                } else {
+                    json!(!self.false_permission)
+                };
                 return Ok(json!({"data":{"node":{
                     "id":"THREAD","isResolved":self.already_resolved,
-                    "viewerCanResolve":if self.null_permission { Value::Null } else { json!(true) },
+                    "viewerCanResolve":self.resolve_permission.map_or_else(|| default_permission.clone(),|p|json!(p)),
+                    "viewerCanUnresolve":self.unresolve_permission.map_or_else(|| default_permission.clone(),|p|json!(p)),
                     "pullRequest":{"number":pr,"repository":{"nameWithOwner":"example/demo"}}
                 }}}));
             }
+            let unresolve = query.contains("{ unresolveReviewThread(");
+            let resolve = query.contains("{ resolveReviewThread(");
             ensure!(
-                query.starts_with("mutation") && query.contains("resolveReviewThread"),
+                query.starts_with("mutation") && (unresolve ^ resolve),
                 "unexpected mutation"
             );
             self.mutations.set(self.mutations.get() + 1);
+            self.unresolves
+                .set(self.unresolves.get() + usize::from(unresolve));
             if self.lost_response {
                 anyhow::bail!("response lost after mutation");
             }
-            return Ok(if self.bad_receipt {
-                json!({"data":{"resolveReviewThread":null},"errors":[{"message":"failed"}]})
+            let field = if unresolve {
+                "unresolveReviewThread"
             } else {
-                json!({"data":{"resolveReviewThread":{"thread":{"id":"THREAD","isResolved":true}}}})
+                "resolveReviewThread"
+            };
+            return Ok(if self.bad_receipt {
+                json!({"data":{(field):null},"errors":[{"message":"failed"}]})
+            } else if self.null_thread {
+                json!({"data":{(field):{"thread":null}}})
+            } else {
+                json!({"data":{(field):{"thread":{
+                    "id": if self.wrong_thread { "OTHER" } else { "THREAD" },
+                    "isResolved": resolve ^ self.wrong_state_receipt,
+                    "viewerCanResolve":unresolve,"viewerCanUnresolve":resolve
+                }}}})
             });
         }
         if payload.is_none() {
@@ -137,6 +165,91 @@ fn frame(app: &mut App, width: u16, height: u16) -> (crate::ui::Geometry, String
             .map(|c| c.symbol())
             .collect(),
     )
+}
+
+#[test]
+fn conversation_preview_fits_short_content_and_scrolls_long_literal_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = app_at(temp.path());
+    app.conversation.dialog = Some(operation(Target::Inline { root_id: 7 }));
+    let (geometry, text) = frame(&mut app, 120, 40);
+    assert!(geometry.conversation.height < 16);
+    assert!(text.contains("exact message"));
+    assert!(!text.contains("Return to PR reading to use these actions"));
+
+    let Action::Reply(draft) = &mut app.conversation.dialog.as_mut().unwrap().action else {
+        unreachable!()
+    };
+    draft.body = (0..100)
+        .map(|n| format!("Literal line {n}: this complete message must remain reachable.\n"))
+        .collect::<String>()
+        + "FINAL-LITERAL-LINE";
+    let frozen = app.conversation.dialog.clone();
+    let (geometry, text) = frame(&mut app, 120, 40);
+    assert_eq!(geometry.conversation.height, 24);
+    assert!(text.contains("Literal line 0:"));
+    assert!(!text.contains("FINAL-LITERAL-LINE"));
+    for (width, height) in [(120, 40), (55, 12), (96, 30)] {
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut found = false;
+        // At 55x12 the final warning itself occupies the bottom viewport;
+        // one upward scroll must expose the final literal body line.
+        for _ in 0..2 {
+            let mut geometry = crate::ui::Geometry::default();
+            terminal
+                .draw(|f| geometry = crate::ui::draw(f, &mut app))
+                .unwrap();
+            let area = geometry.conversation;
+            let popup: String = (area.y..area.bottom())
+                .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+                .map(|point| terminal.backend().buffer()[point].symbol())
+                .collect();
+            assert!(
+                popup.contains("confirm") && popup.contains("cancel"),
+                "{popup}"
+            );
+            assert!(area.height <= 24 && area.bottom() <= height);
+            if popup.contains("FINAL-LITERAL-LINE") {
+                found = true;
+                break;
+            }
+            app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        }
+        assert!(
+            found,
+            "final literal body line unreachable at {width}x{height}"
+        );
+        assert_eq!(app.conversation.dialog, frozen);
+    }
+}
+
+#[test]
+fn conversation_preview_status_clears_obsolete_editor_cues_without_hiding_uncertainty() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = app_at(temp.path());
+    key(&mut app, 'T', false);
+    app.paste("Keep this independent reply");
+    key(&mut app, 's', true);
+    assert_eq!(app.status, "Conversation action preview · not sent");
+    let operation = app.conversation.dialog.clone().unwrap();
+    let saved = serde_json::to_value(&app.conversation.book).unwrap();
+    esc(&mut app);
+    assert_eq!(app.status, "Conversation preview closed · nothing sent");
+    assert_eq!(serde_json::to_value(&app.conversation.book).unwrap(), saved);
+    assert!(!app.conversation.active());
+
+    app.conversation
+        .book
+        .as_mut()
+        .unwrap()
+        .intent(&operation)
+        .unwrap();
+    app.conversation.dialog = Some(operation);
+    esc(&mut app);
+    assert!(app.conversation.uncertain());
+    assert!(app.status.contains("outcome uncertain"));
+    assert!(!app.status.contains("nothing sent"));
 }
 
 #[test]
@@ -609,18 +722,258 @@ fn confirmed_resolution_updates_activity_and_sidebar_without_changing_review() {
         operation: op.clone(),
         receipt: Receipt::Resolved {
             thread_id: thread_id.clone(),
+            can_resolve: Some(false),
+            can_unresolve: Some(true),
         },
     };
     let generation = app.begin(&effect);
     app.receive(generation, Ok(response));
     assert!(!app.conversation.active() && !app.conversation.uncertain());
     assert!(frame(&mut app, 200, 60).1.contains("Resolved"));
-    assert!(
-        app.sidebar_entries
-            .iter()
-            .any(|e| e.label().contains("resolved"))
-    );
+    assert!(app.sidebar_entries.iter().any(|e| e.label().contains('✓')));
     assert_eq!(serde_json::to_value(&app.draft).unwrap(), review);
     key(&mut app, 'U', false);
-    assert!(app.conversation.dialog.is_none());
+    assert!(
+        matches!(&app.conversation.dialog.as_ref().unwrap().action, Action::Unresolve { thread_id: id } if id == thread_id)
+    );
+    let effect = key(&mut app, 'y', false).unwrap();
+    let Effect::Conversation(op) = &effect else {
+        panic!()
+    };
+    let generation = app.begin(&effect);
+    app.receive(
+        generation,
+        Ok(Response::ConversationSubmitted {
+            operation: op.clone(),
+            receipt: Receipt::Unresolved {
+                thread_id: thread_id.clone(),
+                can_resolve: Some(true),
+                can_unresolve: Some(false),
+            },
+        }),
+    );
+    assert!(!app.conversation.uncertain());
+    assert!(!app.sidebar_entries.iter().any(|e| e.label().contains('✓')));
+    key(&mut app, 'U', false);
+    assert!(
+        matches!(&app.conversation.dialog.as_ref().unwrap().action,Action::Resolve{thread_id:id} if id==thread_id)
+    );
+    assert_eq!(serde_json::to_value(&app.draft).unwrap(), review);
+}
+
+#[test]
+fn unresolve_has_distinct_permission_preflight_mutation_and_verified_receipt() {
+    let mut op = operation(Target::Pr);
+    op.action = Action::Unresolve {
+        thread_id: "THREAD".into(),
+    };
+    for api in [
+        ConversationApi {
+            already_resolved: true,
+            resolve_permission: Some(Some(true)),
+            unresolve_permission: Some(Some(false)),
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            resolve_permission: Some(Some(true)),
+            unresolve_permission: Some(None),
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            null_permission: true,
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            false_permission: true,
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            wrong_pr: true,
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            wrong_account: true,
+            ..Default::default()
+        },
+        ConversationApi::default(),
+    ] {
+        assert!(
+            GitHub::with_api("example/demo".parse().unwrap(), &api)
+                .submit_conversation(&op)
+                .is_err()
+        );
+        assert_eq!(api.mutations.get(), 0);
+    }
+    let api = ConversationApi {
+        already_resolved: true,
+        resolve_permission: Some(Some(false)),
+        unresolve_permission: Some(Some(true)),
+        ..Default::default()
+    };
+    assert_eq!(
+        GitHub::with_api("example/demo".parse().unwrap(), &api)
+            .submit_conversation(&op)
+            .unwrap(),
+        Receipt::Unresolved {
+            thread_id: "THREAD".into(),
+            can_resolve: Some(true),
+            can_unresolve: Some(false)
+        }
+    );
+    assert_eq!(api.unresolves.get(), 1);
+    for api in [
+        ConversationApi {
+            already_resolved: true,
+            bad_receipt: true,
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            lost_response: true,
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            wrong_thread: true,
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            wrong_state_receipt: true,
+            ..Default::default()
+        },
+        ConversationApi {
+            already_resolved: true,
+            null_thread: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            GitHub::with_api("example/demo".parse().unwrap(), &api)
+                .submit_conversation(&op)
+                .is_err()
+        );
+        assert_eq!(api.unresolves.get(), 1);
+        assert_eq!(api.mutations.get(), 1);
+    }
+}
+
+#[test]
+fn unresolve_preview_is_frozen_and_wrong_receipts_preserve_uncertain_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_at(dir.path());
+    let DiscussionKind::Inline(location) = &mut app.pr.as_mut().unwrap().discussion[2].kind else {
+        panic!()
+    };
+    let thread = location.thread.as_mut().unwrap();
+    thread.resolved = Some(true);
+    thread.can_unresolve = Some(true);
+    app.jump_activity(ActivityKey::Remote(ActivitySource::Inline, 2));
+    key(&mut app, 'U', false);
+    let operation = app.conversation.dialog.clone().unwrap();
+    assert!(
+        matches!(&operation.action, Action::Unresolve { thread_id } if thread_id == "DEMO_THREAD_2")
+    );
+    let DiscussionKind::Inline(location) = &mut app.pr.as_mut().unwrap().discussion[2].kind else {
+        panic!()
+    };
+    location.thread.as_mut().unwrap().resolved = Some(false);
+    // A refreshed state cannot turn the already-previewed action into Resolve.
+    let effect = key(&mut app, 'y', false).unwrap();
+    assert!(matches!(&effect, Effect::Conversation(op) if op == &operation));
+    assert!(app.conversation.uncertain());
+    let before = serde_json::to_value(&app.conversation.book).unwrap();
+    for receipt in [
+        Receipt::Resolved {
+            thread_id: "DEMO_THREAD_2".into(),
+            can_resolve: None,
+            can_unresolve: None,
+        },
+        Receipt::Unresolved {
+            thread_id: "OTHER".into(),
+            can_resolve: None,
+            can_unresolve: None,
+        },
+    ] {
+        let mut book = app.conversation.book.clone().unwrap();
+        assert!(book.confirmed(&operation, receipt).is_err());
+        assert_eq!(serde_json::to_value(Some(book)).unwrap(), before);
+    }
+    assert!(key(&mut app, 'y', false).is_none());
+    assert!(key(&mut app, 'U', false).is_none());
+    assert!(app.conversation.uncertain());
+}
+
+#[test]
+fn old_resolved_receipts_reload_without_inventing_reverse_permission() {
+    let receipt: Receipt =
+        serde_json::from_value(json!({"Resolved":{"thread_id":"THREAD"}})).unwrap();
+    assert_eq!(
+        receipt,
+        Receipt::Resolved {
+            thread_id: "THREAD".into(),
+            can_resolve: None,
+            can_unresolve: None
+        }
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = DraftStore::new(dir.path().into()).unwrap();
+    let repo = "example/demo".parse().unwrap();
+    let mut book = Book::load(&store, &repo, 42, "demo").unwrap();
+    let op = book
+        .prepare(Action::Resolve {
+            thread_id: "THREAD".into(),
+        })
+        .unwrap();
+    book.intent(&op).unwrap();
+    book.confirmed(&op, receipt).unwrap();
+    let mut old = serde_json::to_value(&book).unwrap();
+    let fields = old["journal"]["Confirmed"]["receipt"]["Resolved"]
+        .as_object_mut()
+        .unwrap();
+    fields.remove("can_resolve");
+    fields.remove("can_unresolve");
+    store
+        .save_document(Book::path(&store, &repo, 42), &old)
+        .unwrap();
+    let loaded = Book::load(&store, &repo, 42, "demo").unwrap();
+    assert!(matches!(
+        loaded.journal,
+        Journal::Confirmed {
+            receipt: Receipt::Resolved {
+                can_resolve: None,
+                can_unresolve: None,
+                ..
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn failed_unresolve_intent_save_dispatches_nothing_and_preserves_resolved_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_at(dir.path());
+    let DiscussionKind::Inline(l) = &mut app.pr.as_mut().unwrap().discussion[2].kind else {
+        panic!()
+    };
+    l.thread.as_mut().unwrap().resolved = Some(true);
+    l.thread.as_mut().unwrap().can_unresolve = Some(true);
+    app.jump_activity(ActivityKey::Remote(ActivitySource::Inline, 2));
+    key(&mut app, 'U', false);
+    let book = serde_json::to_value(&app.conversation.book).unwrap();
+    let guard = crate::state::write_lock(dir.path()).unwrap();
+    assert!(key(&mut app, 'y', false).is_none());
+    assert_eq!(serde_json::to_value(&app.conversation.book).unwrap(), book);
+    assert!(!app.conversation.uncertain());
+    let DiscussionKind::Inline(l) = &app.pr.as_ref().unwrap().discussion[2].kind else {
+        panic!()
+    };
+    assert_eq!(l.thread.as_ref().unwrap().resolved, Some(true));
+    drop(guard);
 }

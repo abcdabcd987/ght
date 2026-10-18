@@ -19,19 +19,27 @@ pub struct Entry {
 #[derive(Clone, Debug)]
 pub enum Content {
     Label(String),
-    Activity([String; 3]),
+    Activity {
+        lines: [String; 3],
+        has_children: bool,
+    },
+    Inline {
+        line: String,
+        location_bytes: usize,
+        last_child: Option<bool>,
+    },
 }
 impl Entry {
     pub fn label(&self) -> &str {
         match &self.content {
-            Content::Label(s) => s,
-            Content::Activity(lines) => &lines[0],
+            Content::Label(s) | Content::Inline { line: s, .. } => s,
+            Content::Activity { lines, .. } => &lines[0],
         }
     }
     pub fn lines(&self) -> &[String] {
         match &self.content {
-            Content::Label(s) => std::slice::from_ref(s),
-            Content::Activity(lines) => lines,
+            Content::Label(s) | Content::Inline { line: s, .. } => std::slice::from_ref(s),
+            Content::Activity { lines, .. } => lines,
         }
     }
     pub fn height(&self) -> usize {
@@ -248,17 +256,68 @@ pub fn entries_with_ci(
         ),
         target: Target::Section(Section::Discussion),
     });
-    for (index, entry) in pr.discussion.iter().enumerate() {
-        out.push(Entry {
-            content: Content::Activity([
-                crate::activity::sidebar_label(entry),
-                crate::activity::date(entry),
-                crate::activity::preview(&entry.body),
-            ]),
-            target: Target::Activity(entry.key(index)),
-        });
+    for block in crate::activity::blocks(&pr.discussion) {
+        let entry = &pr.discussion[block.entry];
+        out.push(activity_entry(
+            entry,
+            block.entry,
+            None,
+            block.comments.len(),
+        ));
+        for (i, &index) in block.comments.iter().enumerate() {
+            out.push(activity_entry(
+                &pr.discussion[index],
+                index,
+                Some(i + 1 == block.comments.len()),
+                0,
+            ));
+        }
     }
     out
+}
+fn activity_entry(
+    entry: &DiscussionEntry,
+    index: usize,
+    last_child: Option<bool>,
+    children: usize,
+) -> Entry {
+    let content = if let DiscussionKind::Inline(location) = &entry.kind {
+        let location = crate::activity::inline_location(location, true);
+        Content::Inline {
+            location_bytes: location.len(),
+            line: format!(
+                "{location}{} — {}",
+                if matches!(&entry.kind, DiscussionKind::Inline(l) if l.thread.as_ref().is_some_and(|t| t.resolved == Some(true)))
+                {
+                    " ✓"
+                } else {
+                    ""
+                },
+                crate::activity::preview(&entry.body)
+            ),
+            last_child,
+        }
+    } else {
+        Content::Activity {
+            lines: [
+                crate::activity::sidebar_label(entry),
+                crate::activity::date(entry),
+                if children > 0 && entry.body.trim().is_empty() {
+                    format!(
+                        "{children} inline comment{}",
+                        if children == 1 { "" } else { "s" }
+                    )
+                } else {
+                    crate::activity::preview(&entry.body)
+                },
+            ],
+            has_children: children > 0,
+        }
+    };
+    Entry {
+        content,
+        target: Target::Activity(entry.key(index)),
+    }
 }
 #[cfg(test)]
 #[path = "../tests/unit/sidebar.rs"]

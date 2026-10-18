@@ -35,12 +35,14 @@ pub struct ReplyDraft {
 pub enum Action {
     Reply(ReplyDraft),
     Resolve { thread_id: String },
+    Unresolve { thread_id: String },
 }
 impl Action {
     pub fn label(&self) -> String {
         match self {
             Self::Reply(draft) => draft.target.label(),
             Self::Resolve { thread_id } => format!("Resolve review thread {thread_id}"),
+            Self::Unresolve { thread_id } => format!("Unresolve review thread {thread_id}"),
         }
     }
 }
@@ -63,8 +65,18 @@ impl Operation {
                             && u.host_str().is_some()
                             && u.username().is_empty()
                             && u.password().is_none()),
-                (Action::Resolve { thread_id }, Receipt::Resolved { thread_id: actual }) =>
-                    thread_id == actual,
+                (
+                    Action::Resolve { thread_id },
+                    Receipt::Resolved {
+                        thread_id: actual, ..
+                    },
+                )
+                | (
+                    Action::Unresolve { thread_id },
+                    Receipt::Unresolved {
+                        thread_id: actual, ..
+                    },
+                ) => thread_id == actual,
                 _ => false,
             },
             "receipt target/type mismatch"
@@ -89,7 +101,7 @@ impl Operation {
                     "reply/operation identity ordering invalid"
                 );
             }
-            Action::Resolve { thread_id } => ensure!(
+            Action::Resolve { thread_id } | Action::Unresolve { thread_id } => ensure!(
                 !thread_id.is_empty() && thread_id.len() <= 256,
                 "invalid thread ID"
             ),
@@ -100,8 +112,24 @@ impl Operation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Receipt {
-    Comment { id: u64, url: String },
-    Resolved { thread_id: String },
+    Comment {
+        id: u64,
+        url: String,
+    },
+    Resolved {
+        thread_id: String,
+        #[serde(default)]
+        can_resolve: Option<bool>,
+        #[serde(default)]
+        can_unresolve: Option<bool>,
+    },
+    Unresolved {
+        thread_id: String,
+        #[serde(default)]
+        can_resolve: Option<bool>,
+        #[serde(default)]
+        can_unresolve: Option<bool>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

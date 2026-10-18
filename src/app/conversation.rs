@@ -30,6 +30,20 @@ impl State {
     }
 }
 impl App {
+    pub fn conversation_action_block(&self) -> Option<&'static str> {
+        if self.unsaved {
+            Some("Reply/resolve locked: save or export review first")
+        } else if self.conversation_book().is_err() {
+            Some("Reply/resolve locked: draft store unavailable")
+        } else if self
+            .conversation_book()
+            .is_ok_and(|book| book.editable().is_err())
+        {
+            Some("Reply/resolve locked: previous action uncertain")
+        } else {
+            None
+        }
+    }
     pub(super) fn load_conversation(&mut self, number: u64) {
         self.conversation = match Book::load(&self.store, &self.repo, number, &self.account) {
             Ok(book) => State {
@@ -124,8 +138,7 @@ impl App {
         let id = self.conversation.book.as_mut().unwrap().open(target)?;
         self.edit_reply(id)?;
         self.save_conversation()?;
-        self.status =
-            "Reply draft · Esc saves locally · Ctrl+s previews (never sends directly)".into();
+        self.status = "Reply draft · saved locally · not sent".into();
         Ok(())
     }
     pub(super) fn prepare_resolution(&mut self) -> Result<()> {
@@ -140,14 +153,20 @@ impl App {
             .thread
             .as_ref()
             .context("Thread identity/permission unavailable; refresh activity")?;
-        ensure!(
-            thread.can_resolve == Some(true) && thread.resolved == Some(false),
-            "Resolution not available or thread already resolved"
-        );
-        self.conversation.dialog = Some(self.conversation_book()?.prepare(Action::Resolve {
-            thread_id: thread.node_id.clone(),
-        })?);
+        let action = match thread.resolved {
+            Some(false) if thread.can_resolve == Some(true) => Action::Resolve {
+                thread_id: thread.node_id.clone(),
+            },
+            Some(true) if thread.can_unresolve == Some(true) => Action::Unresolve {
+                thread_id: thread.node_id.clone(),
+            },
+            _ => anyhow::bail!(
+                "Thread action unavailable: permission/state unknown or denied; refresh activity"
+            ),
+        };
+        self.conversation.dialog = Some(self.conversation_book()?.prepare(action)?);
         self.conversation.scroll = 0;
+        self.status = "Conversation action preview · not sent".into();
         Ok(())
     }
     fn export_conversation(&mut self) -> Result<()> {
@@ -241,7 +260,7 @@ impl App {
             if key.code == KeyCode::Esc {
                 self.sync_conversation()?;
                 self.conversation.editor = None;
-                self.status = "Reply saved locally · I saved replies · no message sent".into();
+                self.status = "Reply saved locally · no message sent".into();
             } else if ctrl && key.code == KeyCode::Char('s') {
                 let id = editor.id;
                 self.sync_conversation()?;
@@ -255,6 +274,7 @@ impl App {
                 self.conversation.dialog = Some(book.prepare(Action::Reply(draft))?);
                 self.conversation.editor = None;
                 self.conversation.scroll = 0;
+                self.status = "Conversation action preview · not sent".into();
             } else {
                 editor.text.input(key);
                 self.sync_conversation()?;
@@ -269,6 +289,12 @@ impl App {
                         "Export and reload conflicting replies before closing"
                     );
                     self.conversation.dialog = None;
+                    self.status = if self.conversation.uncertain() {
+                        "Conversation outcome uncertain · inspect GitHub before any retry"
+                    } else {
+                        "Conversation preview closed · nothing sent"
+                    }
+                    .into();
                 }
                 KeyCode::Char('y') => {
                     ensure!(!self.demo, "Demo is read-only; no conversation action sent");
@@ -351,7 +377,20 @@ impl App {
         self.conversation.dialog = None;
         self.status = match result {
             Ok(()) => {
-                if let Receipt::Resolved { thread_id } = &receipt
+                let resolution = match &receipt {
+                    Receipt::Resolved {
+                        thread_id,
+                        can_resolve,
+                        can_unresolve,
+                    } => Some((thread_id, true, *can_resolve, *can_unresolve)),
+                    Receipt::Unresolved {
+                        thread_id,
+                        can_resolve,
+                        can_unresolve,
+                    } => Some((thread_id, false, *can_resolve, *can_unresolve)),
+                    _ => None,
+                };
+                if let Some((thread_id, resolved, can_resolve, can_unresolve)) = resolution
                     && let Some(pr) = &mut self.pr
                     && pr.summary.number == operation.number
                 {
@@ -360,7 +399,9 @@ impl App {
                             && let Some(thread) = &mut location.thread
                             && thread.node_id == *thread_id
                         {
-                            thread.resolved = Some(true);
+                            thread.resolved = Some(resolved);
+                            thread.can_resolve = can_resolve;
+                            thread.can_unresolve = can_unresolve;
                         }
                     }
                     self.rebuild_sidebar();
