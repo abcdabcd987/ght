@@ -71,7 +71,8 @@ ght OWNER/REPO --pr 123 --no-local-git
   unverified, or unavailable locations cannot jump. Recovered exact Git lines
   may be read, but never gain API publication authority. File badges count
   deduplicated loaded inline **comments**, including replies/resolved threads.
-  Zero-count badges are omitted; `[N+]` is a lower bound when discussion is partial.
+  Comment badges follow filenames without changing tree indentation. Zero-count
+  badges are omitted; `[N+]` is a lower bound when discussion is partial.
 - Independent saved replies (`R`, `T`, `I`) and explicit thread-resolution
   confirmation (`U`). These never alter your staged review. GitHub PR
   conversation comments are not native nested replies.

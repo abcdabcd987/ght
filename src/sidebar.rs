@@ -192,9 +192,9 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
                         .map_or(0, BTreeSet::len);
                     if count > 0 {
                         entry.content = Content::Label(format!(
-                            "[{count}{}] {}",
-                            if partial { "+" } else { "" },
-                            entry.label()
+                            "{} [{count}{}]",
+                            entry.label(),
+                            if partial { "+" } else { "" }
                         ));
                     }
                 }

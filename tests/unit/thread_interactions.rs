@@ -152,7 +152,7 @@ fn read_thread_metadata_qualifies_exact_current_side_and_big_root() {
             .find(|e| e.file() == Some(0))
             .unwrap()
             .label()
-            .starts_with("[2]")
+            .ends_with("[2]")
     );
     assert_eq!(
         entries
@@ -297,7 +297,7 @@ fn refresh_removed_thread_body_never_inherits_numeric_source_and_counts_deduplic
             .find(|e| e.file() == Some(0))
             .unwrap()
             .label()
-            .starts_with("[2]")
+            .ends_with("[2]")
     );
     let (_dir, mut app) = fixture(pr.clone());
     let row = app
@@ -362,6 +362,122 @@ fn zero_comment_badges_are_absent_in_flat_and_tree_sidebar_frames() {
                 }));
             }
         }
+    }
+}
+
+#[test]
+fn comment_badges_do_not_change_nested_filename_alignment_or_targets() {
+    for state in [DiscussionState::Complete, DiscussionState::Partial] {
+        let mut pr = demo::pull_request();
+        let directory = "lotus/lotus/trainer/kernels";
+        let names = ["a.rs", "b.rs", "c.rs"];
+        pr.files = names
+            .iter()
+            .map(|name| {
+                let mut file = pr.files[0].clone();
+                file.path = format!("{directory}/{name}");
+                file
+            })
+            .collect();
+        pr.discussion.clear();
+        for (file, count) in [(1, 1), (2, 12)] {
+            for i in 0..count {
+                pr.discussion.push(DiscussionEntry {
+                    id: Some(100 * file as u64 + i),
+                    author: "reviewer".into(),
+                    kind: DiscussionKind::Inline(InlineLocation {
+                        path: Some(pr.files[file].path.clone()),
+                        ..Default::default()
+                    }),
+                    posted_at: None,
+                    body: "Comment".into(),
+                });
+            }
+        }
+        pr.discussion_state = state;
+        let plain = sidebar::files(&pr.files, true, &Default::default());
+        let (_dir, mut app) = fixture(pr);
+        app.prefs.tree = true;
+        app.prefs.sidebar_width = 55;
+        app.rebuild_sidebar();
+        for entry in &plain {
+            let actual = app
+                .sidebar_entries
+                .iter()
+                .find(|e| e.target == entry.target)
+                .unwrap();
+            if entry.file().is_some_and(|i| i > 0) {
+                assert!(actual.label().starts_with(&format!("{} [", entry.label())));
+            } else {
+                assert_eq!(actual.label(), entry.label());
+            }
+        }
+        let suffix = if state == DiscussionState::Complete {
+            "[12]"
+        } else {
+            "[12+]"
+        };
+        let (terminal, geometry) = frame(&mut app, 180, 36);
+        let mut positions = Vec::new();
+        for (file, name) in names.iter().enumerate() {
+            let index = app
+                .sidebar_entries
+                .iter()
+                .position(|e| e.file() == Some(file))
+                .unwrap();
+            let y = geometry.sidebar.y
+                + (sidebar::row_range(&app.sidebar_entries, index).start - app.sidebar_view.top)
+                    as u16;
+            let line = cells(&terminal, geometry.sidebar.x, y, geometry.sidebar.width);
+            positions.push(line.find(name).unwrap());
+            if file == 2 {
+                assert!(line.contains(suffix), "{line}");
+            }
+            click(&mut app, &geometry, geometry.sidebar.x + 3, y);
+            assert_eq!(app.file, file);
+            assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(file));
+        }
+        assert!(positions.iter().all(|x| *x == positions[0]));
+
+        let parent = app
+            .sidebar_entries
+            .iter()
+            .position(|e| e.directory() == Some(directory))
+            .unwrap();
+        app.select_sidebar(parent);
+        app.toggle_directory();
+        assert!(app.sidebar_entries.iter().all(|e| e.file().is_none()));
+        app.toggle_directory();
+        let index = app
+            .sidebar_entries
+            .iter()
+            .position(|e| e.file() == Some(2))
+            .unwrap();
+        app.select_sidebar(index);
+        assert_eq!(app.file, 2);
+        assert!(app.sidebar_entries[index].label().ends_with(suffix));
+
+        // At minimum width the deep name/badge needs horizontal scrolling,
+        // but its complete suffix remains reachable without changing identity.
+        frame(&mut app, 55, 36);
+        let mut found = false;
+        for offset in 0..=app.sidebar_horizontal_limit {
+            app.sidebar_horizontal = offset;
+            let (terminal, geometry) = frame(&mut app, 55, 36);
+            let y = geometry.sidebar.y
+                + (sidebar::row_range(&app.sidebar_entries, index).start - app.sidebar_view.top)
+                    as u16;
+            let line = cells(&terminal, geometry.sidebar.x, y, geometry.sidebar.width);
+            if line.contains(suffix) {
+                assert!(!line.contains('›'));
+                click(&mut app, &geometry, geometry.sidebar.x + 3, y);
+                found = true;
+                break;
+            }
+        }
+        assert!(found);
+        assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(2));
+        assert_eq!(app.file, 2);
     }
 }
 
