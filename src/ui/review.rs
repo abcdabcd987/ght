@@ -128,11 +128,12 @@ pub(super) fn overview(app: &App, width: usize, theme: &Theme) -> Vec<Line<'stat
     };
     let staged = draft.comments.iter().filter(|c| c.staged).count();
     let excluded = draft.comments.len() - staged;
-    let controls = crate::shortcuts::hints(theme, "`Enter` edit · `Space` stage · `s` preview");
+    let controls =
+        crate::shortcuts::hints(theme, "`Enter` edit · `Space` stage · `s` finish review");
     if controls.width() <= width {
         out.push(controls);
     } else {
-        for text in ["`Enter` edit", "`Space` stage", "`s` preview"] {
+        for text in ["`Enter` edit", "`Space` stage", "`s` finish review"] {
             out.push(crate::shortcuts::hints(theme, text));
         }
     }

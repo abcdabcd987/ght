@@ -279,6 +279,41 @@ fn sidebar_drag_and_tree_hits_use_rendered_geometry_and_persist_width() {
         app.pr.as_ref().unwrap().files.len()
     );
 }
+
+#[test]
+fn sidebar_keyboard_resizing_cannot_accumulate_invisible_width() {
+    let (_dir, mut app) = fixture();
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|f| {
+            draw(f, &mut app);
+        })
+        .unwrap();
+    for _ in 0..80 {
+        press(&mut app, ']');
+    }
+    let mut before = Geometry::default();
+    terminal.draw(|f| before = draw(f, &mut app)).unwrap();
+    assert_eq!(app.prefs.sidebar_width, app.sidebar_width_limit);
+    press(&mut app, '[');
+    let mut after = Geometry::default();
+    terminal.draw(|f| after = draw(f, &mut app)).unwrap();
+    assert_eq!(after.divider + 4, before.divider);
+
+    // A previously wide preference must not make narrowing inert after resize.
+    app.prefs.sidebar_width = 180;
+    terminal.resize(Rect::new(0, 0, 80, 36)).unwrap();
+    terminal.draw(|f| before = draw(f, &mut app)).unwrap();
+    press(&mut app, '[');
+    terminal.draw(|f| after = draw(f, &mut app)).unwrap();
+    assert_eq!(after.divider + 4, before.divider);
+    assert_eq!(
+        crate::preferences::Preferences::load(std::path::Path::new(&app.state_path()))
+            .unwrap()
+            .sidebar_width,
+        app.prefs.sidebar_width
+    );
+}
 #[test]
 fn real_renderer_shows_diff_gutters_and_permanent_chrome() {
     let dir = tempfile::tempdir().unwrap();

@@ -3,6 +3,16 @@ use crate::ci::{CheckId, Context as CiContext, Read, Reply, Request, Summary, Vi
 use std::time::{Duration, Instant};
 
 impl App {
+    fn ci_clear_error(&mut self, read: Read) {
+        if self
+            .ci
+            .error
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == read)
+        {
+            self.ci.error = None;
+        }
+    }
     pub fn ci_context(&self) -> Option<CiContext> {
         if let Some(entry) = &self.ci_standalone {
             return Some(CiContext {
@@ -250,6 +260,7 @@ impl App {
         }
         match (request.read, result) {
             (Read::Report(key), Ok(Reply::Report(report))) if report.key == key => {
+                self.ci_clear_error(request.read);
                 self.ci.reports.insert(
                     key,
                     crate::ci::ReportSlot {
@@ -267,6 +278,9 @@ impl App {
                     Some("Mismatched check report; cached report is unchanged".into())
             }
             (Read::Summary, Ok(Reply::Summary(mut summary))) => {
+                if terminal {
+                    self.ci_clear_error(request.read);
+                }
                 if !terminal {
                     // Progress is additive, not proof that a later source is
                     // empty. Only the terminal qualified snapshot may remove
@@ -304,7 +318,9 @@ impl App {
                     .is_some_and(|v| v.run.is_none() && v.check.is_none() && v.select_first_run)
                     && let Some(run) = summary.runs.first()
                 {
+                    let error = self.ci.error.take();
                     self.ci.select_run(run.key);
+                    self.ci.error = error;
                 }
                 self.install_ci_summary(summary);
             }
@@ -363,7 +379,9 @@ impl App {
                     }
                 }
                 self.ci.detail = Some(detail);
-                self.ci.error = None;
+                if terminal {
+                    self.ci_clear_error(request.read);
+                }
                 if let Some(requested) = self.ci.view.as_ref().and_then(|v| v.requested_job) {
                     if let Some(index) = self
                         .ci
@@ -375,7 +393,9 @@ impl App {
                         .position(|j| j.key == requested)
                     {
                         let len = self.ci.detail.as_ref().unwrap().jobs.len() + 1;
+                        let error = self.ci.error.take();
                         self.ci.select_job(Some(requested));
+                        self.ci.error = error;
                         self.ci
                             .view
                             .as_mut()
@@ -400,7 +420,9 @@ impl App {
                         .and_then(|d| d.jobs.iter().find(|j| j.check_id == Some(id)))
                         .map(|j| j.key);
                     if job.is_some() {
+                        let error = self.ci.error.take();
                         self.ci.select_job(job);
+                        self.ci.error = error;
                         self.ci.view.as_mut().unwrap().check = None;
                     }
                 }
@@ -416,7 +438,7 @@ impl App {
                     }
                 }
                 self.ci.log = Some((key, log));
-                self.ci.error = None;
+                self.ci_clear_error(request.read);
             }
             (Read::Output(output), Ok(Reply::Output(page))) => {
                 if let Some(view) = &mut self.ci.view {
@@ -527,7 +549,7 @@ impl App {
                         view.requested_reveal = None;
                     }
                 }
-                self.ci.error = None;
+                self.ci_clear_error(request.read);
             }
             (Read::Output(output), Err(error)) => {
                 if let Some(view) = &mut self.ci.view {
@@ -781,6 +803,11 @@ impl App {
         }
         self.ci_sync_tree();
         match key.code {
+            KeyCode::Char('?') => {
+                self.help = true;
+                self.help_page = 3;
+                self.help_scroll = 0;
+            }
             KeyCode::Esc => {
                 if self.ci_standalone.is_some() {
                     self.quit = true;

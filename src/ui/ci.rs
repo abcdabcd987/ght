@@ -541,6 +541,7 @@ pub(super) fn draw(
     theme: &Theme,
 ) {
     app.ci_sync_tree();
+    let controls_available = pointer::input_owner(app) == pointer::InputOwner::Ci;
     let title = app.ci.view.as_ref().and_then(|v| v.run).map_or_else(
         || " CI · current-head checks ".into(),
         |key| {
@@ -586,10 +587,27 @@ pub(super) fn draw(
     } else {
         title
     });
-    title
-        .spans
-        .extend(hints(theme, " · `{` / `}` attempts · `w` runs").spans);
-    let outer = block(title, true, theme);
+    let view = app.ci.view.as_ref().unwrap();
+    let (previous, next) = view.run.map_or((false, false), |run| {
+        let latest = app
+            .ci_summary()
+            .filter(|s| s.loaded)
+            .and_then(|s| s.runs.iter().find(|r| r.key.id == run.id));
+        (
+            run.attempt > 1,
+            latest.is_some_and(|r| run.attempt < r.key.attempt),
+        )
+    });
+    for (enabled, text) in [
+        (previous, " · `{` previous attempt"),
+        (next, " · `}` next attempt"),
+        (!view.tree_focus, " · `w` runs"),
+    ] {
+        if controls_available && enabled {
+            title.spans.extend(hints(theme, text).spans);
+        }
+    }
+    let outer = block(title.clone(), true, theme);
     let inner = outer.inner(area);
     app.ci.view.as_mut().unwrap().sidebar_limit = inner.width.saturating_sub(20);
     frame.render_widget(outer, area);
@@ -631,7 +649,8 @@ pub(super) fn draw(
         .take(tree_area.height as usize)
     {
         let y = tree_area.y + (i - view.tree_scroll.top) as u16;
-        let hovered = item.target.is_some()
+        let hovered = controls_available
+            && item.target.is_some()
             && app
                 .pointer
                 .is_some_and(|(x, py)| py == y && x >= tree_area.x && x < tree_area.right());
@@ -673,11 +692,7 @@ pub(super) fn draw(
     } else {
         " Summary ".into()
     };
-    let content = block(name, !tree_focus, theme).title_bottom(if view.job.is_some() {
-        hints(theme, "`n/N` group · `Space` toggle")
-    } else {
-        Line::default()
-    });
+    let content = block(name, !tree_focus, theme);
     let content_area = content.inner(columns[1]);
     frame.render_widget(content, columns[1]);
     geometry.ci_content = content_area;
@@ -830,7 +845,8 @@ pub(super) fn draw(
             ),
         );
     }
-    if let Some((x, y)) = app.pointer
+    if controls_available
+        && let Some((x, y)) = app.pointer
         && content_area.contains((x, y).into())
     {
         let row = app.ci.view.as_ref().unwrap().scroll.top + (y - content_area.y) as usize;
@@ -851,10 +867,60 @@ pub(super) fn draw(
             );
         }
     }
+    // Snapshot after projection/follow/reveal have finalized the painted state.
+    // Register only authored chrome, never Markdown or arbitrary log text.
+    geometry.ci_owner = controls_available.then(|| pointer::ci_owner(app)).flatten();
+    if controls_available {
+        pointer::shortcuts(
+            frame,
+            app,
+            geometry,
+            &title,
+            Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1),
+            0,
+            None,
+        );
+        let view = app.ci.view.as_ref().unwrap();
+        if view.job.is_some() && !view.tree_focus {
+            let mut actions = Vec::new();
+            let selected = view
+                .group_rows
+                .iter()
+                .position(|(id, _)| Some(*id) == view.selected_group);
+            if selected.is_some() {
+                actions.push("`Space` toggle");
+            }
+            if selected.is_some_and(|i| i > 0) {
+                actions.push("`N` previous");
+            }
+            if !view.group_rows.is_empty() && selected.is_none_or(|i| i + 1 < view.group_rows.len())
+            {
+                actions.push("`n` next");
+            }
+            let mut footer = Line::default();
+            for (i, text) in actions.into_iter().enumerate() {
+                if i > 0 {
+                    footer.spans.push(Span::raw(" · "));
+                }
+                footer.spans.extend(hints(theme, text).spans);
+            }
+            let rect = Rect::new(
+                columns[1].x + 1,
+                columns[1].bottom() - 1,
+                columns[1].width.saturating_sub(2),
+                1,
+            );
+            frame.render_widget(Paragraph::new(footer.clone()), rect);
+            pointer::shortcuts(frame, app, geometry, &footer, rect, 0, None);
+        }
+    }
 }
 pub(super) fn mouse(app: &mut App, geometry: Geometry, mouse: crossterm::event::MouseEvent) {
     use crossterm::event::{MouseButton, MouseEventKind};
-    if app.input_suspended || geometry.ci_revision != app.ci.revision {
+    if app.input_suspended
+        || geometry.ci_revision != app.ci.revision
+        || geometry.ci_owner != pointer::ci_owner(app)
+    {
         return;
     }
     let point = (mouse.column, mouse.row).into();

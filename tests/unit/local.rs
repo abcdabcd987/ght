@@ -29,6 +29,9 @@ fn fixture() -> Fixture {
     fixture_with_lines(100)
 }
 fn fixture_with_lines(lines: usize) -> Fixture {
+    fixture_with_changes(lines, &[50])
+}
+fn fixture_with_changes(lines: usize, changes: &[usize]) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("origin");
     fs::create_dir(&repo).unwrap();
@@ -53,9 +56,15 @@ fn fixture_with_lines(lines: usize) -> Fixture {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "base"]);
     let base: Oid = git(&repo, &["rev-parse", "HEAD"]).try_into().unwrap();
-    let text = fs::read_to_string(repo.join("changed.rs"))
-        .unwrap()
-        .replace("let value_50 = 50;", "let value_50 = 500; // needle");
+    let text = changes.iter().fold(
+        fs::read_to_string(repo.join("changed.rs")).unwrap(),
+        |text, i| {
+            text.replace(
+                &format!("let value_{i} = {i};"),
+                &format!("let value_{i} = {}; // needle", i * 10),
+            )
+        },
+    );
     fs::write(repo.join("changed.rs"), text).unwrap();
     fs::write(repo.join("added.txt"), "new source\n").unwrap();
     git(&repo, &["add", "."]);
@@ -153,7 +162,16 @@ fn context_app(
     crate::app::App,
     crate::local_worker::Worker,
 ) {
-    let f = fixture_with_lines(lines);
+    context_app_from_fixture(fixture_with_lines(lines), lines)
+}
+fn context_app_from_fixture(
+    f: Fixture,
+    lines: usize,
+) -> (
+    tempfile::TempDir,
+    crate::app::App,
+    crate::local_worker::Worker,
+) {
     let mut file = f
         .store
         .file(&f.ready, "changed.rs", None, 3, &f.cancel, &f.progress)
@@ -222,6 +240,76 @@ fn press_context(app: &mut crate::app::App, code: crossterm::event::KeyCode) {
         code,
         crossterm::event::KeyModifiers::NONE,
     ));
+}
+
+#[test]
+fn expanding_an_unchanged_gap_keeps_its_reading_neighborhood_without_a_comment_anchor() {
+    use crate::{document::Band, preferences::DiffLayout, reading::Pane};
+    use crossterm::event::KeyCode;
+    for layout in [DiffLayout::Unified, DiffLayout::Split] {
+        for side in [Side::Left, Side::Right] {
+            let (_dir, mut app, mut worker) =
+                context_app_from_fixture(fixture_with_changes(300, &[50, 250]), 300);
+            app.prefs.layout = layout;
+            app.rebuild_rows();
+            let gap = app
+                .rows
+                .iter()
+                .position(
+                    |r| matches!(r.band, Some(Band::Gap { old, new }) if old > 30 && new > 30),
+                )
+                .unwrap();
+            let Some(Band::Gap { old, new }) = app.rows[gap].band else {
+                unreachable!()
+            };
+            let expected = if side == Side::Left { old } else { new };
+            app.select_content(gap, Some(side));
+            assert!(app.current_anchor().is_none());
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+            press_context(&mut app, KeyCode::Char('o'));
+            context_frame(&mut app, &mut worker, &mut terminal);
+            let Some(Pane::Document(document)) = &app.local.pane else {
+                unreachable!()
+            };
+            assert!(document.cursor > 0);
+            let anchor = document.rows[document.cursor]
+                .selected_anchor(layout, side)
+                .unwrap();
+            assert_eq!((anchor.side(), anchor.line()), (side, expected));
+            assert!(document.view.contains(document.cursor));
+            let Some(Pane::Document(document)) = &mut app.local.pane else {
+                unreachable!()
+            };
+            let gap = document
+                .rows
+                .iter()
+                .position(
+                    |r| matches!(r.band, Some(Band::Gap { old, new }) if old > 100 && new > 100),
+                )
+                .expect("expanded context still separates distant changes");
+            let expected = document.rows[gap].reading_position(layout, side).unwrap();
+            assert!(document.rows[gap].selected_anchor(layout, side).is_none());
+            document.cursor = gap;
+            document.side = side;
+            press_context(&mut app, KeyCode::Char('o'));
+            context_frame(&mut app, &mut worker, &mut terminal);
+            let Some(Pane::Document(document)) = &app.local.pane else {
+                unreachable!()
+            };
+            assert_eq!(
+                document.rows[document.cursor].reading_position(layout, side),
+                Some(expected)
+            );
+            assert!(document.cursor > 100 && document.view.contains(document.cursor));
+            press_context(&mut app, KeyCode::Char('c'));
+            assert!(
+                app.editor.is_none(),
+                "a read-only context gap grants no comment authority"
+            );
+            assert!(app.draft.as_ref().unwrap().comments.is_empty());
+        }
+    }
 }
 
 #[test]

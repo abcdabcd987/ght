@@ -337,9 +337,23 @@ pub struct Store {
     member: Option<Member>,
     whole: Option<Whole>,
     qualified: Option<(JobKey, String, serde_json::Value)>,
+    detail: Option<Detail>,
+    origin: Option<(JobKey, Option<Timestamp>)>,
     fallbacks: BTreeSet<(u64, OutputId)>,
 }
 impl Store {
+    /// Only terminal, complete metadata can qualify a frozen archive inventory.
+    /// Progressive/active metadata must be reacquired rather than frozen here.
+    pub(crate) fn remember_detail(&mut self, detail: Detail) {
+        self.detail = (!detail.run.status.active()
+            && detail.run.status != Status::Unknown
+            && detail
+                .jobs
+                .iter()
+                .all(|job| !job.status.active() && job.status != Status::Unknown)
+            && detail.warnings.is_empty())
+        .then_some(detail);
+    }
     pub fn prepare(&mut self, context: &crate::ci::Context, run: RunKey) {
         if self.bound.as_ref() != Some(&(context.clone(), run)) {
             *self = Self::default();
@@ -815,7 +829,16 @@ impl<A: Api> GitHub<A> {
                 )
             } else {
                 drop(direct);
-                let detail = self.ci_detail(key.run, head)?;
+                if store
+                    .detail
+                    .as_ref()
+                    .is_none_or(|detail| detail.run.key != key.run || detail.run.head != head)
+                {
+                    store.remember_detail(self.ci_detail(key.run, head)?);
+                }
+                let detail = store.detail.as_ref().context(
+                    "Step endpoint unavailable; no complete frozen-attempt inventory is available",
+                )?;
                 ensure!(
                     !detail.run.status.active() && detail.run.status != Status::Unknown,
                     "Step endpoint unavailable; archive waits for attempt completion. Whole-job paging remains available for completed jobs"
@@ -879,9 +902,8 @@ impl<A: Api> GitHub<A> {
                         matches.push(i);
                     }
                 }
-                if matches.len() != 1 {
-                    store.archive = None;
-                }
+                // A missing member does not invalidate a qualified archive.
+                // Keep its inventory for other steps instead of redownloading.
                 ensure!(
                     matches.len() == 1,
                     "Step output unavailable or ambiguous in archive; open Whole job (paged) below"
@@ -902,11 +924,22 @@ impl<A: Api> GitHub<A> {
                     "Frozen-attempt archive · complete member CRC validated".to_string(),
                 )
             };
-            let origin = self
-                .api
-                .range(&endpoint, 0, PAGE_BYTES)
-                .ok()
-                .and_then(|r| Log::first_timestamp(&r.bytes));
+            let origin = if let Some((job, origin)) = store.origin
+                && job == key
+            {
+                origin
+            } else {
+                let probe = self.api.range(&endpoint, 0, PAGE_BYTES);
+                check(cancel, Instant::now())?;
+                match probe {
+                    Ok(range) => {
+                        let origin = Log::first_timestamp(&range.bytes);
+                        store.origin = Some((key, origin));
+                        origin
+                    }
+                    Err(_) => None, // A transient failure is not cached absence.
+                }
+            };
             let token = fingerprint(&file, origin, cancel)?;
             store.member = Some(Member {
                 job: key,

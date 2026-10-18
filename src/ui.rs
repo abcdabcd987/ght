@@ -52,6 +52,7 @@ pub struct Geometry {
     pub ci_revision: u64,
     pub ci_tree_start: usize,
     pub ci_content_start: usize,
+    pub(crate) ci_owner: Option<pointer::CiOwner>,
     pub projection_generation: u64,
 }
 
@@ -107,14 +108,14 @@ fn status_line(app: &App, theme: &Theme) -> Line<'static> {
         (" · ? controls", " · `?` controls"),
         (" · Enter opens", " · `Enter` opens"),
         (
-            " · d changes · r review · s preview",
-            " · `d` changes · `r` review · `s` preview",
+            " · d changes · r review · s finish review",
+            " · `d` changes · `r` review · `s` finish review",
         ),
         (
-            " · D drafts · s review preview",
-            " · `D` drafts · `s` review preview",
+            " · D drafts · s finish review",
+            " · `D` drafts · `s` finish review",
         ),
-        (" · s review preview", " · `s` review preview"),
+        (" · s finish review", " · `s` finish review"),
         (" · n/N next/previous", " · `n/N` next/previous"),
     ];
     let mut line = Line::raw(safe_text(&app.status));
@@ -208,6 +209,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         width: size.width.saturating_sub(1),
         ..size
     };
+    app.sidebar_width_limit = size.width.saturating_sub(30).clamp(16, 200);
     let layout = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
@@ -428,7 +430,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         let mut content_title = if !canonical_keys_available(app) {
             Line::raw(" PR page ")
         } else if drafts {
-            hints(&theme, " Review drafts · `s` exact preview · `A` approval ")
+            hints(&theme, " Review drafts · `s` finish review · `A` approve ")
         } else {
             app.current_anchor().map_or_else(
                 || hints(&theme, " PR page · `d` changes · `/` search "),
@@ -2386,6 +2388,7 @@ pub fn mouse(
             .flatten()
             .find(|h| h.area.contains(point))
             && hit.input == pointer::input_owner(app)
+            && (hit.input != pointer::InputOwner::Ci || geometry.ci_owner == pointer::ci_owner(app))
             && hit
                 .owner
                 .is_none_or(|i| app.active_activity_rows().is_some_and(|r| r.contains(&i)))
@@ -2393,7 +2396,7 @@ pub fn mouse(
             return app.key(hit.key);
         }
     }
-    if app.ci.view.is_some() {
+    if app.ci.view.is_some() && pointer::input_owner(app) == pointer::InputOwner::Ci {
         ci::mouse(app, geometry, mouse);
         return None;
     }
@@ -2603,6 +2606,9 @@ pub fn mouse(
             }
             _ => {}
         }
+        return None;
+    }
+    if app.ci.view.is_some() {
         return None;
     }
     if app.resizing_sidebar {

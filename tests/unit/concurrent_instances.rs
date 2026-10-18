@@ -243,6 +243,10 @@ fn legacy_exclusive_and_maintenance_owners_exclude_new_instances() {
     let legacy = open_lock(&dir.path().join("profile.lock")).unwrap();
     legacy.try_lock_exclusive().unwrap();
     assert!(DraftStore::new(dir.path().into()).is_err());
+    // This intentionally raw legacy owner is not our LockGuard. Other parallel
+    // tests may fork while it is open; explicitly release the test-owned lock
+    // rather than waiting for every unrelated inherited description to close.
+    FileExt::unlock(&legacy).unwrap();
     drop(legacy);
     let maintenance = DraftStore::maintenance(dir.path().into()).unwrap();
     assert!(DraftStore::new(dir.path().into()).is_err());

@@ -25,6 +25,9 @@ from the current implementation. Newer explicit corrections override older desig
   Try appropriate alternative sources automatically (or concurrently when useful).
   One source failing is not a user-facing dead end while another can satisfy the
   task. Keep fallback content accurately scoped; never invent step/source identity.
+  A step click must remain a step: opening all-job output is not a per-step
+  fallback. Runtime job summaries are not Checks output. Audit original requests
+  against end-to-end behavior before calling a related implementation complete.
 - **Make reading continuous and anticipatory.** Show useful content promptly,
   reuse cached data, and prefetch likely next content. For logs, preload at least
   the next segment and fetch through ordinary scrolling; do not require `.` or

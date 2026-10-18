@@ -12,16 +12,56 @@ pub(crate) struct ShortcutHit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputOwner {
     Page,
+    Ci,
     Editor(EditTarget),
     Reply(u64),
     Overlay,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CiOwner {
+    generation: u64,
+    revision: u64,
+    run: Option<crate::ci::RunKey>,
+    job: Option<crate::ci::JobKey>,
+    check: Option<crate::ci::CheckId>,
+    group: Option<crate::ci::GroupId>,
+    tree_focus: bool,
+    tree_top: usize,
+    content_top: usize,
+}
+pub(super) fn ci_owner(app: &App) -> Option<CiOwner> {
+    let view = app.ci.view.as_ref()?;
+    Some(CiOwner {
+        generation: app.generation,
+        revision: app.ci.revision,
+        run: view.run,
+        job: view.job,
+        check: view.check,
+        group: view.selected_group,
+        tree_focus: view.tree_focus,
+        tree_top: view.tree_scroll.top,
+        content_top: view.scroll.top,
+    })
 }
 pub(super) fn input_owner(app: &App) -> InputOwner {
     if let Some(editor) = &app.editor {
         InputOwner::Editor(editor.target)
     } else if let Some(editor) = &app.conversation.editor {
         InputOwner::Reply(editor.id)
-    } else if canonical_keys_available(app) || app.ci.view.is_some() {
+    } else if app.review_dialog.is_some()
+        || app.theme_picker.is_some()
+        || app.menu.is_some()
+        || app.help
+        || app.diagnostics.is_some()
+        || app.search.is_some()
+        || app.local.pane.is_some()
+        || app.conversation.active()
+        || app.input_suspended
+    {
+        InputOwner::Overlay
+    } else if app.ci.view.is_some() {
+        InputOwner::Ci
+    } else if canonical_keys_available(app) {
         InputOwner::Page
     } else {
         InputOwner::Overlay

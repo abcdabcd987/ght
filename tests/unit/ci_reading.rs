@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 #[path = "ci_continuity.rs"]
 mod continuity;
+#[path = "ci_controls.rs"]
+mod controls;
 #[path = "ci_log_navigation.rs"]
 mod navigation;
 #[path = "ci_reports.rs"]

@@ -201,6 +201,96 @@ fn failed_progressive_metadata_retry_is_not_replaced_by_selected_check_report() 
 }
 
 #[test]
+fn successful_ci_reads_clear_only_their_own_terminal_error() {
+    let (_dir, mut app) = fixture();
+    app.open_ci(None).unwrap();
+    settle(&mut app);
+    let detail = app.ci.detail.clone().unwrap();
+    app.ci.error = Some((Read::Summary, "summary failed".into()));
+    app.ci.next = Some(Read::Detail(detail.run.key));
+    let request = app.ci_next().unwrap();
+    app.ci_receive(request.clone(), Ok(Reply::DetailProgress(detail.clone())));
+    assert_eq!(app.ci.error.as_ref().unwrap().0, Read::Summary);
+    app.ci_receive(request, Ok(Reply::Detail(detail.clone())));
+    assert_eq!(app.ci.error.as_ref().unwrap().0, Read::Summary);
+
+    let summary = app.ci_summary().unwrap().clone();
+    app.ci.next = Some(Read::Summary);
+    let request = app.ci_next().unwrap();
+    app.ci_receive(request.clone(), Ok(Reply::SummaryProgress(summary.clone())));
+    assert!(app.ci.error.is_some(), "progress is not a completed retry");
+    app.ci_receive(request, Ok(Reply::Summary(summary.clone())));
+    assert!(app.ci.error.is_none());
+
+    app.ci.error = Some((Read::Detail(detail.run.key), "jobs failed".into()));
+    replace_summary(&mut app, summary);
+    assert_eq!(
+        app.ci.error.as_ref().unwrap().0,
+        Read::Detail(detail.run.key)
+    );
+    app.ci.next = Some(Read::Detail(detail.run.key));
+    let request = app.ci_next().unwrap();
+    app.ci_receive(request, Ok(Reply::Detail(detail)));
+    assert!(app.ci.error.is_none());
+}
+
+#[test]
+fn automatic_job_resolution_preserves_an_unrelated_summary_error() {
+    for by_check in [false, true] {
+        let (_dir, mut app) = fixture();
+        app.open_ci(None).unwrap();
+        settle(&mut app);
+        let mut detail = app.ci.detail.take().unwrap();
+        let target = detail.jobs[0].key;
+        detail.jobs[0].check_id = Some(771);
+        let view = app.ci.view.as_mut().unwrap();
+        view.job = None;
+        if by_check {
+            view.check = Some(CheckId::Check(771));
+        } else {
+            view.requested_job = Some(target);
+        }
+        app.ci.error = Some((Read::Summary, "summary failed".into()));
+        app.ci.next = Some(Read::Detail(detail.run.key));
+        let request = app.ci_next().unwrap();
+        app.ci_receive(request.clone(), Ok(Reply::DetailProgress(detail.clone())));
+        assert_eq!(app.ci.view.as_ref().unwrap().job, Some(target));
+        assert_eq!(app.ci.error, Some((Read::Summary, "summary failed".into())));
+        app.ci_receive(request, Ok(Reply::Detail(detail)));
+        assert_eq!(app.ci.error, Some((Read::Summary, "summary failed".into())));
+    }
+}
+
+#[test]
+fn automatic_initial_run_selection_does_not_clear_background_detail_error() {
+    let (_dir, mut app) = fixture();
+    app.open_ci(None).unwrap();
+    settle(&mut app);
+    let summary = app.ci_summary().unwrap().clone();
+    let run = summary.runs[0].key;
+    // Restored initial-loading view after a background detail read failed.
+    let view = app.ci.view.as_mut().unwrap();
+    view.run = None;
+    view.job = None;
+    view.check = None;
+    view.select_first_run = true;
+    app.ci.error = Some((Read::Detail(run), "background jobs failed".into()));
+    app.ci.next = Some(Read::Summary);
+    let request = app.ci_next().unwrap();
+    app.ci_receive(request.clone(), Ok(Reply::SummaryProgress(summary.clone())));
+    assert_eq!(app.ci.view.as_ref().unwrap().run, Some(run));
+    assert_eq!(
+        app.ci.error,
+        Some((Read::Detail(run), "background jobs failed".into()))
+    );
+    app.ci_receive(request, Ok(Reply::Summary(summary)));
+    assert_eq!(
+        app.ci.error,
+        Some((Read::Detail(run), "background jobs failed".into()))
+    );
+}
+
+#[test]
 fn tree_paging_hits_stale_geometry_and_removed_top_keep_exact_owners() {
     for width in [55, 120] {
         let (_dir, mut app) = fixture();

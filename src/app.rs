@@ -103,6 +103,7 @@ pub struct App {
     pub sidebar_horizontal: usize,
     pub horizontal_limit: usize,
     pub sidebar_horizontal_limit: usize,
+    pub sidebar_width_limit: u16,
     pub row_width: usize,
     pub full_row_width: usize,
     pub paint_colors: theme::PaintColors,
@@ -192,6 +193,7 @@ impl App {
             sidebar_horizontal: 0,
             horizontal_limit: 0,
             sidebar_horizontal_limit: 0,
+            sidebar_width_limit: 200,
             row_width: 0,
             full_row_width: 0,
             paint_colors: Default::default(),
@@ -464,7 +466,7 @@ impl App {
                 {
                     "PR comparison changed. Old drafts retained; submission blocked. x exports; see README to archive safely.".into()
                 } else {
-                    "Loaded · d changes · r review · s preview".into()
+                    "Loaded · d changes · r review · s finish review".into()
                 };
             }
             Ok(Response::Submitted(receipt)) => {
@@ -1058,8 +1060,7 @@ impl App {
                                 self.local.context_cursor = doc
                                     .rows
                                     .get(doc.cursor)
-                                    .and_then(|r| r.selected_anchor(doc.layout, doc.side))
-                                    .map(|a| (a.side(), a.line()));
+                                    .and_then(|r| r.reading_position(doc.layout, doc.side));
                                 self.local.context =
                                     Some((file.clone(), crate::local::ContextSize::Full));
                                 self.local.request(
@@ -1365,6 +1366,16 @@ impl App {
     }
     pub fn set_sidebar_width(&mut self, width: u16) {
         self.prefs.sidebar_width = width.clamp(16, 200);
+    }
+    pub fn resize_sidebar(&mut self, delta: i16) {
+        let limit = self.sidebar_width_limit.max(16);
+        self.set_sidebar_width(
+            self.prefs
+                .sidebar_width
+                .min(limit)
+                .saturating_add_signed(delta)
+                .min(limit),
+        );
     }
     /// Non-source activity prose belongs to its typed header, not a numeric
     /// screen row. Reprojection may return to that header, never to nearby code.
@@ -1877,7 +1888,11 @@ impl App {
     }
     fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Effect>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.ci.view.is_some() {
+        if self.ci.view.is_some()
+            && !self.help
+            && self.theme_picker.is_none()
+            && self.diagnostics.is_none()
+        {
             self.ci_key(key)?;
             return Ok(None);
         }
@@ -1910,7 +1925,7 @@ impl App {
             } else if key.code == KeyCode::Esc {
                 self.sync_editor(false)?;
                 self.editor = None;
-                self.status = "Draft saved · D drafts · s review preview".into();
+                self.status = "Draft saved · D drafts · s finish review".into();
             } else if ctrl && key.code == KeyCode::Char('s') {
                 if overall {
                     self.preview_edited_review()?;
@@ -2236,7 +2251,13 @@ impl App {
                     .and_then(|pr| pr.files.get(selected_file))
                     .context("no selected file")?
                     .clone();
-                self.local.context_cursor = self.current_anchor().map(|a| (a.side(), a.line()));
+                // A gap has source coordinates for reading, not an API-authorized
+                // comment anchor. Preserve its adjacent hunk without manufacturing
+                // publication authority from the display landmark.
+                self.local.context_cursor = self
+                    .rows
+                    .get(self.cursor)
+                    .and_then(|r| r.reading_position(self.prefs.layout, self.side));
                 self.local.context = Some((file.clone(), crate::local::ContextSize::Expanded));
                 self.local.request(
                     crate::local_worker::Action::Context(file, crate::local::ContextSize::Expanded),
@@ -2330,13 +2351,11 @@ impl App {
                 self.save_preferences()?;
             }
             KeyCode::Char('[' | ']') => {
-                self.set_sidebar_width(self.prefs.sidebar_width.saturating_add_signed(
-                    if key.code == KeyCode::Char('[') {
-                        -4
-                    } else {
-                        4
-                    },
-                ));
+                self.resize_sidebar(if key.code == KeyCode::Char('[') {
+                    -4
+                } else {
+                    4
+                });
                 self.save_preferences()?;
             }
             KeyCode::Enter | KeyCode::Char(' ') if self.focus == Focus::Files => {

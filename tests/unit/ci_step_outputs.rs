@@ -3,6 +3,9 @@ use crate::github::ci_logs::{ByteRange, PAGE_BYTES, Store};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::atomic::AtomicBool;
 
+#[path = "ci_source_cache.rs"]
+mod source_cache;
+
 struct FilesApi {
     metadata: CiApi,
     archive: tempfile::NamedTempFile,

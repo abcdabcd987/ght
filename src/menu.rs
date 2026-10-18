@@ -76,10 +76,10 @@ pub fn items(category: usize) -> &'static [Item] {
         ],
         &[
             item("Comment on source", "c", Char('c')),
-            item("Overall review message", "r", Char('r')),
+            item("Finish review: message and decision", "r", Char('r')),
             item("Saved drafts", "D", Char('D')),
-            item("Preview review", "s", Char('s')),
-            item("Preview approval", "A", Char('A')),
+            item("Finish review", "s", Char('s')),
+            item("Finish review: Approve", "A", Char('A')),
             item("Reply to selected activity", "R", Char('R')),
             item("New PR conversation comment", "T", Char('T')),
             item("Saved reply drafts", "I", Char('I')),

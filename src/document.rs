@@ -174,6 +174,20 @@ impl DocRow {
         }
         .map(|c| &c.anchor)
     }
+    /// A reading landmark is not an API-authorized comment anchor. Gap rows
+    /// retain the following hunk's coordinates across context expansion.
+    pub fn reading_position(&self, layout: DiffLayout, side: Side) -> Option<(Side, u32)> {
+        self.selected_anchor(layout, side)
+            .map(|anchor| (anchor.side(), anchor.line()))
+            .or(match self.band {
+                Some(Band::Gap { old, new }) => match side {
+                    Side::Left if old > 0 => Some((Side::Left, old)),
+                    _ if new > 0 => Some((Side::Right, new)),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
     pub fn contains_anchor(&self, anchor: &LineAnchor) -> bool {
         self.anchor.as_ref() == Some(anchor)
             || self.left.as_ref().is_some_and(|c| &c.anchor == anchor)

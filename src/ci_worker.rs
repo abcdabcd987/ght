@@ -101,7 +101,12 @@ impl Worker {
                             let _ = tx.send((request.clone(), Ok(Reply::DetailProgress(value))));
                         }
                     })
-                    .map(Reply::Detail),
+                    .map(|detail| {
+                        if !cancelled.load(Ordering::Relaxed) {
+                            store.remember_detail(detail.clone());
+                        }
+                        Reply::Detail(detail)
+                    }),
                 Read::Log(key) => github.ci_log(key, &request.context.head).map(Reply::Log),
                 Read::Report(key) => github
                     .ci_report(key, &request.context.head)
