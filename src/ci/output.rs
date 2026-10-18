@@ -75,6 +75,7 @@ impl OutputBuffer {
         let end = page.next.unwrap_or(page.total);
         if page.output != self.first().output
             || page.token != self.first().token
+            || page.source != self.first().source
             || (page.next.is_some() && end <= page.start)
             || self.end_for(page.start).is_some_and(|known| known != end)
             || (self.previous() == Some(page.start) && page.next != Some(self.first().start))

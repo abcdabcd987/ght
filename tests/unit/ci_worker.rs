@@ -40,6 +40,7 @@ fn changing_job_to_no_read_cancels_without_blocking_and_rejects_queued_completio
         let cancelled = cancel.clone();
         let ended = joined.clone();
         let delivery = worker.tx.clone();
+        let active_request = old.clone();
         let handle = thread::spawn(move || {
             ready.send(()).unwrap();
             while !cancelled.load(Ordering::Relaxed) {
@@ -56,6 +57,8 @@ fn changing_job_to_no_read_cancels_without_blocking_and_rejects_queued_completio
         });
         started.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.active = Some(Active {
+            request: active_request,
+            progress: Default::default(),
             cancel: cancel.clone(),
             handle,
         });
@@ -101,6 +104,12 @@ fn queued_read_cancelled_before_finished_worker_is_reaped_never_launches() {
     let (release, released) = mpsc::sync_channel(0);
     let cancel = Arc::new(AtomicBool::new(false));
     worker.active = Some(Active {
+        request: Request {
+            context: app.ci_context().unwrap(),
+            serial: 0,
+            read: Read::Detail(run),
+        },
+        progress: Default::default(),
         cancel: cancel.clone(),
         handle: thread::spawn(move || {
             released.recv().unwrap();

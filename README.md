@@ -289,25 +289,36 @@ pauses. Nested explicit GitHub log groups remain separate from metadata-backed
 steps. Active-job presentation defaults open; this does not change
 log availability. `n`/`N` selects visible groups, `Space`/`Enter` or a header click
 toggles one, and `z`/`Z` collapses/expands loaded output. Manual folding pauses follow;
-explicit choices survive status polling, theme changes and resizing. These are
-real step identities, not step boundaries guessed from timestamps or group titles.
+explicit choices survive status polling, theme changes and resizing. Headers use
+actual step identities; reconstructed output is explicitly distinguished below.
 
 Step acquisition prefers the documented selective endpoint (zero-based position),
 then a frozen completed-attempt ZIP member (actual step number). Archives may omit
 step files and the selective endpoint may return 404. Ambiguous job-name mappings,
 partial job lists, unsupported ZIP metadata and missing members prevent unsafe
 member selection. There is no all-job log card: each activation stays with its
-selected step. If neither exact source succeeds, that step shows its own
-unavailable/retry state; combined job bytes are never substituted. This preserves
-step selection but does not recover missing step boundaries or establish that all
-GitHub executions expose a usable selective source.
+selected step. When neither exact source succeeds, a uniquely associated completed
+job log can supply **Reconstructed from job log** output: a bounded scanner aligns
+runner execution envelopes with ordered step metadata and returns only an
+unambiguous, bracketed span. Command-prelude endings are not execution endings;
+nested action commands stay within their parent step. Unresolved regions remain
+locally unavailable rather than donating unrelated output to a neighboring step.
+Reconstruction is a labeled reading aid, not authoritative per-line provenance
+or support for every runner format. Its index is reused across selections;
+known exact archive members take precedence. Explicit initial-read retry resets
+acquisition, allowing newly available sources to be discovered.
 
 Large output bypasses the generic 64 MiB collector. Private disk spools and
 256 KiB / 8,000-line segments bound each read. The reader prefetches one adjacent
 segment and retains a bounded neighborhood (768 KiB / 24,000 lines), protecting
 visible body lines and carrying qualified folded headers. Ordinary scrolling
 crosses boundaries; expanding an evicted folded group reloads its original body.
-Loading, retry, limits and confirmed EOF appear at the affected edge.
+Loading, retry, limits and confirmed EOF appear at the affected edge. Loading
+placeholders show downloaded body bytes / total when the server supplies a
+validated size, or bytes received when it does not. Preparing/indexing are separate
+phases, not download completion or log EOF. Progress stays visible despite source
+horizontal scrolling; a bottom-edge step header temporarily carries its own compact
+counter without moving the viewport. Readable content remains in place.
 The underlying whole-job adapter uses validated HTTP 206 ranges, stable total size and a strong
 ETag. Changed objects restart visibly rather than mixing bytes; missing/poisoned
 spools replay from the origin under the same validator. This adapter is not a

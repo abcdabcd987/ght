@@ -64,6 +64,11 @@ The screenshot uses offline demo data, not the user's real job.
 
 ## Still open — not satisfied by this increment
 
+This section records the 034/035 boundary. The supplied completed-job reading
+limitation is subsequently addressed by the labeled reconstruction in
+[036](036-reconstructed-steps-and-progress.md); the other three requirements
+remain separate.
+
 1. **Actual per-step retrieval for the supplied job:** its verified sources still
    do not provide exact step bytes. The UI now preserves the selected step and
    reports unavailable; it no longer substitutes job-wide bytes. Correcting that
@@ -76,10 +81,11 @@ The screenshot uses offline demo data, not the user's real job.
    Aggregate libtest summaries cannot establish unique failed-test identities or
    deduplicate retries; failed checks/jobs are not substitutes.
 
-The next source-qualification step needs an authorized signed-in GitHub web
-inspection. Read-only Comet permission was requested and remains pending; no
-browser session or cookies have been accessed or exported. This is not a claim
-that ordinary GitHub API access is unavailable: the configured CLI works.
+The user subsequently authorized read-only Comet inspection. All eleven emitted
+step routes returned readable content, independently establishing the oracle for
+036. No browser credentials, cookies or signed URLs were exported. Ordinary API
+access also works, but both CLI and direct HTTP probes returned 404 for the
+selective step route; this is not just a CLI failure.
 
 ## Live evidence collected before implementation
 

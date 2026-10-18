@@ -10,11 +10,13 @@ use std::{
 };
 mod ci;
 pub(crate) mod ci_logs;
+mod ci_reconstruct;
 mod conversation;
 mod threads;
 
 /// A narrow effect boundary; the real adapter uses a fixed gh subprocess.
 pub trait Api {
+    fn log_phase(&self, _phase: crate::transfer::Phase) {}
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value>;
     fn bytes(&self, _endpoint: &str) -> Result<Vec<u8>> {
         bail!("Raw downloads unavailable in this transport")
@@ -39,12 +41,19 @@ pub trait Api {
 pub struct GhApi {
     host: String,
     cancel: Arc<AtomicBool>,
+    progress: Option<crate::transfer::Shared>,
 }
 impl Api for GhApi {
+    fn log_phase(&self, phase: crate::transfer::Phase) {
+        if let Some(progress) = &self.progress {
+            *progress.lock().unwrap() = crate::transfer::Progress::phase(phase);
+        }
+    }
     fn download(&self, endpoint: &str, file: std::fs::File, limit: usize) -> Result<()> {
         let mut command = self.log_command(endpoint);
-        command.arg("--allow-escape-sequences");
-        crate::process::download(command, file, &self.cancel, limit)
+        command.args(["--include", "--allow-escape-sequences"]);
+        self.log_phase(crate::transfer::Phase::Connecting);
+        crate::process::download_http(command, file, &self.cancel, limit, self.progress.clone())
     }
     fn range(&self, endpoint: &str, start: u64, length: usize) -> Result<ci_logs::ByteRange> {
         use std::io::{Read, Seek};
@@ -175,8 +184,16 @@ impl GitHub<GhApi> {
     pub fn new(repo: Repo, host: String, cancel: Arc<AtomicBool>) -> Self {
         Self {
             repo,
-            api: GhApi { host, cancel },
+            api: GhApi {
+                host,
+                cancel,
+                progress: None,
+            },
         }
+    }
+    pub fn with_log_progress(mut self, progress: crate::transfer::Shared) -> Self {
+        self.api.progress = Some(progress);
+        self
     }
 }
 impl<T: Api> GitHub<T> {

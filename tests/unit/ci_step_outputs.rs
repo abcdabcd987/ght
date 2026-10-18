@@ -3,6 +3,8 @@ use crate::github::ci_logs::{ByteRange, PAGE_BYTES, Store};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::atomic::AtomicBool;
 
+#[path = "ci_download.rs"]
+mod downloads;
 #[path = "ci_source_cache.rs"]
 mod source_cache;
 #[path = "ci_step_contract.rs"]
@@ -335,7 +337,7 @@ fn ci_step_headers_load_lazily_and_collapsing_rejects_late_delivery() {
     );
     let request = app.ci_next().unwrap();
     assert!(matches!(request.read, Read::Output(_)));
-    assert!(frame(&mut app, 120, 36).0.contains("Loading output"));
+    assert!(frame(&mut app, 120, 36).0.contains("Locating log output"));
     press(&mut app, KeyCode::Char(' '));
     app.ci_receive(request.clone(), demo::ci_reply(&request));
     assert!(app.ci.view.as_ref().unwrap().output_pages.is_empty());
@@ -343,7 +345,7 @@ fn ci_step_headers_load_lazily_and_collapsing_rejects_late_delivery() {
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Err("Denied".into()));
     let text = frame(&mut app, 120, 36).0;
-    assert!(text.contains("Unavailable: Denied") && !text.contains("Loading output"));
+    assert!(text.contains("Unavailable: Denied") && !text.contains("Locating log output"));
     assert_eq!(serde_json::to_value(&app.draft).unwrap(), draft);
 }
 #[test]

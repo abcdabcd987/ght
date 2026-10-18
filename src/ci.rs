@@ -285,14 +285,37 @@ pub struct OutputRequest {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputPage {
-    /// Exact requested content scope. Broader replies are rejected.
+    /// Requested selection. Source separately qualifies inferred attribution.
     pub output: OutputId,
     pub token: [u8; 32],
     pub log: Log,
     pub start: u64,
     pub next: Option<u64>,
     pub total: u64,
-    pub source: String,
+    pub source: OutputSource,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputSource {
+    Native(String),
+    Reconstructed,
+}
+impl std::fmt::Display for OutputSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Native(source) => source,
+            Self::Reconstructed => "Reconstructed from job log",
+        })
+    }
+}
+impl From<String> for OutputSource {
+    fn from(value: String) -> Self {
+        Self::Native(value)
+    }
+}
+impl From<&str> for OutputSource {
+    fn from(value: &str) -> Self {
+        Self::Native(value.into())
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogGroup {
@@ -640,6 +663,7 @@ pub enum Reply {
     DetailProgress(Detail),
     Log(Log),
     Output(OutputPage),
+    OutputProgress(crate::transfer::Progress),
     Report(CheckReport),
 }
 #[derive(Default)]
@@ -710,6 +734,7 @@ pub struct State {
     pub error: Option<(Read, String)>,
     pub next: Option<Read>,
     pub pending: Option<Request>,
+    pub progress: Option<(Request, crate::transfer::Progress)>,
     pub serial: u64,
     pub summary_at: std::time::Instant,
     pub detail_at: std::time::Instant,
@@ -732,6 +757,7 @@ impl Default for State {
             error: None,
             next: None,
             pending: None,
+            progress: None,
             serial: 0,
             summary_at: std::time::Instant::now(),
             detail_at: std::time::Instant::now(),

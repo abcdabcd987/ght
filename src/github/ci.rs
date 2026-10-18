@@ -396,7 +396,7 @@ impl<T: Api> GitHub<T> {
             },
         })
     }
-    fn ci_job(&self, value: &Value, key: RunKey, head: &str) -> Result<Job> {
+    pub(super) fn ci_job(&self, value: &Value, key: RunKey, head: &str) -> Result<Job> {
         ensure!(
             value["run_id"].as_u64() == Some(key.id)
                 && value["head_sha"].as_str() == Some(head)

@@ -19,10 +19,12 @@ can supply useful content. Do not ask the user to understand archive association
 or move to a separate "Whole job (paged)" mode to recover. Preserve accurate scope
 when a fallback is broader than the requested step; never relabel unrelated output
 as that step. The later per-step-only correction further prohibits opening a
-combined job stream in response to a step click: preserve that step and show a
-local unavailable/retry state when no exact source succeeds. Do not expose an
-all-job card as a substitute. Only an actual remaining limitation should require
-a user decision.
+combined job stream in response to a step click. The subsequent correction
+explicitly permits reconstructing step spans from that stream: preserve the
+selected step, label inferred attribution, and show a local unavailable/retry
+state only where supported reconstruction also fails. Do not expose an all-job
+card as a substitute. Only an actual remaining limitation should require a user
+decision.
 
 ### 2. Continuous reading should hide fetch boundaries
 
@@ -45,6 +47,9 @@ during refresh, with an appropriate freshness/loading indication.
 Distinguish not loaded, loading, refreshing, confirmed empty, partial coverage,
 failure and confirmed completion. An offscreen loading line does not adequately
 explain why scrolling has stopped at the visible edge.
+Large log downloads show received/total size when known, and received bytes
+otherwise. Keep download, preparation and indexing phases honest; progress
+updates must not move the viewport or discard already readable content.
 
 ### 4. Preserve place, focus and context
 

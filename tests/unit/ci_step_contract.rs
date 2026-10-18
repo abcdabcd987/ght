@@ -1,7 +1,7 @@
 use super::*;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-fn small_api() -> FilesApi {
+pub(super) fn small_api() -> FilesApi {
     let mut api = FilesApi {
         metadata: CiApi::default(),
         archive: tempfile::NamedTempFile::new().unwrap(),
@@ -17,7 +17,7 @@ fn small_api() -> FilesApi {
     api
 }
 
-fn exact_app(api: &FilesApi) -> (tempfile::TempDir, App, Store) {
+pub(super) fn exact_app(api: impl Api) -> (tempfile::TempDir, App, Store) {
     let remote = GitHub::with_api("example/demo".parse().unwrap(), api);
     let detail = remote.ci_detail(output(STEP, 0).job.run, HEAD).unwrap();
     let (dir, mut app) = fixture();
@@ -40,7 +40,7 @@ fn exact_app(api: &FilesApi) -> (tempfile::TempDir, App, Store) {
     (dir, app, store)
 }
 
-fn click_step(app: &mut App, number: u64, width: u16) {
+pub(super) fn click_step(app: &mut App, number: u64, width: u16) {
     let (_, geometry) = frame(app, width, 36);
     let view = app.ci.view.as_ref().unwrap();
     let row = view

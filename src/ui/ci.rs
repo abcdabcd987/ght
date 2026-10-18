@@ -14,6 +14,7 @@ pub(crate) struct Cache {
     markdown: bool,
     job: Option<crate::ci::JobKey>,
     pub(crate) log_rows: Vec<(crate::ci::GroupId, usize)>,
+    boundaries: std::collections::BTreeMap<(OutputId, bool), usize>,
 }
 fn top_landmark(rows: &[(GroupId, usize)], top: usize) -> Option<(GroupId, isize)> {
     let i = rows
@@ -123,14 +124,27 @@ fn output_lines(
     if !open {
         return;
     }
-    let pending = app
+    let pending_request = app
         .ci
         .pending
         .as_ref()
         .map(|r| r.read)
         .or(app.ci.next)
-        .is_some_and(|r| matches!(r,Read::Output(p) if p.output==output && Some(p.job)==view.job));
+        .and_then(|r| {
+            if let Read::Output(p) = r
+                && p.output == output
+                && Some(p.job) == view.job
+            {
+                Some(p)
+            } else {
+                None
+            }
+        });
+    let pending = pending_request.is_some();
     let buffer = view.output_pages.get(&output);
+    let earlier_pending =
+        pending_request.is_some_and(|p| buffer.is_some_and(|b| p.start < b.first().start));
+    let loading = "Loading output…";
     let legacy = (output == OutputId::Job)
         .then_some(app.ci.log.as_ref())
         .flatten();
@@ -153,7 +167,7 @@ fn output_lines(
                 },
             ));
         } else if pending {
-            lines.push(Line::raw("  Loading output…"));
+            lines.push(Line::raw(format!("  {loading}")));
         } else {
             lines.push(Line::raw(if status.active() {
                 "  Status is polled; console output waits for job completion."
@@ -169,6 +183,12 @@ fn output_lines(
         ));
         return;
     };
+    if buffer.is_some_and(|b| b.first().source == crate::ci::OutputSource::Reconstructed) {
+        lines.push(Line::styled(
+            "  Reconstructed from job log · inferred step boundaries",
+            Style::default().fg(rgb(theme.muted)),
+        ));
+    }
     if buffer.is_some_and(|b| b.previous().is_some()) {
         log_rows.push((GroupId::Boundary(output, true), lines.len()));
         if let Some(error) = view.output_errors.get(&output)
@@ -182,10 +202,10 @@ fn output_lines(
                 "  Retained output below · select this step to retry.",
             ));
         } else {
-            lines.push(Line::raw(if pending {
-                "  Loading adjacent output…"
+            lines.push(Line::raw(if earlier_pending {
+                format!("  {loading}")
             } else {
-                "  ↑ Earlier output loads as you scroll"
+                "  ↑ Earlier output loads as you scroll".into()
             }));
         }
     }
@@ -239,7 +259,9 @@ fn output_lines(
             ));
             if buffer.is_some_and(|b| line_id(i) < b.first().start as usize) {
                 spans.push(Span::raw(if open {
-                    if pending {
+                    if buffer.and_then(|b| b.seek).is_some_and(|(start, seek)| {
+                        seek == id && pending_request.is_some_and(|p| p.start == start)
+                    }) {
                         " · loading earlier body…"
                     } else {
                         " · earlier body omitted"
@@ -271,8 +293,8 @@ fn output_lines(
                 "  End of log"
             } else if buffer.prefetched.is_some() {
                 "  ↓ More output ready"
-            } else if pending {
-                "  Loading more output…"
+            } else if pending && !earlier_pending {
+                loading
             } else {
                 "  ↓ More output loads as you scroll"
             }
@@ -760,6 +782,16 @@ pub(super) fn draw(
             prose_width: content_area.width as usize,
             markdown: app.prefs.markdown,
             job: view.job,
+            boundaries: log_rows
+                .iter()
+                .filter_map(|(id, row)| {
+                    if let GroupId::Boundary(o, earlier) = id {
+                        Some(((*o, *earlier), *row))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             log_rows,
         };
     }
@@ -801,16 +833,79 @@ pub(super) fn draw(
     view.top_landmark =
         top_landmark(&app.ci_cache.log_rows, view.scroll.top).filter(|_| !view.follow);
     geometry.ci_content_start = view.scroll.top;
+    let live = app.ci.pending.as_ref().and_then(|request| {
+        let Read::Output(p) = request.read else {
+            return None;
+        };
+        if Some(p.job) != view.job
+            || !view
+                .groups
+                .get(&p.output.group())
+                .copied()
+                .unwrap_or(view.groups_default_open)
+        {
+            return None;
+        }
+        let progress = app
+            .ci
+            .progress
+            .as_ref()
+            .filter(|(owner, _)| owner == request)
+            .map_or_default(|(_, progress)| *progress);
+        let buffer = view.output_pages.get(&p.output);
+        let earlier = buffer.is_some_and(|b| p.start < b.first().start);
+        if let Some(row) = app.ci_cache.boundaries.get(&(p.output, earlier))
+            && view.scroll.contains(*row)
+        {
+            return Some((*row, progress, false));
+        }
+        // If the explicit-open header is at the bottom edge, keep progress there
+        // rather than scrolling the user's viewport just to reveal a placeholder.
+        let anchor = buffer
+            .and_then(|b| b.seek.map(|(_, id)| id))
+            .unwrap_or(p.output.group());
+        view.group_rows
+            .iter()
+            .find(|(id, row)| *id == anchor && view.scroll.contains(*row))
+            .map(|(_, row)| (*row, progress, true))
+    });
     for (i, line) in rows
         .iter()
         .skip(view.scroll.top)
         .take(content_area.height as usize)
         .enumerate()
     {
+        // Progress is paint-only: no projection rebuild, changed source geometry,
+        // or horizontal scrolling of the status alongside a long log line.
+        let status =
+            live.filter(|(row, _, _)| *row == view.scroll.top + i)
+                .map(|(_, p, header)| {
+                    let text = p.label();
+                    let text = if !header && text.len() <= content_area.width as usize {
+                        text
+                    } else {
+                        p.compact()
+                    };
+                    let mut status = if header {
+                        viewport::window(
+                            line,
+                            0,
+                            (content_area.width as usize).saturating_sub(text.len() + 1),
+                            Style::default().fg(rgb(theme.muted)),
+                        )
+                    } else {
+                        Line::default()
+                    };
+                    if header {
+                        status.spans.push(Span::raw(" "));
+                    }
+                    status.spans.push(Span::raw(text));
+                    status
+                });
         frame.render_widget(
             Paragraph::new(viewport::window(
-                line,
-                view.horizontal,
+                status.as_ref().unwrap_or(line),
+                if status.is_some() { 0 } else { view.horizontal },
                 content_area.width as usize,
                 Style::default().fg(rgb(theme.muted)),
             ))

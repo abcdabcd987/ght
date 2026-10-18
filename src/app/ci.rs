@@ -232,6 +232,15 @@ impl App {
         {
             return;
         }
+        if let Ok(Reply::OutputProgress(progress)) = &result {
+            if matches!(request.read, Read::Output(_))
+                && self.ci.wants(request.read)
+                && self.ci.progress.as_ref() != Some(&(request.clone(), *progress))
+            {
+                self.ci.progress = Some((request, *progress));
+            }
+            return;
+        }
         let (result, terminal) = match result {
             Ok(Reply::SummaryProgress(value)) => (Ok(Reply::Summary(value)), false),
             Ok(Reply::DetailProgress(value)) => (Ok(Reply::Detail(value)), false),
@@ -239,6 +248,7 @@ impl App {
         };
         if terminal {
             self.ci.pending = None;
+            self.ci.progress = None;
         }
         if !self.ci.wants(request.read) {
             return;

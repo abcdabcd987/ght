@@ -18,6 +18,7 @@ fn resource_identity_uses_canonical_github_authority_for_managed_transport() {
         ),
     ] {
         let api = GhApi {
+            progress: None,
             host: host.into(),
             cancel: Arc::new(AtomicBool::new(false)),
         };

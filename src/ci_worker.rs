@@ -10,6 +10,8 @@ use std::{
 };
 
 struct Active {
+    request: Request,
+    progress: crate::transfer::Shared,
     cancel: Arc<AtomicBool>,
     handle: thread::JoinHandle<crate::github::ci_logs::Store>,
 }
@@ -76,7 +78,10 @@ impl Worker {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        let github = GitHub::new(self.repo.clone(), self.host.clone(), cancel.clone());
+        let progress = crate::transfer::Shared::default();
+        let github = GitHub::new(self.repo.clone(), self.host.clone(), cancel.clone())
+            .with_log_progress(progress.clone());
+        let active_request = request.clone();
         let cancelled = cancel.clone();
         let tx = self.tx.clone();
         let mut store = std::mem::take(&mut self.store);
@@ -121,12 +126,25 @@ impl Worker {
             }
             store
         });
-        self.active = Some(Active { cancel, handle });
+        self.active = Some(Active {
+            cancel,
+            handle,
+            request: active_request,
+            progress,
+        });
     }
     pub fn drive(&mut self, app: &mut App) {
         self.reap();
         while let Ok((request, result)) = self.rx.try_recv() {
             app.ci_receive(request, result);
+        }
+        if let Some(active) = &self.active
+            && matches!(active.request.read, Read::Output(_))
+        {
+            app.ci_receive(
+                active.request.clone(),
+                Ok(Reply::OutputProgress(*active.progress.lock().unwrap())),
+            );
         }
         if app.ci_context().is_none() {
             self.stop();

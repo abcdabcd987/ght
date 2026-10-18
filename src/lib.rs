@@ -21,5 +21,6 @@ pub mod sidebar;
 mod state;
 pub mod syntax;
 pub mod theme;
+pub mod transfer;
 pub mod ui;
 pub mod viewport;

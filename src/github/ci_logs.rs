@@ -238,7 +238,7 @@ impl Write for LimitedFile {
         self.file.flush()
     }
 }
-fn check(cancel: &AtomicBool, started: Instant) -> Result<()> {
+pub(super) fn check(cancel: &AtomicBool, started: Instant) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
     ensure!(
         started.elapsed() < Duration::from_secs(180),
@@ -257,7 +257,7 @@ fn expanded(bytes: &[u8]) -> Vec<u8> {
     }
     output
 }
-fn decode(mut read: impl Read, cancel: &AtomicBool) -> Result<NamedTempFile> {
+pub(super) fn decode(mut read: impl Read, cancel: &AtomicBool) -> Result<NamedTempFile> {
     let file = NamedTempFile::new()?;
     let mut writer = strip_ansi_escapes::Writer::new(LimitedFile {
         file: file.reopen()?,
@@ -327,7 +327,7 @@ struct Member {
     output: OutputId,
     file: NamedTempFile,
     origin: Option<Timestamp>,
-    source: String,
+    source: OutputSource,
     token: [u8; 32],
 }
 #[derive(Default)]
@@ -339,8 +339,43 @@ pub struct Store {
     qualified: Option<(JobKey, String, serde_json::Value)>,
     detail: Option<Detail>,
     origin: Option<(JobKey, Option<Timestamp>)>,
+    reconstructed: Option<super::ci_reconstruct::Reconstruction>,
+    archive_steps: BTreeSet<(JobKey, u64)>,
 }
 impl Store {
+    fn reconstructed_page(
+        &mut self,
+        request: OutputRequest,
+        cancel: &AtomicBool,
+    ) -> Result<OutputPage> {
+        self.member = None;
+        let reconstructed = self
+            .reconstructed
+            .as_ref()
+            .context("Missing reconstruction")?;
+        ensure!(
+            reconstructed.job == request.job,
+            "Reconstructed job identity changed"
+        );
+        let (file, token) = reconstructed.slice(request.output, cancel)?;
+        self.member = Some(Member {
+            job: request.job,
+            output: request.output,
+            file,
+            token,
+            origin: reconstructed.origin,
+            source: OutputSource::Reconstructed,
+        });
+        let member = self.member.as_ref().unwrap();
+        page(
+            &member.file,
+            request,
+            member.origin,
+            false,
+            member.source.clone(),
+            member.token,
+        )
+    }
     /// Only terminal, complete metadata can qualify a frozen archive inventory.
     /// Progressive/active metadata must be reacquired rather than frozen here.
     pub(crate) fn remember_detail(&mut self, detail: Detail) {
@@ -365,7 +400,7 @@ fn page(
     request: OutputRequest,
     origin: Option<Timestamp>,
     more: bool,
-    source: String,
+    source: OutputSource,
     token: [u8; 32],
 ) -> Result<OutputPage> {
     let (start, end) = if request.expected.is_some_and(|old| old != token) {
@@ -443,7 +478,7 @@ fn page(
         source,
     })
 }
-fn fingerprint(
+pub(super) fn fingerprint(
     file: &NamedTempFile,
     origin: Option<Timestamp>,
     cancel: &AtomicBool,
@@ -616,6 +651,16 @@ impl<A: Api> GitHub<A> {
         );
         let endpoint = self.endpoint(&format!("actions/jobs/{}/logs", key.id));
         if request.output == OutputId::Job {
+            // The retained internal whole-job primitive does not need both
+            // reconstructed and selected-step spools at the same time.
+            store.reconstructed = None;
+            if store
+                .member
+                .as_ref()
+                .is_some_and(|m| m.output != OutputId::Job)
+            {
+                store.member = None;
+            }
             if let Some(member) = &store.member
                 && member.job == key
                 && member.output == OutputId::Job
@@ -777,7 +822,8 @@ impl<A: Api> GitHub<A> {
                 format!(
                     "Whole job · downloaded {} / {} bytes · not attributed to a step",
                     whole.raw_end, whole.total
-                ),
+                )
+                .into(),
                 whole.token,
             );
             if result.is_ok() {
@@ -800,6 +846,19 @@ impl<A: Api> GitHub<A> {
             .member
             .as_ref()
             .is_none_or(|m| m.job != key || m.output != request.output)
+            && let Some(reconstructed) = store.reconstructed.as_ref().filter(|r| {
+                r.job == key
+                    && r.contains(request.output)
+                    && !store.archive_steps.contains(&(key, number))
+            })
+        {
+            let _ = reconstructed;
+            return store.reconstructed_page(request, cancel);
+        }
+        if store
+            .member
+            .as_ref()
+            .is_none_or(|m| m.job != key || m.output != request.output)
         {
             store.member = None; // Replacements do not double the disk budget.
             let direct = NamedTempFile::new()?;
@@ -810,6 +869,7 @@ impl<A: Api> GitHub<A> {
                 .download(&endpoint_step, direct.reopen()?, SPOOL_BYTES);
             check(cancel, Instant::now())?;
             let (file, source) = if result.is_ok() {
+                self.api.log_phase(crate::transfer::Phase::Decoding);
                 let file = decode(direct.reopen()?, cancel)?;
                 drop(direct);
                 (
@@ -818,6 +878,7 @@ impl<A: Api> GitHub<A> {
                 )
             } else {
                 drop(direct);
+                self.api.log_phase(crate::transfer::Phase::Locating);
                 if store
                     .detail
                     .as_ref()
@@ -866,6 +927,7 @@ impl<A: Api> GitHub<A> {
                         zip.try_clone()?,
                         SPOOL_BYTES,
                     )?;
+                    self.api.log_phase(crate::transfer::Phase::Decoding);
                     store.archive = Some(bounded_archive(zip)?.into_inner());
                 }
                 let guarded = CancelFile {
@@ -884,6 +946,14 @@ impl<A: Api> GitHub<A> {
                 for i in 0..archive.len() {
                     let item = archive.by_index_data(i)?;
                     let name = item.name()?;
+                    if let Some(tail) = name.strip_prefix(&format!("{folder}/"))
+                        && !tail.contains('/')
+                        && tail.ends_with(".txt")
+                        && let Some((number, _)) = tail.split_once('_')
+                        && let Ok(number) = number.parse::<u64>()
+                    {
+                        store.archive_steps.insert((key, number));
+                    }
                     if name.starts_with(&prefix)
                         && name.ends_with(".txt")
                         && !name[prefix.len()..].contains('/')
@@ -894,9 +964,58 @@ impl<A: Api> GitHub<A> {
                 // A missing member does not invalidate a qualified archive.
                 // Keep its inventory for other steps instead of redownloading.
                 ensure!(
-                    matches.len() == 1,
-                    "No unique output for this step in the available archive; combined job output cannot identify this step"
+                    matches.len() <= 1,
+                    "Ambiguous step members in the log archive"
                 );
+                if matches.is_empty() {
+                    if store.reconstructed.as_ref().is_some_and(|r| r.job == key) {
+                        // Exact sources had their chance. An already indexed
+                        // missing span is not a reason to recurse/rebuild.
+                        drop(archive);
+                        return store.reconstructed_page(request, cancel);
+                    }
+                    // Unique job association was checked above. The numbered root
+                    // member is combined job content, not already step-attributed.
+                    let mut roots = Vec::new();
+                    for i in 0..archive.len() {
+                        let item = archive.by_index_data(i)?;
+                        let name = item.name()?;
+                        if let Some((ordinal, rest)) = name.split_once('_')
+                            && !ordinal.is_empty()
+                            && ordinal.bytes().all(|b| b.is_ascii_digit())
+                            && rest == format!("{folder}.txt")
+                        {
+                            roots.push(i);
+                        }
+                    }
+                    ensure!(
+                        roots.len() == 1,
+                        "No unique output for this step; no qualified combined log to reconstruct"
+                    );
+                    self.api.log_phase(crate::transfer::Phase::Decoding);
+                    let decoded = archive
+                        .by_index_with_options(
+                            roots[0],
+                            zip::read::ZipReadOptions::new().enforce_header_consistency(true),
+                        )
+                        .map_err(anyhow::Error::from)
+                        .and_then(|file| decode(file, cancel));
+                    drop(archive);
+                    if decoded.is_err() {
+                        store.archive = None;
+                    }
+                    let file = decoded?;
+                    let steps = self
+                        .ci_job(&store.qualified.as_ref().unwrap().2, key.run, head)?
+                        .steps;
+                    self.api.log_phase(crate::transfer::Phase::Indexing);
+                    store.whole = None;
+                    store.reconstructed = Some(super::ci_reconstruct::Reconstruction::build(
+                        key, file, &steps, cancel,
+                    )?);
+                    return store.reconstructed_page(request, cancel);
+                }
+                self.api.log_phase(crate::transfer::Phase::Decoding);
                 let decoded = archive
                     .by_index_with_options(
                         matches[0],
@@ -935,7 +1054,7 @@ impl<A: Api> GitHub<A> {
                 output: request.output,
                 file,
                 origin,
-                source,
+                source: source.into(),
                 token,
             });
         }
@@ -945,15 +1064,7 @@ impl<A: Api> GitHub<A> {
             request,
             member.origin,
             false,
-            format!(
-                "{}{}",
-                member.source,
-                if member.origin.is_none() {
-                    " · timestamp origin unavailable (absolute timestamps retained)"
-                } else {
-                    ""
-                }
-            ),
+            member.source.clone(),
             member.token,
         )
     }

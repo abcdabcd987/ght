@@ -3,6 +3,11 @@
 Status: implemented and qualified for the selection/scope contract.
 Baseline `149d37f`; exact owned-job source availability remains open.
 
+Historical boundary: the later user correction and
+[036](036-reconstructed-steps-and-progress.md) supersede the prohibition on using
+combined logs internally. They allow explicitly labeled reconstructed spans,
+without restoring the all-job card or accepting a broader response for a step.
+
 The latest user correction requires per-step-only reading. Slice 034 improved
 cache reuse but deliberately left the broad fallback open; this increment removes
 that incorrect interaction independently of the still-unqualified web reader.
@@ -59,5 +64,7 @@ failed-test counts remain separate open requirements.
   before and after the reads. This qualifies failure in this transport, not a
   universal GitHub limitation or a working active-console source.
 
-Read-only inspection of the signed-in GitHub web source remains pending user
-permission. No browser session, cookies, or runner credentials were accessed.
+At the 035 gate, signed-in web inspection was pending permission. The user later
+authorized read-only Comet inspection: all eleven step bodies were captured as
+the independent 036 oracle. No browser credentials, cookies or signed URLs were
+exported; no runner credentials were accessed.
