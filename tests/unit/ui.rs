@@ -654,7 +654,24 @@ fn dividers_fill_the_view_separate_files_and_never_acquire_source_anchors() {
                 })
                 .unwrap();
             if row.statistics.is_none() {
-                assert_eq!(terminal.backend().buffer()[(139, 0)].symbol(), "─");
+                let right_only = row.is_split_right(layout);
+                assert_eq!(
+                    terminal.backend().buffer()[(139, 0)].symbol(),
+                    if right_only && row.width(layout) > 70 {
+                        "›"
+                    } else {
+                        "─"
+                    }
+                );
+                if right_only {
+                    // The divider fills only the right column; long metadata
+                    // uses the same explicit overflow cue as other prose.
+                    assert!((0..70).all(|x| terminal.backend().buffer()[(x, 0)].symbol() == " "));
+                    assert_eq!(terminal.backend().buffer()[(70, 0)].symbol(), "─");
+                    assert_eq!(terminal.backend().buffer()[(0, 0)].bg, rgb(app.theme().gap));
+                } else {
+                    assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "─");
+                }
             }
             assert_eq!(
                 terminal.backend().buffer()[(139, 0)].bg,

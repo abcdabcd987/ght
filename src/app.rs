@@ -126,7 +126,7 @@ pub struct App {
     pub resizing_sidebar: bool,
     pub diff_pending: bool,
     retry_load: Option<u64>,
-    prose_width: usize,
+    content_width: usize,
     store: DraftStore,
 }
 
@@ -200,7 +200,7 @@ impl App {
             quit: false,
             input_suspended: false,
             retry_load: None,
-            prose_width: 88,
+            content_width: 88,
             prefs,
             themes,
             theme_index,
@@ -653,7 +653,7 @@ impl App {
                     pr,
                     self.file,
                     &self.prefs,
-                    self.prose_width,
+                    self.content_width,
                     &self.themes[self.theme_index],
                     &mut self.syntax,
                     &self.folded,
@@ -668,7 +668,7 @@ impl App {
             generation: self.projection_generation,
             selected: self.file,
             prefs: self.prefs.clone(),
-            width: self.prose_width,
+            width: self.content_width,
             theme: self.theme().clone(),
             folded: self.folded.clone(),
         }
@@ -1416,13 +1416,13 @@ impl App {
         self.horizontal = 0;
         Ok(())
     }
-    /// Resize prose, retaining the selected source anchor rather than screen row.
-    pub fn set_prose_width(&mut self, width: usize) {
-        let width = width.clamp(1, 88);
-        if self.prose_width == width {
+    /// Reflow prose and split comments, retaining typed selection landmarks.
+    pub fn set_content_width(&mut self, width: usize) {
+        let width = width.max(1);
+        if self.content_width == width {
             return;
         }
-        self.prose_width = width;
+        self.content_width = width;
         self.rebuild_rows();
     }
     pub fn move_by(&mut self, amount: isize) {

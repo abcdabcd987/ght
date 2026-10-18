@@ -11,6 +11,7 @@ pub struct ViewSpec {
     pub generation: u64,
     pub selected: usize,
     pub prefs: Preferences,
+    /// Available content width, before the prose reading-measure cap.
     pub width: usize,
     pub theme: Theme,
     pub folded: std::collections::BTreeSet<String>,
@@ -49,7 +50,9 @@ pub fn widths(rows: &[DocRow], layout: crate::preferences::DiffLayout) -> (usize
     let mut band = 0;
     for row in rows {
         let width = row.width(layout);
-        if row.left.is_some() || row.right.is_some() {
+        // Both source cells and right-only comments use a column-sized window.
+        // This is a display extent, not a source/publication classification.
+        if row.left.is_some() || row.right.is_some() || row.is_split_right(layout) {
             source = source.max(width);
         } else {
             band = band.max(width);

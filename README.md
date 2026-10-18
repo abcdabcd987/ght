@@ -63,11 +63,15 @@ ght OWNER/REPO --pr 123 --no-local-git
   Undated entries are last, and failed/limited feeds remain visibly partial.
   This is not the complete GitHub event timeline or an aggregate review status.
 - `C` shows/hides loaded inline comments beside their qualified current diff
-  lines; `e` jumps from an inline activity to its exact side/line. Outdated,
+  lines. In split view, comment cards occupy the right pane with matching blank
+  space on the left; source jumps retain the comment's original side. Unified
+  comments use the full pane. Comment text reflows with the pane, while wide
+  tables and metadata remain horizontally scrollable.
+  `e` jumps from an inline activity to its exact side/line. Outdated,
   unverified, or unavailable locations cannot jump. Recovered exact Git lines
   may be read, but never gain API publication authority. File badges count
-  deduplicated loaded inline **comments**, including replies/resolved threads;
-  `[N+]` is a lower bound when discussion is partial.
+  deduplicated loaded inline **comments**, including replies/resolved threads.
+  Zero-count badges are omitted; `[N+]` is a lower bound when discussion is partial.
 - Independent saved replies (`R`, `T`, `I`) and explicit thread-resolution
   confirmation (`U`). These never alter your staged review. GitHub PR
   conversation comments are not native nested replies.
@@ -75,8 +79,11 @@ ght OWNER/REPO --pr 123 --no-local-git
   syntax highlighting, and selected-file or continuous all-files reading.
 - Persistent PR state/title/branch comparison and aggregate totals; compact menus
   and contextual shortcuts, without hiding draft-safety status.
-- Full-width file headers with aligned counts, gray hunk/omitted-context bands,
-  and shaded missing split cells (distinct from real empty source lines).
+- Full-width file headers with aligned counts and pinned local review markers:
+  `○` unreviewed, `✓` reviewed, `?` unavailable.
+  Markers mirror the sidebar's `V` state and stay visible when folded or scrolled.
+  Gray hunk/omitted-context bands and shaded missing split cells distinguish
+  omitted content from real empty source lines.
 - Within-line changed-fragment emphasis in paired replacements, upright source
   text, and stronger syntax-role separation.
 - Independent horizontal scrolling in files and diff, visible overflow arrows,
@@ -521,3 +528,6 @@ regression coverage and qualification.
 The [thread interaction slice](docs/design/023-inline-thread-interactions.md)
 records current-source jumps, toggleable comments, file counts, independent
 reply/resolve confirmation, concurrency safeguards, and qualification limits.
+See [split inline comments](docs/design/024-split-inline-comments.md) and
+[main-diff review markers](docs/design/025-file-review-markers.md) for pane
+placement, pinned local progress, and their composed rendering regressions.

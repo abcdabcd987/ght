@@ -154,13 +154,13 @@ fn read_thread_metadata_qualifies_exact_current_side_and_big_root() {
             .label()
             .starts_with("[2]")
     );
-    assert!(
+    assert_eq!(
         entries
             .iter()
             .find(|e| e.file() == Some(1))
             .unwrap()
-            .label()
-            .starts_with("[0]")
+            .label(),
+        "tests/cache.rs"
     );
 }
 
@@ -319,14 +319,50 @@ fn refresh_removed_thread_body_never_inherits_numeric_source_and_counts_deduplic
         Some(document::Band::Section(document::Section::Discussion))
     );
     assert!(app.current_anchor().is_none());
-    assert!(
+    assert_eq!(
         app.sidebar_entries
             .iter()
             .find(|e| e.file() == Some(0))
             .unwrap()
-            .label()
-            .starts_with("[0+]")
+            .label(),
+        "src/cache.rs"
     );
+}
+
+#[test]
+fn zero_comment_badges_are_absent_in_flat_and_tree_sidebar_frames() {
+    for tree in [false, true] {
+        for state in [
+            DiscussionState::Complete,
+            DiscussionState::Partial,
+            DiscussionState::Loading,
+        ] {
+            let mut pr = qualified(&ThreadApi::new());
+            pr.discussion_state = state;
+            let plain = sidebar::files(&pr.files, tree, &Default::default());
+            let (_dir, mut app) = fixture(pr);
+            app.prefs.tree = tree;
+            app.rebuild_sidebar();
+            let zero = app
+                .sidebar_entries
+                .iter()
+                .find(|e| e.file() == Some(1))
+                .unwrap();
+            assert_eq!(
+                zero.label(),
+                plain.iter().find(|e| e.file() == Some(1)).unwrap().label()
+            );
+            for width in [55, 120] {
+                let text = draw(&mut app, width);
+                assert!(!text.contains("[0]") && !text.contains("[0+]"));
+                assert!(text.contains(if state == DiscussionState::Complete {
+                    "[2]"
+                } else {
+                    "[2+]"
+                }));
+            }
+        }
+    }
 }
 
 #[test]
@@ -374,4 +410,307 @@ fn current_local_git_thread_is_readable_but_cannot_create_new_review_authority()
     press(&mut app, KeyCode::Char('c'));
     assert!(app.editor.is_none());
     assert!(app.draft.as_ref().unwrap().comments.is_empty());
+}
+
+fn frame(app: &mut App, width: u16, height: u16) -> (Terminal<TestBackend>, crate::ui::Geometry) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut geometry = crate::ui::Geometry::default();
+    terminal
+        .draw(|f| geometry = crate::ui::draw(f, app))
+        .unwrap();
+    (terminal, geometry)
+}
+fn cells(terminal: &Terminal<TestBackend>, x: u16, y: u16, width: u16) -> String {
+    (x..x + width)
+        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+        .collect()
+}
+fn click(app: &mut App, geometry: &crate::ui::Geometry, x: u16, y: u16) {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    assert!(
+        crate::ui::mouse(
+            app,
+            *geometry,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn split_comments_paint_and_hit_only_right_without_changing_left_source_identity() {
+    let key = ActivityKey::Remote(ActivitySource::Inline, 4294967303);
+    for width in [55, 120, 121] {
+        let (_dir, mut app) = fixture(qualified(&ThreadApi::new()));
+        app.prefs.layout = DiffLayout::Split;
+        app.rebuild_rows();
+        frame(&mut app, width, 36);
+        let header = app
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::Thread(key)))
+            .unwrap();
+        let end = app.rows[header + 1..]
+            .iter()
+            .position(|r| r.band.is_some())
+            .unwrap()
+            + header
+            + 1;
+        app.content_view.top = header;
+        app.select_content(header + 1, None);
+        let (terminal, geometry) = frame(&mut app, width, 36);
+        let right = geometry.content.x + geometry.content.width.div_ceil(2);
+        let right_width = geometry.content.right() - right;
+        for index in header..end {
+            let row = &app.rows[index];
+            assert!(row.is_split_right(DiffLayout::Split));
+            assert!(row.file.is_none() && row.anchor.is_none());
+            assert!(row.left.is_none() && row.right.is_none());
+            let y = geometry.content.y + (index - geometry.content_start) as u16;
+            assert!(
+                cells(&terminal, geometry.content.x, y, right - geometry.content.x)
+                    .trim()
+                    .is_empty()
+            );
+            if index != header {
+                assert_eq!(cells(&terminal, right, y, right_width).trim(), row.text);
+            }
+        }
+        // Header, body and spacer all have inert matching space on the left.
+        app.select_content(header - 1, Some(Side::Left));
+        assert!(app.current_anchor().is_some());
+        app.focus = Focus::Files;
+        let before = (
+            app.cursor,
+            app.side,
+            app.sidebar_cursor,
+            app.content_view.top,
+            app.sidebar_view.top,
+        );
+        for index in header..end {
+            let y = geometry.content.y + (index - geometry.content_start) as u16;
+            for x in [geometry.content.x + 2, right - 1] {
+                click(&mut app, &geometry, x, y);
+                assert_eq!(app.focus, Focus::Files);
+                assert_eq!(
+                    (
+                        app.cursor,
+                        app.side,
+                        app.sidebar_cursor,
+                        app.content_view.top,
+                        app.sidebar_view.top
+                    ),
+                    before
+                );
+            }
+        }
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.editor.is_none());
+        let y = geometry.content.y + 1;
+        click(&mut app, &geometry, right + 1, y);
+        assert_eq!(app.cursor, header + 1);
+        assert_eq!(
+            app.sidebar_entries[app.sidebar_cursor].activity(),
+            Some(key)
+        );
+        app.local.qualified = true;
+        for code in ['c', 'o', 'F', 'V'] {
+            press(&mut app, KeyCode::Char(code));
+            assert!(app.current_anchor().is_none() && app.action_file().is_none());
+            assert!(app.editor.is_none() && app.local.request.is_none());
+        }
+        // Right-hand placement and mouse side cannot change a qualified LEFT target.
+        press(&mut app, KeyCode::Char('e'));
+        let anchor = app.current_anchor().unwrap().clone();
+        assert_eq!((anchor.side(), anchor.line()), (Side::Left, 18));
+        assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(0));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.editor.is_some());
+        let (terminal, geometry) = frame(&mut app, width, 36);
+        let saved_cursor = app.cursor;
+        click(
+            &mut app,
+            &geometry,
+            geometry.content.x + 2,
+            geometry.content.y + 2,
+        );
+        assert_eq!(app.cursor, saved_cursor);
+        assert_eq!(app.current_anchor(), Some(&anchor));
+        assert!(app.editor.is_some());
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|c| c.symbol() != " ")
+        );
+    }
+}
+
+#[test]
+fn split_comment_reflow_above_prose_cap_rejects_stale_prepared_width_and_preserves_owner() {
+    use crate::{
+        local::{Recovery, Snapshot},
+        local_worker::{Event, Reply},
+    };
+    let mut pr = qualified(&ThreadApi::new());
+    pr.base_sha = "b".repeat(40);
+    for entry in &mut pr.discussion {
+        let DiscussionKind::Inline(location) = &mut entry.kind else {
+            panic!()
+        };
+        location.thread.as_mut().unwrap().base_sha = pr.base_sha.clone();
+    }
+    pr.discussion[0].body =
+        "A readable comment with Unicode 界 and enough words to wrap. ".repeat(20);
+    let mut recovered = pr.files[1].clone();
+    recovered.coverage = PatchCoverage::Local;
+    pr.files[1].coverage = PatchCoverage::Missing;
+    pr.files[1].lines.clear();
+    let (_dir, mut app) = fixture(pr);
+    app.prefs.layout = DiffLayout::Split;
+    app.prefs.all_files = true;
+    app.rebuild_rows();
+    let (_, wide) = frame(&mut app, 200, 36);
+    let key = ActivityKey::Remote(ActivitySource::Inline, 4294967303);
+    let header = app
+        .rows
+        .iter()
+        .position(|r| r.band == Some(document::Band::Thread(key)))
+        .unwrap();
+    app.select_content(header + 1, None);
+    app.content_view.top = header + 1;
+    let old_rows = app.rows.len();
+    let mut projected = app.pr.as_ref().unwrap().clone();
+    projected.files[1] = recovered.clone();
+    let prepared = crate::projection::PreparedView::build(&projected, app.view_spec());
+    let (_, narrow) = frame(&mut app, 180, 36);
+    assert!(wide.content.width > 88 && narrow.content.width > 88);
+    assert!(app.rows.len() > old_rows);
+    assert_ne!(prepared.generation, app.projection_generation);
+    assert_eq!(app.rows[app.cursor].band, Some(document::Band::Thread(key)));
+    assert_eq!(
+        app.rows[app.content_view.top].band,
+        Some(document::Band::Thread(key))
+    );
+    let current_rows = crate::projection::PreparedView::build(&projected, app.view_spec())
+        .rows
+        .len();
+    assert_ne!(prepared.rows.len(), current_rows);
+    app.receive_local(Event {
+        snapshot: Snapshot::from_pr(app.pr.as_ref().unwrap()).unwrap(),
+        id: 0,
+        revision: None,
+        result: Ok(Reply::Recovered(
+            app.local.revision,
+            Recovery {
+                files: vec![recovered],
+                notes: vec![],
+                projection: Some(Box::new(prepared)),
+            },
+        )),
+    });
+    assert_eq!(app.rows.len(), current_rows);
+    let body = &app.rows[app.cursor + 1];
+    assert!(body.is_split_right(DiffLayout::Split));
+    assert!(body.width(DiffLayout::Split) <= (narrow.content.width / 2) as usize);
+    assert!(app.current_anchor().is_none());
+    // Unified comments and the Activity copy still use the full reading pane.
+    press(&mut app, KeyCode::Char('1'));
+    let (terminal, geometry) = frame(&mut app, 180, 36);
+    assert_eq!(app.rows[app.cursor].band, Some(document::Band::Thread(key)));
+    let y = geometry.content.y + (app.cursor - geometry.content_start) as u16;
+    assert!(cells(&terminal, geometry.content.x, y, 40).contains("@root"));
+    app.jump_activity(key);
+    press(&mut app, KeyCode::Char('2'));
+    let (terminal, geometry) = frame(&mut app, 180, 36);
+    assert_eq!(
+        app.rows[app.cursor].band,
+        Some(document::Band::Activity(key))
+    );
+    let y = geometry.content.y + (app.cursor - geometry.content_start) as u16;
+    assert!(cells(&terminal, geometry.content.x, y, 40).contains("@root"));
+    assert!(!app.rows[app.cursor].is_split_right(DiffLayout::Split));
+}
+
+#[test]
+fn split_comment_tables_and_header_suffix_remain_reachable_at_narrow_width() {
+    for markdown in [true, false] {
+        let mut pr = qualified(&ThreadApi::new());
+        pr.discussion[0].body = include_str!("../fixtures/ownership-table.md").into();
+        let (_dir, mut app) = fixture(pr);
+        app.prefs.layout = DiffLayout::Split;
+        app.prefs.markdown = markdown;
+        app.rebuild_rows();
+        frame(&mut app, 55, 12);
+        let key = ActivityKey::Remote(ActivitySource::Inline, 4294967303);
+        let header = app
+            .rows
+            .iter()
+            .position(|r| r.band == Some(document::Band::Thread(key)))
+            .unwrap();
+        let table = app.rows[header + 1..]
+            .iter()
+            .position(|r| r.text.contains("Approval policy"))
+            .map(|i| i + header + 1);
+        if markdown {
+            let index = table.unwrap();
+            app.select_content(index, None);
+            app.content_view.top = index;
+            let (_, geometry) = frame(&mut app, 55, 12);
+            let right = geometry.content.x + geometry.content.width.div_ceil(2);
+            let width = geometry.content.right() - right;
+            let extent = app.rows[index].width(DiffLayout::Split);
+            assert_eq!(
+                crate::projection::widths(&app.rows[index..index + 1], DiffLayout::Split),
+                (extent, 0)
+            );
+            let offset = extent.saturating_sub(width as usize) + 1;
+            app.horizontal = offset;
+            let (terminal, geometry) = frame(&mut app, 55, 12);
+            assert_eq!(app.horizontal, offset);
+            let line = cells(&terminal, right, geometry.content.y, width);
+            assert!(
+                line.contains('‹') && line.contains('│') && !line.contains('›'),
+                "{line}"
+            );
+            assert!(
+                cells(
+                    &terminal,
+                    geometry.content.x,
+                    geometry.content.y,
+                    right - geometry.content.x
+                )
+                .trim()
+                .is_empty()
+            );
+            assert!(app.current_anchor().is_none());
+        }
+        app.select_content(header, None);
+        app.content_view.top = header;
+        let (_, geometry) = frame(&mut app, 55, 12);
+        let width = document::split_right_width(geometry.content.width as usize);
+        let offset = app.rows[header]
+            .width(DiffLayout::Split)
+            .saturating_sub(width)
+            + 1;
+        app.horizontal = offset;
+        let (terminal, geometry) = frame(&mut app, 55, 12);
+        assert_eq!(app.horizontal, offset);
+        let right = geometry.content.x + geometry.content.width.div_ceil(2);
+        let line = cells(
+            &terminal,
+            right,
+            geometry.content.y,
+            geometry.content.right() - right,
+        );
+        assert!(line.contains("reply") && !line.contains('›'), "{line}");
+        assert!(app.current_anchor().is_none());
+    }
 }

@@ -433,7 +433,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         }
         let content_block = pane(content_title, app.focus == Focus::Content, &theme, false);
         geometry.content = content_block.inner(columns[1]);
-        app.set_prose_width(geometry.content.width as usize);
+        app.set_content_width(geometry.content.width as usize);
         let code_width = if app.prefs.layout == DiffLayout::Split {
             geometry.content.width.saturating_sub(1) / 2
         } else {
@@ -523,6 +523,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
                         layout: app.prefs.layout,
                         horizontal: app.horizontal,
                         side: app.side,
+                        file_review: main_file_review(app, row),
                     },
                     &theme,
                     &mut colors,
@@ -1096,6 +1097,7 @@ fn draw_local(
                         layout: doc.layout,
                         horizontal: doc.horizontal,
                         side: doc.side,
+                        file_review: None,
                     },
                     theme,
                     colors,
@@ -1662,10 +1664,30 @@ fn row_colors(kind: LineKind, theme: &Theme) -> (Color, Color) {
     }
 }
 #[derive(Clone, Copy)]
+enum FileReview {
+    Reviewed,
+    Unreviewed,
+    Unavailable,
+}
+fn main_file_review(app: &App, row: &crate::document::DocRow) -> Option<FileReview> {
+    if row.band != Some(crate::document::Band::File) {
+        return None;
+    }
+    let file = app.pr.as_ref()?.files.get(row.file?)?;
+    Some(if app.progress_error.is_some() || app.progress.is_none() {
+        FileReview::Unavailable
+    } else if app.reviewed(&file.path) {
+        FileReview::Reviewed
+    } else {
+        FileReview::Unreviewed
+    })
+}
+#[derive(Clone, Copy)]
 struct RowView {
     layout: DiffLayout,
     horizontal: usize,
     side: Side,
+    file_review: Option<FileReview>,
 }
 impl From<&App> for RowView {
     fn from(app: &App) -> Self {
@@ -1673,8 +1695,14 @@ impl From<&App> for RowView {
             layout: app.prefs.layout,
             horizontal: app.horizontal,
             side: app.side,
+            // Alternate local snapshots must not inherit main-PR progress.
+            file_review: None,
         }
     }
+}
+fn right_pane(area: Rect) -> Rect {
+    let width = crate::document::split_right_width(area.width as usize) as u16;
+    Rect::new(area.right() - width, area.y, width, area.height)
 }
 fn paint_row(
     frame: &mut Frame,
@@ -1686,6 +1714,22 @@ fn paint_row(
     colors: &mut PaintColors,
 ) {
     let view = view.into();
+    let area = if row.is_split_right(view.layout) {
+        // Matching blank rows on the left keep the source columns aligned.
+        // Do not create fake source cells or highlight the blank half.
+        frame.render_widget(
+            Block::default().style(Style::default().bg(rgb(theme.gap))),
+            area,
+        );
+        let right = right_pane(area);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(rgb(theme.bg))),
+            Rect::new(right.x.saturating_sub(1), area.y, 1, area.height),
+        );
+        right
+    } else {
+        area
+    };
     let (fg, normal_bg) = row_colors(row.kind, theme);
     let split_cells =
         view.layout == DiffLayout::Split && (row.left.is_some() || row.right.is_some());
@@ -1715,6 +1759,27 @@ fn paint_row(
                 .style(style.fg(rgb(theme.separator()))),
             area,
         );
+        // Reuse the existing two-cell divider prefix for a pinned local marker.
+        // Its space already participates in DocRow::width, so filename tails
+        // retain the same scroll budget without rebuilding source projections.
+        let marker = view
+            .file_review
+            .filter(|_| row.band == Some(crate::document::Band::File));
+        let area = if let Some(marker) = marker {
+            let (symbol, color) = match marker {
+                FileReview::Reviewed => ("✓ ", theme.added),
+                FileReview::Unreviewed => ("○ ", theme.muted),
+                FileReview::Unavailable => ("? ", theme.removed),
+            };
+            let width = area.width.min(2);
+            frame.render_widget(
+                Paragraph::new(symbol).style(style.fg(rgb(color)).add_modifier(Modifier::BOLD)),
+                Rect::new(area.x, area.y, width, 1),
+            );
+            Rect::new(area.x + width, area.y, area.width - width, area.height)
+        } else {
+            area
+        };
         let mut label = if matches!(
             row.band,
             Some(crate::document::Band::Activity(..) | crate::document::Band::Thread(..))
@@ -1725,9 +1790,11 @@ fn paint_row(
         } else {
             Line::raw(row.text.clone())
         };
-        label
-            .spans
-            .insert(0, Span::raw(if row.is_divider() { "─ " } else { " " }));
+        if marker.is_none() {
+            label
+                .spans
+                .insert(0, Span::raw(if row.is_divider() { "─ " } else { " " }));
+        }
         label.spans.push(Span::raw(" "));
         label.style = if row.is_divider() {
             style.add_modifier(Modifier::BOLD)
@@ -2251,6 +2318,17 @@ pub fn mouse(
                 _ => {}
             }
         }
+        return None;
+    }
+    if app.page == Page::Review
+        && !side
+        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && app
+            .rows
+            .get(geometry.content_start + (mouse.row - geometry.content.y) as usize)
+            .is_some_and(|row| row.is_split_right(app.prefs.layout))
+        && mouse.column < right_pane(geometry.content).x
+    {
         return None;
     }
     if app.page == Page::Review {

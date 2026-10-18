@@ -34,6 +34,16 @@ pub enum Band {
     Activity(ActivityKey),
     Thread(ActivityKey),
 }
+/// Display placement only; neither variant grants source authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowPlacement {
+    FullWidth,
+    SplitRight,
+}
+/// The left column gets the floor half; one cell separates the two columns.
+pub fn split_right_width(width: usize) -> usize {
+    width.saturating_sub(width.saturating_sub(1) / 2 + 1)
+}
 pub struct DocRow {
     pub text: String,
     pub kind: LineKind,
@@ -45,6 +55,7 @@ pub struct DocRow {
     pub band: Option<Band>,
     pub statistics: Option<(u64, u64)>,
     pub gutter_digits: usize,
+    pub placement: RowPlacement,
 }
 impl DocRow {
     fn prose(line: Line<'static>) -> Self {
@@ -59,6 +70,7 @@ impl DocRow {
             band: None,
             statistics: None,
             gutter_digits: 4,
+            placement: RowPlacement::FullWidth,
         }
     }
     fn divider(text: String, file: Option<usize>, band: Band) -> Self {
@@ -72,6 +84,9 @@ impl DocRow {
             self.band,
             Some(Band::Section(_) | Band::File | Band::Activity(..) | Band::Thread(..))
         )
+    }
+    pub fn is_split_right(&self, layout: DiffLayout) -> bool {
+        layout == DiffLayout::Split && self.placement == RowPlacement::SplitRight
     }
     pub fn unified_gutter(&self) -> String {
         let old = self
@@ -346,6 +361,7 @@ fn diff_row(
         },
         statistics: None,
         gutter_digits: 4,
+        placement: RowPlacement::FullWidth,
     }
 }
 /// Hunk ranges describe omitted context, never commentable source cells.
@@ -414,6 +430,15 @@ pub fn build_folded(
     syntax: &mut Syntax,
     folded: &std::collections::BTreeSet<String>,
 ) -> Vec<DocRow> {
+    // Keep prose's reading measure independent of the available pane width.
+    // A split comment uses the real right column, not half the capped measure.
+    let thread_width = if prefs.layout == DiffLayout::Split {
+        split_right_width(width)
+    } else {
+        width
+    }
+    .clamp(1, 88);
+    let width = width.clamp(1, 88);
     let mut rows = Vec::new();
     rows.push(DocRow::divider(
         format!("DESCRIPTION · @{}", safe_text(&pr.summary.author)),
@@ -627,6 +652,7 @@ pub fn build_folded(
                     .collect();
                 rows.push(row);
                 for index in comments {
+                    let thread_start = rows.len();
                     let entry = &pr.discussion[index];
                     let mut header = activity_heading(entry, theme);
                     header.spans.push(Span::styled(
@@ -638,11 +664,14 @@ pub fn build_folded(
                     band.rich = Some(header);
                     rows.push(band);
                     if prefs.markdown {
-                        markdown(&mut rows, &entry.body, width, theme);
+                        markdown(&mut rows, &entry.body, thread_width, theme);
                     } else {
-                        prose(&mut rows, &entry.body, width);
+                        prose(&mut rows, &entry.body, thread_width);
                     }
                     rows.push(DocRow::prose(Line::raw("")));
+                    for row in &mut rows[thread_start..] {
+                        row.placement = RowPlacement::SplitRight;
+                    }
                 }
             }
         }

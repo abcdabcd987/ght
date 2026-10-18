@@ -190,11 +190,13 @@ pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Ve
                     let count = counts
                         .get(pr.files[file].path.as_str())
                         .map_or(0, BTreeSet::len);
-                    entry.content = Content::Label(format!(
-                        "[{count}{}] {}",
-                        if partial { "+" } else { "" },
-                        entry.label()
-                    ));
+                    if count > 0 {
+                        entry.content = Content::Label(format!(
+                            "[{count}{}] {}",
+                            if partial { "+" } else { "" },
+                            entry.label()
+                        ));
+                    }
                 }
                 entry
             }),

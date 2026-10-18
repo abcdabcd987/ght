@@ -332,10 +332,12 @@ fn folds_preserve_canonical_data_and_draft_reopen_unfolds_exact_source() {
 #[test]
 fn reviewed_marks_persist_atomically_reset_on_revisions_and_never_stage() {
     let (dir, mut app) = fixture();
+    let mut t = Terminal::new(TestBackend::new(55, 12)).unwrap();
     press(&mut app, 'd');
     let draft = serde_json::to_value(&app.draft).unwrap();
     press(&mut app, 'V');
     assert_eq!(app.reviewed_count(), 1);
+    assert_header_marker(&mut t, &mut app, 0, "✓");
     assert_eq!(serde_json::to_value(&app.draft).unwrap(), draft);
     assert!(app.review_dialog.is_none());
     let path = crate::progress::Progress::path(&dir.path().join("state"), &app.repo, 42);
@@ -346,21 +348,25 @@ fn reviewed_marks_persist_atomically_reset_on_revisions_and_never_stage() {
     press(&mut app, 'V');
     assert_eq!(app.reviewed_count(), 1);
     assert!(app.status.contains("marker unchanged"));
+    assert_header_marker(&mut t, &mut app, 0, "✓");
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(&backup, &path).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     app.receive(0, Ok(Response::Loaded(demo::pull_request())));
     assert_eq!(app.reviewed_count(), 1);
+    assert_header_marker(&mut t, &mut app, 0, "✓");
     let mut changed = demo::pull_request();
     changed.base_sha.push_str("-new");
     app.receive(0, Ok(Response::Loaded(changed)));
     assert_eq!(app.reviewed_count(), 0);
+    assert_header_marker(&mut t, &mut app, 0, "○");
     assert_eq!(std::fs::read(&path).unwrap(), bytes); // no auto-rewrite/reset
 }
 
 #[test]
 fn unknown_progress_is_preserved_and_does_not_block_draft_editing() {
     let (dir, mut app) = fixture();
+    let mut t = Terminal::new(TestBackend::new(55, 12)).unwrap();
     press(&mut app, 'd');
     press(&mut app, 'V');
     let path = crate::progress::Progress::path(&dir.path().join("state"), &app.repo, 42);
@@ -376,6 +382,7 @@ fn unknown_progress_is_preserved_and_does_not_block_draft_editing() {
         std::fs::write(&path, &bytes).unwrap();
         app.receive(0, Ok(Response::Loaded(demo::pull_request())));
         assert!(app.progress_error.is_some());
+        assert_header_marker(&mut t, &mut app, 0, "?");
         press(&mut app, 'd');
         press(&mut app, 'V');
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -481,6 +488,105 @@ fn reviewed_sidebar_marker_progress_and_colored_totals_render_together() {
         (0..150)
             .any(|x| cells[(x, 1)].symbol() == "−" && cells[(x, 1)].fg == rgb(app.theme().removed))
     );
+}
+
+fn assert_header_marker(
+    t: &mut Terminal<TestBackend>,
+    app: &mut App,
+    file: usize,
+    marker: &str,
+) -> String {
+    render(t, app);
+    let header = app
+        .rows
+        .iter()
+        .position(|r| r.band == Some(Band::File) && r.file == Some(file))
+        .unwrap();
+    app.select_content(header, None);
+    app.focus = Focus::Content;
+    app.content_view.top = header;
+    let g = render(t, app);
+    assert_eq!(
+        t.backend().buffer()[(g.content.x, g.content.y)].symbol(),
+        marker
+    );
+    text(t, Rect::new(g.content.x, g.content.y, g.content.width, 1))
+}
+
+#[test]
+fn main_file_review_markers_are_pinned_per_file_through_toggle_fold_and_scroll() {
+    for layout in [DiffLayout::Unified, DiffLayout::Split] {
+        for width in [55, 160] {
+            let (_dir, mut app) = fixture();
+            let mut pr = demo::pull_request();
+            pr.files[0].path = format!("世界/{}/TAIL_FILE.rs", "component/".repeat(24));
+            app.receive(0, Ok(Response::Loaded(pr)));
+            app.prefs.layout = layout;
+            app.prefs.all_files = true;
+            app.rebuild_rows();
+            let mut t = Terminal::new(TestBackend::new(width, 36)).unwrap();
+            assert_header_marker(&mut t, &mut app, 0, "○");
+            let canonical_label = app.rows[app.cursor].text.clone();
+            let generation = app.view_spec().generation;
+            let draft = serde_json::to_value(&app.draft).unwrap();
+            press(&mut app, 'V');
+            assert_eq!(app.view_spec().generation, generation);
+            assert_eq!(app.rows[app.cursor].text, canonical_label);
+            assert_header_marker(&mut t, &mut app, 0, "✓");
+            press(&mut app, 'V');
+            assert_header_marker(&mut t, &mut app, 0, "○");
+            press(&mut app, 'F');
+            press(&mut app, 'V');
+            app.horizontal = usize::MAX;
+            let line = assert_header_marker(&mut t, &mut app, 0, "✓");
+            assert!(line.contains("folded") && !line.contains('›'), "{line}");
+            assert!(line.contains("+5 −1"), "{line}");
+            // At minimum width the filename and folded suffix cannot both fit;
+            // each remains reachable while the marker and counts stay pinned.
+            let path = &app.pr.as_ref().unwrap().files[0].path;
+            app.horizontal =
+                unicode_width::UnicodeWidthStr::width(path.as_str()).saturating_sub(15);
+            let line = assert_header_marker(&mut t, &mut app, 0, "✓");
+            assert!(
+                line.contains("TAIL_FILE.rs") && line.contains("+5 −1"),
+                "{line}"
+            );
+            assert!(app.rows[app.cursor].text.ends_with("folded"));
+            assert!(app.current_anchor().is_none());
+            assert_eq!(serde_json::to_value(&app.draft).unwrap(), draft);
+            assert_header_marker(&mut t, &mut app, 1, "○");
+            assert_eq!(app.reviewed_count(), 1);
+        }
+    }
+}
+
+#[test]
+fn alternate_local_file_headers_never_inherit_main_review_progress() {
+    let (_dir, mut app) = fixture();
+    let mut t = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    assert_header_marker(&mut t, &mut app, 0, "○");
+    press(&mut app, 'V');
+    assert_header_marker(&mut t, &mut app, 0, "✓");
+    let original = app.pr.as_ref().unwrap().clone();
+    let mut file = original.files[0].clone();
+    file.coverage = crate::domain::PatchCoverage::Local;
+    file.review_lines = Some(Vec::new());
+    let theme = app.theme().clone();
+    app.local.show_document(
+        crate::local::LocalDocument {
+            title: "Alternate read-only comparison".into(),
+            files: vec![file],
+            line: None,
+        },
+        &original,
+        &app.prefs,
+        &theme,
+    );
+    let g = render(&mut t, &mut app);
+    let local = text(&t, g.local);
+    assert!(local.contains("src/cache.rs"), "{local}");
+    assert!(!local.contains('✓') && !local.contains('○'), "{local}");
+    assert_eq!(app.reviewed_count(), 1);
 }
 
 #[test]
