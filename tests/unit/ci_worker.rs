@@ -28,8 +28,11 @@ fn changing_job_to_no_read_cancels_without_blocking_and_rejects_queued_completio
                 crate::ui::draw(f, &mut app);
             })
             .unwrap();
-        app.ci.toggle_group(GroupId::Output);
+        app.ci.toggle_group(GroupId::Step(4));
         let old = app.ci_next().unwrap();
+        assert!(
+            matches!(old.read, Read::Output(r) if r.output == OutputId::Step { number: 4, position: 3 })
+        );
         let cancel = Arc::new(AtomicBool::new(false));
         let joined = Arc::new(AtomicBool::new(false));
         let (ready, started) = mpsc::sync_channel(0);

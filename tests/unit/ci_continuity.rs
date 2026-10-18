@@ -19,10 +19,10 @@ fn segment(output: OutputId, n: u64) -> OutputPage {
 #[test]
 fn folded_full_segments_advance_without_idle_churn_and_expand_evicted_body_by_exact_header() {
     for output in [
-        OutputId::Job,
+        STEP,
         OutputId::Step {
-            number: 4,
-            position: 3,
+            number: 1,
+            position: 0,
         },
     ] {
         let (_dir, mut app) = fixture();
@@ -411,13 +411,13 @@ fn job_navigation_and_ci_reentry_restore_cached_reading_not_old_callbacks() {
     press(&mut app, KeyCode::Char('j'));
     settle(&mut app);
     let job = app.ci.view.as_ref().unwrap().job.unwrap();
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let request = app.ci_next().unwrap();
-    app.ci_receive(request, Ok(Reply::Output(segment(OutputId::Job, 0))));
+    app.ci_receive(request, Ok(Reply::Output(segment(STEP, 0))));
     frame(&mut app, 120, 25);
     let view = app.ci.view.as_mut().unwrap();
     view.horizontal = 4;
-    view.groups.insert(GroupId::Line(0), true);
+    view.groups.insert(STEP.line(0), true);
     app.ci.revision += 1;
     frame(&mut app, 120, 25);
     app.ci.scroll(30);
@@ -439,7 +439,7 @@ fn job_navigation_and_ci_reentry_restore_cached_reading_not_old_callbacks() {
         ),
         reading
     );
-    assert!(restored.output_pages.contains_key(&OutputId::Job));
+    assert!(restored.output_pages.contains_key(&STEP));
     press(&mut app, KeyCode::Esc);
     app.open_ci(None).unwrap();
     assert_eq!(app.ci.view.as_ref().unwrap().scroll, reading.0);

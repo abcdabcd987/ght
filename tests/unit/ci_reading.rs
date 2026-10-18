@@ -18,6 +18,10 @@ mod reports;
 mod step_outputs;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const STEP: OutputId = OutputId::Step {
+    number: 4,
+    position: 3,
+};
 fn run_value(id: u64, workflow: u64, conclusion: &str) -> Value {
     json!({"id":id,"workflow_id":workflow,"run_attempt":2,"run_number":id,"head_sha":HEAD,
         "check_suite_id":id,"name":"same name","display_title":"A change",
@@ -163,7 +167,7 @@ fn ci_absent_denied_and_missing_logs_remain_distinct_and_retry_is_explicit() {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Err(failure.to_string()));
     settle(&mut app); // The independent check report is not a log retry.
@@ -571,7 +575,7 @@ fn ci_running_job_selection_preempts_old_log_and_partial_reads_back_off() {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let request = app.ci_next().unwrap();
     let running = app.ci.detail.as_ref().unwrap().jobs[2].key;
     app.ci.select_job(Some(running));
@@ -711,7 +715,7 @@ fn ci_run_job_log_switching_is_modal_and_stale_callbacks_cannot_replace_selectio
     press(&mut app, KeyCode::Char('w'));
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let log_request = app.ci_next().unwrap();
     assert!(matches!(log_request.read, Read::Output(_)));
     press(&mut app, KeyCode::Char('w'));
@@ -745,7 +749,7 @@ fn ci_log_follow_pause_is_visible_at_minimum_width_and_resizing_does_not_resume(
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     settle(&mut app);
     press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::End);
@@ -780,7 +784,7 @@ fn ci_log_follow_pause_is_visible_at_minimum_width_and_resizing_does_not_resume(
         .as_mut()
         .unwrap()
         .output_pages
-        .get_mut(&OutputId::Job)
+        .get_mut(&STEP)
         .unwrap()
         .pages
         .front_mut()
@@ -847,7 +851,7 @@ fn ci_external_check_switch_clears_cache_errors_and_old_pending_log_is_preempted
         .select_run(app.pr.as_ref().unwrap().ci.as_ref().unwrap().runs[0].key);
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let request = app.ci_next().unwrap();
     assert!(matches!(request.read, Read::Output(_)));
     app.ci.select_job(None);
@@ -863,7 +867,7 @@ fn ci_reselecting_same_job_run_or_attempt_keeps_paused_cached_log_and_scroll() {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     settle(&mut app);
     frame(&mut app, 120, 20);
     app.ci.scroll(-10);

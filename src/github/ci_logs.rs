@@ -276,7 +276,7 @@ fn decode(mut read: impl Read, cancel: &AtomicBool) -> Result<NamedTempFile> {
         count += n;
         ensure!(
             count <= SPOOL_BYTES,
-            "Step output exceeds 480 MiB decoded budget; use whole-job paging"
+            "Step output exceeds the 480 MiB decoded budget"
         );
         writer.write_all(&expanded(&buffer[..n]))?;
     }
@@ -339,7 +339,6 @@ pub struct Store {
     qualified: Option<(JobKey, String, serde_json::Value)>,
     detail: Option<Detail>,
     origin: Option<(JobKey, Option<Timestamp>)>,
-    fallbacks: BTreeSet<(u64, OutputId)>,
 }
 impl Store {
     /// Only terminal, complete metadata can qualify a frozen archive inventory.
@@ -473,6 +472,7 @@ impl<A: Api> GitHub<A> {
                 start: 0,
                 expected: None,
                 end: None,
+                refresh: false,
             },
             head,
             &mut Store::default(),
@@ -493,6 +493,7 @@ impl<A: Api> GitHub<A> {
                 start: 0,
                 expected: None,
                 end: None,
+                refresh: false,
             },
             head,
             &mut Store::default(),
@@ -506,6 +507,20 @@ impl<A: Api> GitHub<A> {
         store: &mut Store,
         cancel: &AtomicBool,
     ) -> Result<OutputPage> {
+        if request.refresh {
+            ensure!(
+                request.start == 0 && request.expected.is_none() && request.end.is_none(),
+                "Source refresh requires an initial read without retained boundaries"
+            );
+            check(cancel, Instant::now())?;
+            // Only explicit retry discards a frozen missing-member inventory.
+            // Keep the binding; all authority is reacquired before reading bytes.
+            let bound = store.bound.take();
+            *store = Store {
+                bound,
+                ..Default::default()
+            };
+        }
         let key = request.job;
         if store
             .qualified
@@ -540,15 +555,9 @@ impl<A: Api> GitHub<A> {
             );
         }
         check(cancel, Instant::now())?;
-        let resolved = if store.fallbacks.contains(&(key.id, request.output)) {
-            OutputRequest {
-                output: OutputId::Job,
-                ..request
-            }
-        } else {
-            request
-        };
-        let result = self.ci_output_exact(resolved, head, store, cancel);
+        // Alternative transports must preserve the requested output identity.
+        // A combined job stream cannot substitute for an unavailable step.
+        let result = self.ci_output_exact(request, head, store, cancel);
         let page = match result {
             Ok(page) => page,
             Err(error) if error.is::<ChangedLog>() => {
@@ -558,7 +567,6 @@ impl<A: Api> GitHub<A> {
                 // read failure, not an unbounded restart loop.
                 self.ci_output_exact(
                     OutputRequest {
-                        output: resolved.output,
                         start: 0,
                         end: None,
                         ..request
@@ -567,25 +575,6 @@ impl<A: Api> GitHub<A> {
                     store,
                     cancel,
                 )?
-            }
-            Err(_) if matches!(request.output, OutputId::Step { .. }) => {
-                check(cancel, Instant::now())?;
-                // A different source always begins at its own origin. The App
-                // opens the shared, truthfully labeled job stream automatically.
-                let page = self.ci_output_exact(
-                    OutputRequest {
-                        output: OutputId::Job,
-                        start: 0,
-                        expected: None,
-                        end: None,
-                        ..request
-                    },
-                    head,
-                    store,
-                    cancel,
-                )?;
-                store.fallbacks.insert((key.id, request.output));
-                page
             }
             Err(error) => return Err(error),
         };
@@ -841,11 +830,11 @@ impl<A: Api> GitHub<A> {
                 )?;
                 ensure!(
                     !detail.run.status.active() && detail.run.status != Status::Unknown,
-                    "Step endpoint unavailable; archive waits for attempt completion. Whole-job paging remains available for completed jobs"
+                    "Step endpoint unavailable; archive waits for attempt completion"
                 );
                 ensure!(
                     detail.warnings.is_empty(),
-                    "Step association unavailable with partial attempt jobs; use whole-job paging"
+                    "Step association unavailable with partial attempt jobs"
                 );
                 let job = detail
                     .jobs
@@ -855,7 +844,7 @@ impl<A: Api> GitHub<A> {
                 let folder = job
                     .archive_name
                     .as_ref()
-                    .context("Unsupported archive job name; use whole-job paging")?;
+                    .context("Unsupported archive job name; step association unavailable")?;
                 ensure!(
                     !folder.is_empty()
                         && detail.jobs.iter().all(|j| j.archive_name.is_some())
@@ -865,7 +854,7 @@ impl<A: Api> GitHub<A> {
                             .filter(|j| j.archive_name.as_ref() == Some(folder))
                             .count()
                             == 1,
-                    "Ambiguous archive job name; use whole-job paging"
+                    "Ambiguous archive job name; step association unavailable"
                 );
                 if store.archive.is_none() {
                     let zip = tempfile::tempfile()?;
@@ -906,7 +895,7 @@ impl<A: Api> GitHub<A> {
                 // Keep its inventory for other steps instead of redownloading.
                 ensure!(
                     matches.len() == 1,
-                    "Step output unavailable or ambiguous in archive; open Whole job (paged) below"
+                    "No unique output for this step in the available archive; combined job output cannot identify this step"
                 );
                 let decoded = archive
                     .by_index_with_options(

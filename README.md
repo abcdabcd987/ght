@@ -296,9 +296,11 @@ Step acquisition prefers the documented selective endpoint (zero-based position)
 then a frozen completed-attempt ZIP member (actual step number). Archives may omit
 step files and the selective endpoint may return 404. Ambiguous job-name mappings,
 partial job lists, unsupported ZIP metadata and missing members prevent unsafe
-member selection. If no step source succeeds, the same activation automatically
-opens a shared **whole-job** stream, clearly labeled as broader output. It is
-never misattributed to the selected step.
+member selection. There is no all-job log card: each activation stays with its
+selected step. If neither exact source succeeds, that step shows its own
+unavailable/retry state; combined job bytes are never substituted. This preserves
+step selection but does not recover missing step boundaries or establish that all
+GitHub executions expose a usable selective source.
 
 Large output bypasses the generic 64 MiB collector. Private disk spools and
 256 KiB / 8,000-line segments bound each read. The reader prefetches one adjacent
@@ -306,9 +308,10 @@ segment and retains a bounded neighborhood (768 KiB / 24,000 lines), protecting
 visible body lines and carrying qualified folded headers. Ordinary scrolling
 crosses boundaries; expanding an evicted folded group reloads its original body.
 Loading, retry, limits and confirmed EOF appear at the affected edge.
-Whole-job reads use validated HTTP 206 ranges, stable total size and a strong
+The underlying whole-job adapter uses validated HTTP 206 ranges, stable total size and a strong
 ETag. Changed objects restart visibly rather than mixing bytes; missing/poisoned
-spools replay from the origin under the same validator. Archives require a
+spools replay from the origin under the same validator. This adapter is not a
+per-step UI fallback. Archives require a
 bounded full download and selected-member CRC check, not streaming ZIP extraction.
 Raw acquisition and each spool are capped at 480 MiB. Four output neighborhoods
 per reading view, four cached reading views and eight run details are retained;

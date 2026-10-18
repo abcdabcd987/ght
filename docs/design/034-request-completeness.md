@@ -1,7 +1,7 @@
 # Request completeness: original instructions, not substitutes
 
-Status: reviewed incremental fixes; core CI requirements still open,
-October 18, 2026. Baseline `c329f026`.
+Status: reviewed increments 034–035; core CI source requirements still open,
+October 18, 2026. Baseline `c329f026`; first increment landed as `149d37f`.
 
 ## Acceptance contract
 
@@ -16,7 +16,7 @@ the following remaining requests and concrete gaps need explicit disposition.
 
 | Work item | Original request | Required evidence / current disposition |
 |---|---|---|
-| Exact per-step logs | Turns 26, 27, 29 | Click a real named step; only that step's bytes appear without changing selection to whole-job output. Source qualification in progress. |
+| Exact per-step logs | Turns 26, 27, 29 | 035 removes the all-job card/redirect and preserves exact step scope. The supplied job still has no usable exact-step source in the verified adapters. |
 | Cold/warm step latency | Turns 27, 29 | Measure the real acquisition path; retain qualified metadata/archive inventory and avoid repeating known unavailable reads. Cached-render timing is not this measurement. |
 | Runtime job summary | Turns 27, 29 | Render identity-bound `GITHUB_STEP_SUMMARY` content even when Checks output is null. No qualified reader yet; Checks is not a completion substitute. |
 | Active console output | Turns 24, 25 | Read a supported active source progressively; distinguish temporary boundary from final EOF and preserve pause/follow/folds. Metadata polling alone is not streaming. |
@@ -45,22 +45,29 @@ the following remaining requests and concrete gaps need explicit disposition.
   reused by log acquisition. A missing step member no longer discards a valid
   archive needed by another step. Successful timestamp-origin probes are reused;
   failed probes remain retryable. Context changes invalidate the cache.
+- Follow-up [035](035-step-selection-contract.md) removes the all-job card,
+  automatic broader acquisition and selection redirection. A missing step remains
+  locally unavailable with its own clickable retry. Retry refreshes an unavailable
+  initial source without discarding historical segment boundaries; End cannot
+  silently follow another step.
 
-Qualification: 321 tests passed (311 library, 4 CLI, 2 coverage, 4 contract);
+Latest qualification: 324 tests passed (314 library, 4 CLI, 2 coverage, 4 contract);
 2 release-only measurements intentionally ignored. Formatting, all-target
 Clippy with `-D warnings`, diff check, release build and all four PTY smoke
 groups passed. Three independent source reviewers found no remaining blocker
 within these bounded changes; they did not certify the open capabilities below.
-The source/test manifest remained unchanged throughout the final serial gate:
-`740b977cf12d0d67478b71be56b84d75c19454ad5ad64fe723d4a7715085c667`.
-Native terminal inspection confirmed the CI toggle's hover/click and Help
-ownership; the screenshot uses offline demo data, not the user's real job.
+The 93-file source/test manifest remained unchanged throughout the 035 final gate:
+`7c4ca436407115e1256f8c7d8485d0fc9a27fee962696b470afeea7d7695c4e7`.
+Native terminal inspection confirmed step-local folding/reopening, absence of an
+all-job card, and CI toggle hover/click. Help ownership was qualified in 034.
+The screenshot uses offline demo data, not the user's real job.
 
 ## Still open — not satisfied by this increment
 
-1. **Per-step-only reading:** the exact supplied job still resolves to job-wide
-   bytes. The all-job card and broad fallback are still present. Cache improvement
-   is not completion of the requested source/selection behavior.
+1. **Actual per-step retrieval for the supplied job:** its verified sources still
+   do not provide exact step bytes. The UI now preserves the selected step and
+   reports unavailable; it no longer substitutes job-wide bytes. Correcting that
+   interaction is not recovery of missing step boundaries.
 2. **Runtime job summaries:** no qualified runtime-summary reader has been added.
    Empty Checks output is not evidence that runtime summaries are absent.
 3. **Active console streaming:** active console retrieval remains unqualified and
@@ -95,6 +102,10 @@ head `6955dcd04a4125349dba1031f424a983dd9e3924`:
   3,537.9 ms; a subsequent step 6 click took 452.1 ms. Both still resolved to
   **job-wide** output. These are individual network observations, not percentile
   benchmarks, and do not close either latency acceptance or per-step reading.
+- After 035, the same real click journey reported unavailable in 1,808.8 ms for
+  step 8 and 659.0 ms for step 6. Both retained their exact selected/open step,
+  admitted no Job output and painted no all-job card. These are times to a
+  truthful error, not successful output-loading performance.
 
 Do not infer exact REST-step identity from generic groups, name matches or
 second-resolution timestamps alone. Do not extract browser credentials, forge

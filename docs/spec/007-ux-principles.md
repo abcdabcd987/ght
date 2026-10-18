@@ -18,7 +18,11 @@ A failure of one endpoint is not an acceptable stopping point when another route
 can supply useful content. Do not ask the user to understand archive association
 or move to a separate "Whole job (paged)" mode to recover. Preserve accurate scope
 when a fallback is broader than the requested step; never relabel unrelated output
-as that step. Only an actual remaining limitation should require a user decision.
+as that step. The later per-step-only correction further prohibits opening a
+combined job stream in response to a step click: preserve that step and show a
+local unavailable/retry state when no exact source succeeds. Do not expose an
+all-job card as a substitute. Only an actual remaining limitation should require
+a user decision.
 
 ### 2. Continuous reading should hide fetch boundaries
 

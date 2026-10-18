@@ -5,6 +5,8 @@ use std::sync::atomic::AtomicBool;
 
 #[path = "ci_source_cache.rs"]
 mod source_cache;
+#[path = "ci_step_contract.rs"]
+mod step_contract;
 
 struct FilesApi {
     metadata: CiApi,
@@ -90,6 +92,7 @@ fn output(output: OutputId, start: u64) -> OutputRequest {
         start,
         expected: None,
         end: None,
+        refresh: false,
     }
 }
 #[test]
@@ -252,17 +255,15 @@ fn ci_real_archive_large_member_and_plaintext_windows_are_bounded_and_versioned(
     b["name"] = json!("a_b");
     api.metadata.jobs = Some(vec![a, b]);
     let remote = GitHub::with_api("example/demo".parse().unwrap(), &api);
-    let ambiguous = remote
-        .ci_output(output(step, 0), HEAD, &mut Store::default(), &cancel)
-        .unwrap();
-    assert_eq!(
-        ambiguous.output,
-        OutputId::Job,
-        "ambiguous archive naming cannot grant step attribution"
+    assert!(
+        remote
+            .ci_output(output(step, 0), HEAD, &mut Store::default(), &cancel)
+            .is_err(),
+        "ambiguous archive metadata cannot authorize any broader output"
     );
 }
 #[test]
-fn ci_missing_archive_step_automatically_falls_back_with_actual_scope() {
+fn ci_missing_archive_step_remains_unavailable_until_explicit_source_refresh() {
     let mut api = FilesApi::new();
     api.archive_with("job/system.txt");
     let cancel = AtomicBool::new(false);
@@ -276,18 +277,30 @@ fn ci_missing_archive_step_automatically_falls_back_with_actual_scope() {
     );
     let page = GitHub::with_api("example/demo".parse().unwrap(), &api)
         .ci_output(target, HEAD, &mut store, &cancel)
-        .unwrap();
-    assert_eq!(page.output, OutputId::Job);
-    assert!(page.next.is_some());
+        .unwrap_err();
+    assert!(page.to_string().contains("No unique output for this step"));
     api.archive_with("job/4_tests.txt");
     let stable = GitHub::with_api("example/demo".parse().unwrap(), &api)
         .ci_output(target, HEAD, &mut store, &cancel)
-        .unwrap();
-    assert_eq!(stable.output, OutputId::Job);
-    assert_eq!(
-        stable.token, page.token,
-        "a later source must not replace a shared stream"
+        .unwrap_err();
+    assert!(
+        stable
+            .to_string()
+            .contains("No unique output for this step")
     );
+    let recovered = GitHub::with_api("example/demo".parse().unwrap(), &api)
+        .ci_output(
+            OutputRequest {
+                refresh: true,
+                ..target
+            },
+            HEAD,
+            &mut store,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(recovered.output, target.output);
+    assert!(recovered.log.lines[0].contains("sample"));
 }
 #[test]
 fn ci_step_headers_load_lazily_and_collapsing_rejects_late_delivery() {
@@ -330,7 +343,7 @@ fn ci_step_headers_load_lazily_and_collapsing_rejects_late_delivery() {
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Err("Denied".into()));
     let text = frame(&mut app, 120, 36).0;
-    assert!(text.contains("Output unavailable: Denied") && !text.contains("Loading output"));
+    assert!(text.contains("Unavailable: Denied") && !text.contains("Loading output"));
     assert_eq!(serde_json::to_value(&app.draft).unwrap(), draft);
 }
 #[test]
@@ -468,10 +481,10 @@ fn ci_continuous_output_prefetch_is_bounded_and_backscroll_failure_retains_histo
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Tab);
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let first = app.ci_next().unwrap();
     let page = |start, next| OutputPage {
-        output: OutputId::Job,
+        output: STEP,
         token: [7; 32],
         log: Log::parse(
             (0..60)
@@ -498,9 +511,9 @@ fn ci_continuous_output_prefetch_is_bounded_and_backscroll_failure_retains_histo
             ))),
         );
         let view = app.ci.view.as_ref().unwrap();
-        assert!(view.output_pages[&OutputId::Job].prefetched.is_some());
-        assert!(view.output_pages[&OutputId::Job].pages.len() <= 3);
-        let (_, tail) = view.output_ranges[&OutputId::Job];
+        assert!(view.output_pages[&STEP].prefetched.is_some());
+        assert!(view.output_pages[&STEP].pages.len() <= 3);
+        let (_, tail) = view.output_ranges[&STEP];
         let top = view.scroll.top;
         app.ci
             .scroll(tail.saturating_sub(2) as isize - top as isize);
@@ -508,15 +521,15 @@ fn ci_continuous_output_prefetch_is_bounded_and_backscroll_failure_retains_histo
         frame(&mut app, 120, 12);
     }
     let view = app.ci.view.as_ref().unwrap();
-    assert_eq!(view.output_pages[&OutputId::Job].before, vec![0, 1000]);
-    let (head, _) = view.output_ranges[&OutputId::Job];
+    assert_eq!(view.output_pages[&STEP].before, vec![0, 1000]);
+    let (head, _) = view.output_ranges[&STEP];
     let top = view.scroll.top;
     app.ci.scroll(head as isize - top as isize);
     let prev = app.ci_next().unwrap();
     assert!(matches!(prev.read,Read::Output(o) if o.start==1000));
     app.ci_receive(prev, Err("temporary failure".into()));
     assert_eq!(
-        app.ci.view.as_ref().unwrap().output_pages[&OutputId::Job].before,
+        app.ci.view.as_ref().unwrap().output_pages[&STEP].before,
         vec![0, 1000]
     );
     press(&mut app, KeyCode::Char('r'));
@@ -525,9 +538,19 @@ fn ci_continuous_output_prefetch_is_bounded_and_backscroll_failure_retains_histo
     app.ci_receive(retry, Ok(Reply::Output(page(1000, Some(2000)))));
     assert!(app.ci_next().is_none());
     frame(&mut app, 120, 12);
-    let buffer = &app.ci.view.as_ref().unwrap().output_pages[&OutputId::Job];
+    let buffer = &app.ci.view.as_ref().unwrap().output_pages[&STEP];
     assert_eq!(buffer.first().start, 1000);
     assert_eq!(buffer.before, vec![0]);
+    let (head, _) = app.ci.view.as_ref().unwrap().output_ranges[&STEP];
+    let top = app.ci.view.as_ref().unwrap().scroll.top;
+    app.ci.scroll(head as isize - top as isize);
+    let earlier = app.ci_next().unwrap();
+    assert!(matches!(earlier.read, Read::Output(o) if o.start == 0));
+    app.ci_receive(earlier, Err("historical zero-offset read failed".into()));
+    press(&mut app, KeyCode::Char('r'));
+    let retry = app.ci_next().unwrap();
+    assert!(matches!(retry.read, Read::Output(o)
+        if o.start == 0 && o.expected == Some([7;32]) && o.end == Some(1000) && !o.refresh));
 }
 
 #[test]

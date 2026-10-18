@@ -50,12 +50,12 @@ fn delayed_markdown_report_keeps_reading_anchor_and_failed_refresh_keeps_report(
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
     let key = app.ci_report_key().unwrap();
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let request = app.ci_next().unwrap();
     app.ci_receive(
         request,
         Ok(Reply::Output(OutputPage {
-            output: OutputId::Job,
+            output: STEP,
             token: [8; 32],
             log: Log::parse(
                 (0..100)
@@ -75,7 +75,7 @@ fn delayed_markdown_report_keeps_reading_anchor_and_failed_refresh_keeps_report(
         .ci_cache
         .log_rows
         .iter()
-        .find(|(id, _)| *id == GroupId::Line(45))
+        .find(|(id, _)| *id == STEP.line(45))
         .unwrap()
         .1;
     app.ci.view.as_mut().unwrap().scroll.top = top;
@@ -104,7 +104,7 @@ fn delayed_markdown_report_keeps_reading_anchor_and_failed_refresh_keeps_report(
             app.ci_cache
                 .log_rows
                 .iter()
-                .find(|(id, _)| *id == GroupId::Line(45))
+                .find(|(id, _)| *id == STEP.line(45))
                 .unwrap()
                 .1,
             app.ci.view.as_ref().unwrap().scroll.top
@@ -175,6 +175,9 @@ fn completed_progress_refreshes_an_empty_running_report_once_without_losing_log_
     app.ci_receive(request, Ok(Reply::Report(report.clone())));
     let mut completed = app.ci.detail.clone().unwrap();
     completed.jobs[2].status = Status::Passed;
+    for step in &mut completed.jobs[2].steps {
+        step.status = Status::Passed;
+    }
     completed.jobs[2].completed = "2026-10-17T18:21:12Z".into();
     app.ci.next = Some(Read::Detail(job.run));
     let detail = app.ci_next().unwrap();
@@ -185,12 +188,12 @@ fn completed_progress_refreshes_an_empty_running_report_once_without_losing_log_
         "qualified report waits for detail completion"
     );
     app.ci_receive(detail, Ok(Reply::Detail(completed)));
-    open_output(&mut app, OutputId::Job);
+    open_output(&mut app, STEP);
     let request = app.ci_next().unwrap();
     app.ci_receive(
         request,
         Ok(Reply::Output(OutputPage {
-            output: OutputId::Job,
+            output: STEP,
             token: [8; 32],
             log: Log::parse(
                 (0..100)
@@ -209,7 +212,7 @@ fn completed_progress_refreshes_an_empty_running_report_once_without_losing_log_
         .ci_cache
         .log_rows
         .iter()
-        .find(|(g, _)| *g == GroupId::Line(40))
+        .find(|(g, _)| *g == STEP.line(40))
         .unwrap()
         .1;
     app.ci.view.as_mut().unwrap().scroll.top = row;
@@ -229,7 +232,7 @@ fn completed_progress_refreshes_an_empty_running_report_once_without_losing_log_
         app.ci_cache
             .log_rows
             .iter()
-            .find(|(g, _)| *g == GroupId::Line(40))
+            .find(|(g, _)| *g == STEP.line(40))
             .unwrap()
             .1
     );

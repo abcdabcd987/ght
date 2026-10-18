@@ -444,31 +444,13 @@ impl App {
                 if let Some(view) = &mut self.ci.view {
                     use crate::ci::{GroupId, OutputBuffer, OutputId};
                     let actual = page.output;
-                    if (actual != output.output
-                        && !(matches!(output.output, OutputId::Step { .. })
-                            && actual == OutputId::Job))
-                        || page.next.is_some_and(|next| next <= page.start)
-                    {
+                    if actual != output.output || page.next.is_some_and(|next| next <= page.start) {
                         view.output_errors.insert(
                             output.output,
                             "Mismatched log response; retained output is unchanged".into(),
                         );
+                        view.output_failed.insert(output.output, output.start);
                         return;
-                    }
-                    let fallback = actual != output.output;
-                    if fallback {
-                        view.fallback_steps.insert(output.output);
-                        view.output_pages.remove(&output.output);
-                        view.groups.insert(output.output.group(), false);
-                        if view.requested_reveal == Some(output.output)
-                            || view.groups.get(&GroupId::Output) != Some(&false)
-                        {
-                            view.groups.insert(GroupId::Output, true);
-                        }
-                        if view.requested_reveal == Some(output.output) {
-                            view.reveal_output = Some(GroupId::Output);
-                            view.selected_group = Some(GroupId::Output);
-                        }
                     }
                     view.output_errors.remove(&output.output);
                     view.output_failed.remove(&output.output);
@@ -527,9 +509,7 @@ impl App {
                             buffer.seek = None;
                             return;
                         }
-                        // A second step resolving to the shared job stream does
-                        // not replace it or append its prefix a second time.
-                        if !fallback && !buffer.receive(page) {
+                        if !buffer.receive(page) {
                             view.output_errors.insert(
                                 actual,
                                 "Log response was not adjacent; retained output is unchanged"
@@ -653,8 +633,7 @@ impl App {
                         .map(|(position, s)| crate::ci::OutputId::Step {
                             number: s.number,
                             position,
-                        })
-                        .chain(std::iter::once(crate::ci::OutputId::Job));
+                        });
                     for output in outputs {
                         if view.groups.get(&output.group()).copied().unwrap_or(false)
                             && !view.output_pages.contains_key(&output)
@@ -668,6 +647,7 @@ impl App {
                                     start: 0,
                                     expected: None,
                                     end: None,
+                                    refresh: false,
                                 }),
                             );
                         }
@@ -845,33 +825,13 @@ impl App {
                 if let Some(view) = &mut self.ci.view
                     && !view.tree_focus
                     && let Some(job) = view.job
-                    && let Some((&output, &start)) = view
-                        .output_failed
-                        .iter()
-                        .find(|(o, _)| {
-                            view.output_ranges.get(o).is_some_and(|(a, b)| {
-                                view.scroll.top <= *b && view.scroll.top + view.scroll.height >= *a
-                            })
-                        })
-                        .or_else(|| {
-                            view.output_failed.iter().find(|(o, _)| {
-                                view.selected_group.is_some_and(|g| {
-                                    g == o.group()
-                                        || match (o, g) {
-                                            (
-                                                crate::ci::OutputId::Job,
-                                                crate::ci::GroupId::Line(_),
-                                            ) => true,
-                                            (
-                                                crate::ci::OutputId::Step { number, .. },
-                                                crate::ci::GroupId::StepLine(n, _),
-                                            ) => *number == n,
-                                            _ => false,
-                                        }
-                                })
-                            })
-                        })
+                    && let Some((output, start)) = view.retry_output()
                 {
+                    // Deliberate retry reopens this exact output, even if its
+                    // failed header was folded. Otherwise wants() would reject
+                    // the result after we had already cleared its error.
+                    view.groups.insert(output.group(), true);
+                    view.follow = false;
                     view.output_errors.remove(&output);
                     view.output_failed.remove(&output);
                     view.read_direction = if view
@@ -892,6 +852,7 @@ impl App {
                             .output_pages
                             .get(&output)
                             .and_then(|b| b.end_for(start)),
+                        refresh: start == 0 && !view.output_pages.contains_key(&output),
                     }));
                     return Ok(());
                 }

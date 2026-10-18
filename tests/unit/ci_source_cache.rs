@@ -38,8 +38,8 @@ fn frozen_inventory_survives_a_missing_step_and_serves_another_step_offline() {
     );
     let first = GitHub::with_api("example/demo".parse().unwrap(), &api)
         .ci_output(missing, HEAD, &mut store, &cancel)
-        .unwrap();
-    assert_eq!(first.output, OutputId::Job);
+        .unwrap_err();
+    assert!(first.to_string().contains("No unique output for this step"));
 
     // Remote archive/metadata disappear after the first read. The independently
     // qualified archive remains useful despite lacking step 1.
@@ -179,13 +179,12 @@ fn a_terminal_run_does_not_freeze_running_or_unknown_child_job_inventory() {
         let mut store = Store::default();
         store.remember_detail(detail);
         api.metadata.changed_attempt = true;
-        let page = GitHub::with_api("example/demo".parse().unwrap(), &api)
+        let error = GitHub::with_api("example/demo".parse().unwrap(), &api)
             .ci_output(exact, HEAD, &mut store, &AtomicBool::new(false))
-            .unwrap();
-        assert_eq!(
-            page.output,
-            OutputId::Job,
-            "an in-flight inventory cannot authorize archive step association"
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("CI attempt identity changed"),
+            "an in-flight inventory cannot authorize archive step association: {error}"
         );
     }
 }

@@ -64,6 +64,7 @@ fn sanitizer_and_page_boundaries_preserve_unicode_tabs_controls_and_elapsed_orig
             start: 0,
             expected: None,
             end: None,
+            refresh: false,
         },
         origin,
         false,

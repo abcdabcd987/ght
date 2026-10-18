@@ -120,12 +120,6 @@ fn output_lines(
             " · Click to load"
         }),
     ]));
-    if view.fallback_steps.contains(&output) {
-        lines.push(Line::raw(
-            "  ↳ Output is available in the job log below (all steps).",
-        ));
-        return;
-    }
     if !open {
         return;
     }
@@ -148,10 +142,16 @@ fn output_lines(
     let Some(log) = log else {
         if let Some(error) = view.output_errors.get(&output) {
             lines.push(Line::styled(
-                format!("  Output unavailable: {error}"),
+                format!("  Unavailable: {error}"),
                 Style::default().fg(rgb(theme.removed)),
             ));
-            lines.push(hints(theme, "  `r` retry"));
+            lines.push(Line::raw(
+                if view.retry_output().is_some_and(|(o, _)| o == output) {
+                    "  Retry this step from its controls below."
+                } else {
+                    "  Select this step to retry."
+                },
+            ));
         } else if pending {
             lines.push(Line::raw("  Loading output…"));
         } else {
@@ -178,7 +178,9 @@ fn output_lines(
                 format!("  Earlier output unavailable: {error}"),
                 Style::default().fg(rgb(theme.removed)),
             ));
-            lines.push(hints(theme, "  `r` retry · retained output below"));
+            lines.push(Line::raw(
+                "  Retained output below · select this step to retry.",
+            ));
         } else {
             lines.push(Line::raw(if pending {
                 "  Loading adjacent output…"
@@ -258,7 +260,9 @@ fn output_lines(
             format!("  Read stopped: {error}"),
             Style::default().fg(rgb(theme.removed)),
         ));
-        lines.push(hints(theme, "  Retained output is unchanged · `r` retry"));
+        lines.push(Line::raw(
+            "  Retained output is unchanged · select this step to retry.",
+        ));
     } else if let Some(buffer) = buffer {
         lines.push(Line::raw(
             if let Some(reason) = &buffer.stopped {
@@ -393,19 +397,6 @@ fn lines(
         if job.steps.is_empty() {
             lines.push(Line::raw("(No step metadata returned for this job)"));
         }
-        lines.push(Line::default());
-        output_lines(
-            app,
-            theme,
-            OutputLabel {
-                output: OutputId::Job,
-                title: "Job log · all steps".into(),
-                status: job.status,
-            },
-            &mut lines,
-            group_rows,
-            log_rows,
-        );
     } else if let Some(detail) = detail {
         let run = &detail.run;
         lines.push(status_line(
@@ -888,6 +879,9 @@ pub(super) fn draw(
                 .iter()
                 .position(|(id, _)| Some(*id) == view.selected_group);
             if selected.is_some() {
+                if view.retry_output().is_some() {
+                    actions.push("`r` retry");
+                }
                 actions.push("`Space` toggle");
             }
             if selected.is_some_and(|i| i > 0) {

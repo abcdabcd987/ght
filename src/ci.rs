@@ -279,10 +279,13 @@ pub struct OutputRequest {
     pub expected: Option<[u8; 32]>,
     /// A previously observed decoded boundary, retained across spool eviction.
     pub end: Option<u64>,
+    /// Explicit retry of an unavailable initial read; refresh source inventory.
+    /// Never set on continuation/seek reads with retained version boundaries.
+    pub refresh: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputPage {
-    /// Actual content scope, which can be broader than the requested step.
+    /// Exact requested content scope. Broader replies are rejected.
     pub output: OutputId,
     pub token: [u8; 32],
     pub log: Log,
@@ -662,7 +665,6 @@ pub struct View {
     pub output_failed: BTreeMap<OutputId, u64>,
     pub output_ranges: BTreeMap<OutputId, (usize, usize)>,
     pub visible_lines: BTreeSet<GroupId>,
-    pub fallback_steps: BTreeSet<OutputId>,
     pub output_notice: Option<String>,
     pub reveal_output: Option<GroupId>,
     pub follow_output: Option<OutputId>,
@@ -670,6 +672,23 @@ pub struct View {
     pub requested_reveal: Option<OutputId>,
     pub read_direction: i8,
     pub top_landmark: Option<(GroupId, isize)>,
+}
+impl View {
+    /// One target shared by the retry key and its authored, clickable cue.
+    pub fn retry_output(&self) -> Option<(OutputId, u64)> {
+        self.output_failed
+            .iter()
+            .find(|(output, _)| {
+                if let Some(selected) = self.selected_group {
+                    output.owns(selected)
+                } else {
+                    self.output_ranges.get(output).is_some_and(|(a, b)| {
+                        self.scroll.top <= *b && self.scroll.top + self.scroll.height >= *a
+                    })
+                }
+            })
+            .map(|(output, start)| (*output, *start))
+    }
 }
 pub struct Standalone {
     pub run: Run,
@@ -902,14 +921,6 @@ impl State {
     pub fn toggle_group(&mut self, group: GroupId) {
         let Some(view) = &mut self.view else { return };
         view.read_direction = 0;
-        if view.fallback_steps.iter().any(|o| o.group() == group) {
-            view.groups.insert(GroupId::Output, true);
-            view.selected_group = Some(GroupId::Output);
-            view.reveal_output = Some(GroupId::Output);
-            view.follow = false;
-            self.revision += 1;
-            return;
-        }
         let Some((_, row)) = view.group_rows.iter().find(|(id, _)| *id == group) else {
             return;
         };
@@ -950,6 +961,7 @@ impl State {
                         start,
                         expected: Some(buffer.first().token),
                         end: buffer.end_for(start),
+                        refresh: false,
                     }));
                     self.pending = None;
                 } else if open && buffer.seek.is_some_and(|(_, id)| id == group) {
@@ -997,6 +1009,7 @@ impl State {
                         start: 0,
                         expected: None,
                         end: None,
+                        refresh: false,
                     }));
                     self.pending = None;
                 }
@@ -1049,11 +1062,16 @@ impl State {
                     .copied()
             });
             view.follow_output = preferred.or_else(|| {
-                view.output_pages
-                    .keys()
-                    .rev()
-                    .find(|o| view.groups.get(&o.group()) == Some(&true))
-                    .copied()
+                if view.selected_group.is_some() {
+                    // An unavailable selected step must not follow another step.
+                    None
+                } else {
+                    view.output_pages
+                        .keys()
+                        .rev()
+                        .find(|o| view.groups.get(&o.group()) == Some(&true))
+                        .copied()
+                }
             });
             if let Some(output) = view.follow_output
                 && let Some(buffer) = view.output_pages.get(&output)
@@ -1178,6 +1196,7 @@ impl State {
                     start,
                     expected: Some(buffer.first().token),
                     end: buffer.end_for(start),
+                    refresh: false,
                 }));
             }
         }
@@ -1185,6 +1204,15 @@ impl State {
     }
 }
 impl OutputId {
+    pub fn owns(self, group: GroupId) -> bool {
+        self.group() == group
+            || match (self, group) {
+                (Self::Job, GroupId::Line(_)) => true,
+                (Self::Step { number, .. }, GroupId::StepLine(n, _)) => number == n,
+                (output, GroupId::Boundary(other, _)) => output == other,
+                _ => false,
+            }
+    }
     pub fn group(self) -> GroupId {
         match self {
             Self::Job => GroupId::Output,
