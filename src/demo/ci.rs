@@ -109,12 +109,14 @@ pub fn reply(request: &Request) -> Result<Reply, String> {
         })),
         Read::Log(key) => {
             let mut lines = format!(
-                "SAMPLE LOG · run {} · attempt {} · job {}\n",
+                "2026-10-17T18:20:00.0000000Z SAMPLE LOG · run {} · attempt {} · job {}\n\
+                 2026-10-17T18:20:00.1250000Z ##[group]Run cargo test\n",
                 key.run.id, key.run.attempt, key.id
             );
             for n in 1..=60 {
                 lines.push_str(&format!(
-                    "2026-10-17T18:20:{:02}Z  test cache_case_{n:03} ... ok\n",
+                    "2026-10-17T18:{:02}:{:02}.1250000Z  test cache_case_{n:03} ... ok\n",
+                    20 + n / 60,
                     n % 60
                 ));
             }
@@ -126,6 +128,7 @@ pub fn reply(request: &Request) -> Result<Reply, String> {
             } else {
                 lines.push_str("\ntest result: ok. 60 passed; 0 failed\n");
             }
+            lines.push_str("2026-10-17T18:21:12Z ##[endgroup]\n");
             lines.push_str("\nSAMPLE END · GitHub job logs are downloaded when available, not live console streams.\n");
             Ok(Reply::Log(Log::parse(lines.as_bytes())))
         }

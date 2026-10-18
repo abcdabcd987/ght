@@ -4,13 +4,45 @@ use std::time::{Duration, Instant};
 
 impl App {
     pub fn ci_context(&self) -> Option<CiContext> {
+        if let Some(entry) = &self.ci_standalone {
+            return Some(CiContext {
+                origin: crate::ci::Origin::Actions {
+                    run: entry.run.key.id,
+                },
+                head: entry.run.head.clone(),
+                generation: self.generation,
+            });
+        }
         let pr = self.pr.as_ref().filter(|_| self.page == Page::Review)?;
         Some(CiContext {
-            pr: pr.summary.number,
+            origin: crate::ci::Origin::PullRequest {
+                number: pr.summary.number,
+                base: pr.base_sha.clone(),
+            },
             head: pr.summary.head_sha.clone(),
-            base: pr.base_sha.clone(),
             generation: self.generation,
         })
+    }
+    pub fn ci_summary(&self) -> Option<&Summary> {
+        self.ci_standalone
+            .as_ref()
+            .map(|s| &s.summary)
+            .or_else(|| self.pr.as_ref()?.ci.as_ref())
+    }
+    pub fn open_ci_entry(&mut self, run: crate::ci::Run, job: Option<crate::ci::JobKey>) {
+        self.local.enabled = false;
+        self.ci_standalone = Some(crate::ci::Standalone {
+            summary: Summary {
+                runs: vec![run.clone()],
+                ..Default::default()
+            },
+            run: run.clone(),
+        });
+        self.ci.context = self.ci_context();
+        self.ci.select_run(run.key);
+        // Kept until exact attempt jobs confirm membership, not a numeric cursor.
+        self.ci.view.as_mut().unwrap().requested_job = job;
+        self.status = "Actions · read-only · exact run/attempt".into();
     }
     pub fn open_ci(&mut self, check: Option<CheckId>) -> Result<()> {
         ensure!(
@@ -49,6 +81,10 @@ impl App {
     /// Replace only the bounded CI section. Source rows and syntax are moved,
     /// never reparsed/reprojected on a status poll.
     fn install_ci_summary(&mut self, summary: Summary) {
+        if let Some(entry) = &mut self.ci_standalone {
+            entry.summary = summary;
+            return;
+        }
         let Some(pr) = &mut self.pr else { return };
         if pr.ci.as_ref() == Some(&summary) {
             return;
@@ -179,6 +215,10 @@ impl App {
                     self.ci.log = None;
                 }
                 if let Some(view) = &mut self.ci.view {
+                    view.groups_default_open = detail
+                        .jobs
+                        .iter()
+                        .any(|j| Some(j.key) == view.job && j.status.active());
                     view.tree_scroll.top = old_top
                         .and_then(|key| detail.jobs.iter().position(|j| j.key == key))
                         .map_or(0, |i| i + 1);
@@ -195,6 +235,34 @@ impl App {
                 }
                 self.ci.detail = Some(detail);
                 self.ci.error = None;
+                if let Some(requested) = self.ci.view.as_ref().and_then(|v| v.requested_job) {
+                    if let Some(index) = self
+                        .ci
+                        .detail
+                        .as_ref()
+                        .unwrap()
+                        .jobs
+                        .iter()
+                        .position(|j| j.key == requested)
+                    {
+                        let len = self.ci.detail.as_ref().unwrap().jobs.len() + 1;
+                        self.ci.select_job(Some(requested));
+                        self.ci
+                            .view
+                            .as_mut()
+                            .unwrap()
+                            .tree_scroll
+                            .reveal(index + 1, len);
+                    } else {
+                        self.ci.error = Some((
+                            Read::Detail(key),
+                            format!(
+                                "Requested job {} is absent from the loaded attempt jobs (possibly partial). Select Summary to cancel this target, or r to retry.",
+                                requested.id
+                            ),
+                        ));
+                    }
+                }
                 if let Some(CheckId::Check(id)) = self.ci.view.as_ref().and_then(|v| v.check) {
                     let job = self
                         .ci
@@ -209,6 +277,15 @@ impl App {
                 }
             }
             (Read::Log(key), Ok(Reply::Log(log))) => {
+                if let Some(view) = &mut self.ci.view {
+                    if view.selected_group.is_none() {
+                        view.selected_group = Some(crate::ci::GroupId::Output);
+                    }
+                    // A completed job opens at its folded groups, not the tail.
+                    if !view.groups_default_open && view.groups.is_empty() {
+                        view.follow = false;
+                    }
+                }
                 self.ci.log = Some((key, log));
                 self.ci.error = None;
             }
@@ -219,10 +296,11 @@ impl App {
     pub fn ci_next(&mut self) -> Option<Request> {
         let context = self.ci_context()?;
         if self.ci.context.as_ref() != Some(&context) {
-            let expanded = self.ci.expanded
-                && self.ci.context.as_ref().is_some_and(|old| {
-                    old.pr == context.pr && old.head == context.head && old.base == context.base
-                });
+            let expanded =
+                self.ci.expanded
+                    && self.ci.context.as_ref().is_some_and(|old| {
+                        old.origin == context.origin && old.head == context.head
+                    });
             self.ci = Default::default();
             self.ci.expanded = expanded;
             self.ci.context = Some(context.clone());
@@ -236,7 +314,7 @@ impl App {
             if self.ci.pending.is_some() {
                 return None;
             }
-            let summary = self.pr.as_ref()?.ci.as_ref();
+            let summary = self.ci_summary();
             let partial = summary.is_some_and(|s| !s.warnings.is_empty());
             let delay = if self.ci.error.is_some() || partial {
                 30
@@ -309,6 +387,10 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
+                if self.ci_standalone.is_some() {
+                    self.quit = true;
+                    return Ok(());
+                }
                 self.ci.view = None;
                 self.ci.next = None;
                 self.ci.pending = None;
@@ -330,11 +412,7 @@ impl App {
                 );
             }
             KeyCode::Char('[' | ']') => {
-                let runs = self
-                    .pr
-                    .as_ref()
-                    .and_then(|p| p.ci.as_ref())
-                    .map(|s| &s.runs);
+                let runs = self.ci_summary().map(|s| &s.runs);
                 if let Some(runs) = runs.filter(|r| !r.is_empty()) {
                     let current = self.ci.view.as_ref().and_then(|v| v.run).map(|k| k.id);
                     let i = runs
@@ -356,9 +434,7 @@ impl App {
             KeyCode::Char('{' | '}') => {
                 if let Some(mut run) = self.ci.view.as_ref().and_then(|v| v.run) {
                     let latest = self
-                        .pr
-                        .as_ref()
-                        .and_then(|p| p.ci.as_ref())
+                        .ci_summary()
                         .and_then(|s| s.runs.iter().find(|r| r.key.id == run.id))
                         .map_or(run.attempt, |r| r.key.attempt);
                     run.attempt = run
@@ -394,17 +470,69 @@ impl App {
                     self.ci.scroll(if down { 1 } else { -1 });
                 }
             }
-            KeyCode::Enter => {
+            KeyCode::Char('n' | 'N') => {
+                if let Some(view) = &mut self.ci.view {
+                    let i = view
+                        .selected_group
+                        .and_then(|id| view.group_rows.iter().position(|(g, _)| *g == id));
+                    let next = i.map_or(0, |i| {
+                        i.saturating_add_signed(if key.code == KeyCode::Char('N') {
+                            -1
+                        } else {
+                            1
+                        })
+                    });
+                    if let Some(&(id, row)) = view
+                        .group_rows
+                        .get(next.min(view.group_rows.len().saturating_sub(1)))
+                    {
+                        view.selected_group = Some(id);
+                        view.tree_focus = false;
+                        view.follow = false;
+                        view.scroll.reveal(row, view.len);
+                    }
+                }
+            }
+            KeyCode::Char('z' | 'Z') => {
+                if let (Some(view), Some((_, log))) = (&mut self.ci.view, &self.ci.log) {
+                    let open = key.code == KeyCode::Char('Z');
+                    view.groups = log
+                        .groups
+                        .iter()
+                        .map(|g| (g.id, open))
+                        .chain(std::iter::once((crate::ci::GroupId::Output, open)))
+                        .collect();
+                    view.follow = false;
+                    view.scroll.top = 0;
+                    view.selected_group = Some(crate::ci::GroupId::Output);
+                    self.ci.revision += 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if self
+                    .ci
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.tree_focus && v.job.is_none())
+                {
+                    self.ci.select_job(None);
+                }
+                let group = self
+                    .ci
+                    .view
+                    .as_ref()
+                    .filter(|v| !v.tree_focus)
+                    .and_then(|v| v.selected_group);
+                if let Some(group) = group {
+                    self.ci.toggle_group(group);
+                }
                 if let Some(view) = &mut self.ci.view {
                     view.tree_focus = false;
                 }
             }
             KeyCode::Home | KeyCode::Char('g') => self.ci.scroll(-isize::MAX),
             KeyCode::End | KeyCode::Char('G') => {
-                if let Some(view) = &mut self.ci.view {
-                    view.follow = true;
-                    view.scroll.scroll(isize::MAX, view.len);
-                }
+                self.ci.follow_tail();
             }
             KeyCode::PageUp | KeyCode::PageDown => {
                 let page = self.ci.view.as_ref().map_or(1, |v| v.scroll.height) as isize;

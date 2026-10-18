@@ -9,11 +9,20 @@ pub struct Repo {
     name: String,
 }
 
-/// A CLI target is either a repository or a canonical GitHub PR URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionsTarget {
+    pub run: u64,
+    pub job: Option<u64>,
+    pub attempt: Option<u64>,
+    /// URL navigation context only; never a substitute for the run's head.
+    pub pr_hint: Option<u64>,
+}
+/// Repository, canonical PR URL, or standalone read-only Actions URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub repo: Repo,
     pub pr: Option<u64>,
+    pub actions: Option<ActionsTarget>,
 }
 impl FromStr for Target {
     type Err = anyhow::Error;
@@ -22,6 +31,7 @@ impl FromStr for Target {
             return Ok(Self {
                 repo: input.parse()?,
                 pr: None,
+                actions: None,
             });
         }
         let url = url::Url::parse(input)?;
@@ -31,9 +41,49 @@ impl FromStr for Target {
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.port().is_none(),
-            "expected https://github.com/OWNER/REPO/pull/NUMBER"
+            "expected a canonical https://github.com PR or Actions URL"
         );
         let parts: Vec<_> = url.path_segments().into_iter().flatten().collect();
+        fn positive(value: &str) -> anyhow::Result<u64> {
+            ensure!(
+                !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+                "expected a positive numeric identity"
+            );
+            let value: u64 = value.parse()?;
+            ensure!(value > 0, "identity must be positive");
+            Ok(value)
+        }
+        if parts.get(2) == Some(&"actions") {
+            ensure!(
+                parts.get(3) == Some(&"runs") && matches!(parts.len(), 5 | 7),
+                "expected an Actions run or job URL"
+            );
+            let mut actions = ActionsTarget {
+                run: positive(parts[4])?,
+                job: None,
+                attempt: None,
+                pr_hint: None,
+            };
+            if parts.len() == 7 {
+                match parts[5] {
+                    "job" => actions.job = Some(positive(parts[6])?),
+                    "attempts" => actions.attempt = Some(positive(parts[6])?),
+                    _ => anyhow::bail!("expected an Actions job or attempt"),
+                }
+            }
+            for (key, value) in url.query_pairs() {
+                ensure!(
+                    key == "pr" && actions.pr_hint.is_none(),
+                    "unsupported or duplicate Actions URL query"
+                );
+                actions.pr_hint = Some(positive(&value)?);
+            }
+            return Ok(Self {
+                repo: format!("{}/{}", parts[0], parts[1]).parse()?,
+                pr: None,
+                actions: Some(actions),
+            });
+        }
         ensure!(
             parts.len() >= 4
                 && parts[2] == "pull"
@@ -46,6 +96,7 @@ impl FromStr for Target {
         Ok(Self {
             repo: format!("{}/{}", parts[0], parts[1]).parse()?,
             pr: Some(number),
+            actions: None,
         })
     }
 }

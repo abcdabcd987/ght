@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn actions_urls_are_standalone_and_reject_pr_mutation_options_before_bootstrap() {
+    for url in [
+        "https://github.com/abcdabcd987/ght/actions/runs/39088594125/job/117560274889",
+        "https://github.com/flashinfer-ai/flashinfer/actions/runs/39074281984?pr=6706",
+        "https://github.com/owner/repo/actions/runs/1/attempts/2",
+    ] {
+        let args = Args::try_parse_from(["ght", url, "--check"]).unwrap();
+        assert_eq!(resolve_target(&args).unwrap().1, None);
+        assert!(args.repository.as_ref().unwrap().actions.is_some());
+        assert!(validate_url_transport(&args, "github.com").is_ok());
+        assert!(validate_url_transport(&args, "git-agent-proxy.perplexity.ai").is_ok());
+        assert!(validate_url_transport(&args, "github.enterprise.test").is_err());
+        for flag in [
+            "--archive-draft",
+            "--archive-conversation",
+            "--demo",
+            "--check-local",
+        ] {
+            let parsed = Args::try_parse_from(["ght", url, flag]);
+            assert!(parsed.is_err() || resolve_target(&parsed.unwrap()).is_err());
+        }
+        let args = Args::try_parse_from(["ght", url, "--pr", "1"]).unwrap();
+        assert!(resolve_target(&args).is_err());
+    }
+    for url in [
+        "http://github.com/a/b/actions/runs/1",
+        "https://evil.test/a/b/actions/runs/1",
+        "https://me@github.com/a/b/actions/runs/1",
+        "https://github.com:444/a/b/actions/runs/1",
+        "https://github.com/a/b/actions/runs/0",
+        "https://github.com/a/b/actions/runs/1/job/0",
+        "https://github.com/a/b/actions/runs/1/jobs/2",
+        "https://github.com/a/b/actions/runs/1?pr=0",
+        "https://github.com/a/b/actions/runs/1?pr=2&pr=3",
+        "https://github.com/a/b/actions/runs/18446744073709551616",
+    ] {
+        assert!(Args::try_parse_from(["ght", url]).is_err(), "{url}");
+    }
+}
+
+#[test]
 fn url_cli_and_explicit_number_share_one_target() {
     let args =
         Args::try_parse_from(["ght", "https://github.com/ppl-ai/air/pull/15442/changes"]).unwrap();

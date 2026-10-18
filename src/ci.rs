@@ -1,6 +1,7 @@
 //! Read-only CI values. Remote identities never become source/review anchors.
 use crate::domain::safe_text;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -231,10 +232,27 @@ pub struct Detail {
 pub const LOG_BYTES: usize = 4 * 1024 * 1024;
 pub const LOG_LINES: usize = 30_000;
 pub const LOG_LINE_CHARS: usize = 8_192;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupId {
+    Output,
+    Line(usize),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogGroup {
+    pub id: GroupId,
+    pub start: usize,
+    pub end: usize,
+    pub title: String,
+    pub depth: usize,
+    pub complete: bool,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Log {
     pub lines: Vec<String>,
     pub truncated: bool,
+    pub elapsed: Vec<Option<i64>>,
+    pub groups: Vec<LogGroup>,
+    pub group_ends: BTreeSet<usize>,
 }
 impl Log {
     pub fn parse(bytes: &[u8]) -> Self {
@@ -268,8 +286,87 @@ impl Log {
             }
             lines.push(line);
         }
-        Self { lines, truncated }
+        let mut elapsed = Vec::new();
+        let mut origin = None;
+        let mut groups: Vec<LogGroup> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut group_ends = BTreeSet::new();
+        let len = lines.len();
+        for (i, line) in lines.iter_mut().enumerate() {
+            if i == 0
+                && let Some(rest) = line.strip_prefix('\u{feff}')
+            {
+                *line = rest.to_string();
+            }
+            let timestamp = line.split_once(' ').and_then(|(token, rest)| {
+                chrono::DateTime::parse_from_rfc3339(token)
+                    .ok()
+                    .map(|time| (time, rest.to_string()))
+            });
+            elapsed.push(timestamp.and_then(|(time, rest)| {
+                let first = *origin.get_or_insert(time);
+                let micros = time.signed_duration_since(first).num_microseconds()?;
+                *line = rest;
+                Some(micros)
+            }));
+            if let Some(title) = line
+                .strip_prefix("##[group]")
+                .or_else(|| line.strip_prefix("::group::"))
+            {
+                let index = groups.len();
+                groups.push(LogGroup {
+                    id: GroupId::Line(i),
+                    start: i,
+                    end: len,
+                    title: title.to_string(),
+                    depth: stack.len(),
+                    complete: false,
+                });
+                stack.push(index);
+            } else if matches!(line.as_str(), "##[endgroup]" | "::endgroup::")
+                && let Some(index) = stack.pop()
+            {
+                groups[index].end = i + 1;
+                groups[index].complete = true;
+                group_ends.insert(i);
+            }
+        }
+        Self {
+            lines,
+            truncated,
+            elapsed,
+            groups,
+            group_ends,
+        }
     }
+    /// Raw line identities survive folds. Only matched end markers disappear.
+    pub fn visible(&self, overrides: &BTreeMap<GroupId, bool>, default_open: bool) -> Vec<usize> {
+        let starts: BTreeMap<_, _> = self.groups.iter().map(|g| (g.start, g)).collect();
+        let mut rows = Vec::new();
+        let mut i = 0;
+        while i < self.lines.len() {
+            if !self.group_ends.contains(&i) {
+                rows.push(i);
+            }
+            if let Some(group) = starts.get(&i)
+                && !overrides.get(&group.id).copied().unwrap_or(default_open)
+            {
+                i = group.end;
+            } else {
+                i += 1;
+            }
+        }
+        rows
+    }
+}
+pub fn elapsed_label(microseconds: i64) -> String {
+    let value = microseconds.unsigned_abs();
+    format!(
+        "[{}{}.{:06}]",
+        if microseconds < 0 { "-" } else { "" },
+        value / 1_000_000,
+        value % 1_000_000
+    )
 }
 /// One-line metadata is bounded independently of logs and Markdown output.
 pub fn text(value: &str) -> String {
@@ -277,10 +374,14 @@ pub fn text(value: &str) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    PullRequest { number: u64, base: String },
+    Actions { run: u64 },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
-    pub pr: u64,
+    pub origin: Origin,
     pub head: String,
-    pub base: String,
     pub generation: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +406,7 @@ pub struct View {
     pub run: Option<RunKey>,
     pub check: Option<CheckId>,
     pub job: Option<JobKey>,
+    pub requested_job: Option<JobKey>,
     pub tree_focus: bool,
     pub tree_scroll: crate::viewport::Scroll,
     pub scroll: crate::viewport::Scroll,
@@ -312,6 +414,14 @@ pub struct View {
     pub horizontal_limit: usize,
     pub follow: bool,
     pub len: usize,
+    pub groups: BTreeMap<GroupId, bool>,
+    pub selected_group: Option<GroupId>,
+    pub group_rows: Vec<(GroupId, usize)>,
+    pub groups_default_open: bool,
+}
+pub struct Standalone {
+    pub run: Run,
+    pub summary: Summary,
 }
 pub struct State {
     pub revision: u64,
@@ -364,6 +474,12 @@ impl State {
         self.next = Some(Read::Detail(run));
     }
     pub fn select_job(&mut self, job: Option<JobKey>) {
+        if let Some(view) = &mut self.view
+            && view.requested_job.take().is_some()
+        {
+            self.revision += 1;
+            self.error = None;
+        }
         if self.view.as_ref().is_some_and(|v| v.job == job) {
             return;
         }
@@ -373,6 +489,14 @@ impl State {
         view.scroll = Default::default();
         view.horizontal = 0;
         view.follow = true;
+        view.groups.clear();
+        view.selected_group = None;
+        view.group_rows.clear();
+        view.groups_default_open = self.detail.as_ref().is_some_and(|d| {
+            d.jobs
+                .iter()
+                .any(|j| Some(j.key) == job && j.status.active())
+        });
         self.log = None;
         self.error = None;
         self.pending = None;
@@ -397,6 +521,41 @@ impl State {
         if let Some(view) = &mut self.view {
             view.follow = false;
             view.scroll.scroll(amount, view.len);
+        }
+    }
+    pub fn toggle_group(&mut self, group: GroupId) {
+        let Some(view) = &mut self.view else { return };
+        let Some((_, row)) = view.group_rows.iter().find(|(id, _)| *id == group) else {
+            return;
+        };
+        let row = *row;
+        let open = view
+            .groups
+            .get(&group)
+            .copied()
+            .unwrap_or(view.groups_default_open);
+        view.groups.insert(group, !open);
+        view.selected_group = Some(group);
+        view.follow = false;
+        view.scroll.reveal(row, view.len);
+        self.revision += 1;
+    }
+    pub fn follow_tail(&mut self) {
+        if let Some(view) = &mut self.view {
+            view.follow = true;
+            view.scroll.scroll(isize::MAX, view.len);
+            view.groups.insert(GroupId::Output, true);
+            if let Some((_, log)) = &self.log {
+                let last = (0..log.lines.len())
+                    .rev()
+                    .find(|i| !log.group_ends.contains(i));
+                for group in &log.groups {
+                    if last.is_some_and(|last| group.start <= last && last < group.end) {
+                        view.groups.insert(group.id, true);
+                    }
+                }
+            }
+            self.revision += 1;
         }
     }
 }

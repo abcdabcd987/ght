@@ -24,6 +24,11 @@ ght OWNER/REPO --pr 123
 ght https://github.com/OWNER/REPO/pull/123/changes
 # Suffixes, query parameters, and fragments after the number are ignored.
 
+# Standalone Actions viewer; no PR association or draft is needed.
+ght https://github.com/OWNER/REPO/actions/runs/123456
+ght https://github.com/OWNER/REPO/actions/runs/123456/job/789012
+# Optional /attempts/N pins an older run attempt; ?pr=N is only a hint.
+
 ght --list-themes
 ght --demo --theme catppuccin-mocha --layout split
 ```
@@ -139,6 +144,8 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `Tab`, `j` / `k`, `Enter` in CI | Switch jobs/content focus; select Summary/job; focus content |
 | `r` / `Ctrl+r` in CI | Refresh CI metadata without refreshing the PR or touching drafts |
 | `End` in CI | Follow log tail; Up/Home/PageUp/wheel pauses, resize does not resume |
+| `n` / `N`, `Space` / `Enter` in CI logs | Select next/previous visible group; toggle its fold (or click the header) |
+| `z` / `Z` in CI logs | Collapse / expand all groups, including Job output |
 | `J` / `K` | Next / previous file; align its header at the top and reveal its tree entry |
 | `F` | Fold/unfold selected file's diff, independently of sidebar folder folding |
 | `V` | Toggle selected file's local reviewed marker; atomic save before changing progress |
@@ -261,8 +268,28 @@ current-head summary refreshes every fifteen seconds while open or active, with
 thirty-second backoff for errors/partial reads. `r` retries. Completed-job logs
 are downloaded once per selection, sanitized and cached in memory. This is
 **live status polling plus log snapshots**, not guaranteed live console streaming.
-`End` follows the loaded tail; scrolling away pauses. Logs retain line numbers
-and horizontal scrolling. No workflow is rerun, cancelled or executed.
+`End` follows the loaded tail and opens the groups containing it; scrolling away
+pauses. Completed logs start folded under **Job output**, with nested explicit
+GitHub groups inside. Active-job presentation defaults open; this does not change
+log availability. `n`/`N` selects visible groups, `Space`/`Enter` or a header click
+toggles one, and `z`/`Z` collapses/expands all. Manual folding pauses follow;
+explicit choices survive status polling, theme changes and resizing. These are
+log groups, not inferred step boundaries.
+
+Timestamp badges have a distinct background and show `[seconds.microseconds]`
+relative to the first valid timestamp in the entire retained log, before folding.
+Seven-digit fractional timestamps are converted using integer microsecond
+truncation; clock regressions stay signed. Malformed/untimestamped text remains
+literal. Original log line numbers and horizontal scrolling are retained.
+No workflow is rerun, cancelled or executed.
+
+An Actions run/job URL opens the same CI reader independently of a PR, including
+push runs with no PR association. Job URLs pin the job's own attempt; run URLs
+start at the latest attempt, or accept `/attempts/N`. A `?pr=N` hint never loads a
+PR or authorizes review actions. `Esc`/`q` exits standalone CI. `--check` performs
+read-only run/job/log diagnostics without opening the terminal. PR/archive/demo
+and `--check-local` flags are rejected with Actions URLs. Missing/denied logs and
+requested jobs absent from the bounded list remain explicit errors.
 
 Summary uses run/job/step metadata and separately labeled check output.
 GitHub-uploaded `GITHUB_STEP_SUMMARY`, artifacts and parsed test reports are not

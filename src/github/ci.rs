@@ -50,6 +50,54 @@ fn run(value: &Value, head: &str) -> Result<Run> {
     })
 }
 impl<T: Api> GitHub<T> {
+    /// Resolve a standalone URL without loading a PR or trusting its query hint.
+    pub fn ci_entry(&self, target: crate::domain::ActionsTarget) -> Result<(Run, Option<JobKey>)> {
+        let value = self.api(
+            &self.endpoint(&format!("actions/runs/{}", target.run)),
+            None,
+        )?;
+        ensure!(
+            id(&value, "id")? == target.run,
+            "CI run URL identity mismatch"
+        );
+        let head = value["head_sha"].as_str().context("CI run missing head")?;
+        ensure!(
+            head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid CI run head"
+        );
+        let latest = run(&value, head)?;
+        let mut key = latest.key;
+        if let Some(attempt) = target.attempt {
+            ensure!(attempt <= latest.key.attempt, "CI attempt does not exist");
+            key.attempt = attempt;
+        }
+        if let Some(job_id) = target.job {
+            let job = self.api(&self.endpoint(&format!("actions/jobs/{job_id}")), None)?;
+            ensure!(
+                id(&job, "id")? == job_id
+                    && id(&job, "run_id")? == target.run
+                    && job["head_sha"].as_str() == Some(head),
+                "CI job URL belongs to a different run/head"
+            );
+            key.attempt = id(&job, "run_attempt")?;
+            ensure!(
+                key.attempt <= latest.key.attempt,
+                "CI job attempt exceeds latest run"
+            );
+        }
+        let frozen = run(
+            &self.api(
+                &self.endpoint(&format!("actions/runs/{}/attempts/{}", key.id, key.attempt)),
+                None,
+            )?,
+            head,
+        )?;
+        ensure!(
+            frozen.key == key && frozen.suite == latest.suite,
+            "CI URL attempt identity changed"
+        );
+        Ok((frozen, target.job.map(|id| JobKey { run: key, id })))
+    }
     /// Preserve useful independent feeds on failure, never empty-success.
     pub fn ci_summary(&self, head: &str) -> Summary {
         let mut result = Summary {

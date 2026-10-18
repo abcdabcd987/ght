@@ -65,6 +65,8 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         wait_for(master, b"Summary")
         drain(master, 0.2)
         os.write(master, b"j")
+        wait_for(master, b"Job output")
+        os.write(master, b"ZG")
         wait_for(master, b"exact_expiration_boundary")
         os.write(master, b"\x1b[H")  # Home pauses and reveals job/steps.
         wait_for(master, b"PAUSED")

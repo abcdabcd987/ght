@@ -6,6 +6,9 @@ use crate::{
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 
+#[path = "ci_log_navigation.rs"]
+mod navigation;
+
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 fn run_value(id: u64, workflow: u64, conclusion: &str) -> Value {
     json!({"id":id,"workflow_id":workflow,"run_attempt":2,"run_number":id,"head_sha":HEAD,
@@ -705,6 +708,7 @@ fn ci_log_follow_pause_is_visible_at_minimum_width_and_resizing_does_not_resume(
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
     settle(&mut app);
+    press(&mut app, KeyCode::End);
     let (text, geometry) = frame(&mut app, 55, 12);
     assert!(text.contains("FOLLOW"));
     assert!(text.contains("saved locally"));

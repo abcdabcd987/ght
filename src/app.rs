@@ -67,6 +67,7 @@ pub struct ReviewDialog {
 
 pub struct App {
     pub ci: crate::ci::State,
+    pub ci_standalone: Option<crate::ci::Standalone>,
     pub(crate) ci_cache: crate::ui::ci::Cache,
     pub conversation: conversation::State,
     pub folded: std::collections::BTreeSet<String>,
@@ -150,6 +151,7 @@ impl App {
         };
         Self {
             ci: Default::default(),
+            ci_standalone: None,
             ci_cache: Default::default(),
             conversation: Default::default(),
             folded: Default::default(),

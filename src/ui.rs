@@ -224,18 +224,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     } else {
         ""
     };
-    let safety = if conversation_safety.is_empty() {
+    let safety = if app.ci_standalone.is_some() && !app.unsaved && conversation_safety.is_empty() {
+        "read-only Actions".into()
+    } else if conversation_safety.is_empty() {
         safety
     } else {
         format!("{conversation_safety} · {safety}")
     };
     let controls = if app.ci.view.is_some() {
         if app.ci.view.as_ref().is_some_and(|v| v.job.is_none()) {
-            "`Esc` PR · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
-        } else if app.ci.view.as_ref().is_some_and(|v| v.follow) {
-            "FOLLOW · `Esc` PR · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
+            if app.ci_standalone.is_some() {
+                "`Esc` quit · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
+            } else {
+                "`Esc` PR · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
+            }
         } else {
-            "PAUSED · `End` follow · `Esc` PR · `Tab` focus · `[]` runs · `{}` attempts"
+            "`n/N` groups · `Space` fold · `z/Z` all · `End` follow · `Esc` back"
         }
     } else if app.conversation.active() {
         if app.conversation.unsaved {
@@ -1182,7 +1186,31 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
             Rect::new(x + 2, area.y, area.width.saturating_sub(x + 2), 1),
         );
     }
-    if let Some(pr) = &app.pr
+    if let Some(entry) = &app.ci_standalone {
+        let selected = app.ci.view.as_ref().and_then(|v| v.run);
+        let run = app
+            .ci
+            .detail
+            .as_ref()
+            .filter(|d| Some(d.run.key) == selected)
+            .map(|d| &d.run)
+            .or_else(|| entry.summary.runs.iter().find(|r| Some(r.key) == selected));
+        let title = run
+            .map(|r| r.title.as_str())
+            .unwrap_or("Loading selected run…");
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(format!(" {} · Actions · read-only", app.repo)),
+                Line::raw(format!(
+                    " {} · commit {} · no PR draft loaded",
+                    title,
+                    entry.run.head.chars().take(12).collect::<String>()
+                )),
+            ])
+            .style(muted),
+            Rect::new(area.x, area.y + 1, area.width, 2),
+        );
+    } else if let Some(pr) = &app.pr
         && app.page == Page::Review
     {
         let context = &pr.context;

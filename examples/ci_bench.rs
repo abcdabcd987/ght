@@ -26,19 +26,25 @@ fn main() -> anyhow::Result<()> {
     let job = app.ci.detail.as_ref().unwrap().jobs[0].key;
     app.ci.select_job(Some(job));
     let request = app.ci_next().unwrap();
-    let log = Log::parse(
+    let grouped = std::env::args().any(|a| a == "--grouped");
+    let input = if grouped {
+        "2026-10-17T18:20:00Z ##[group]Repeated title\n2026-10-17T18:20:01Z Unicode 世界\n2026-10-17T18:20:02Z ##[endgroup]\n".repeat(10_000)
+    } else {
         "2026-10-17T18:20:00Z  Unicode 世界 · bounded fixture job output, not live CI.\n"
             .repeat(30_000)
-            .as_bytes(),
-    );
+    };
+    let log = Log::parse(input.as_bytes());
+    let groups = log.groups.iter().map(|g| (g.id, true)).collect();
     app.ci_receive(request, Ok(Reply::Log(log)));
+    app.ci.view.as_mut().unwrap().groups = groups;
+    app.ci.follow_tail();
     let mut terminal = Terminal::new(TestBackend::new(120, 36))?;
     let first = Instant::now();
     terminal.draw(|f| {
         ui::draw(f, &mut app);
     })?;
     println!(
-        "30,000-line synthetic CI log, first 120x36 projection+draw: {:.2}ms",
+        "30,000-line synthetic CI log (grouped={grouped}), first 120x36 projection+draw: {:.2}ms",
         first.elapsed().as_secs_f64() * 1000.
     );
     let mut samples = Vec::new();

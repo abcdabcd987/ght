@@ -8,6 +8,8 @@ pub(crate) struct Cache {
     theme: usize,
     rows: Vec<Line<'static>>,
     width: usize,
+    job: Option<crate::ci::JobKey>,
+    log_rows: Vec<(crate::ci::GroupId, usize)>,
 }
 
 pub(super) fn status_color(status: Status, theme: &Theme, background: [u8; 3]) -> Color {
@@ -49,7 +51,12 @@ fn status_line(status: Status, text: impl Into<String>, theme: &Theme) -> Line<'
 fn timestamp(value: &str) -> String {
     crate::activity::format_date(value.parse().ok())
 }
-fn lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
+fn lines(
+    app: &App,
+    theme: &Theme,
+    group_rows: &mut Vec<(crate::ci::GroupId, usize)>,
+    log_rows: &mut Vec<(crate::ci::GroupId, usize)>,
+) -> Vec<Line<'static>> {
     let state = &app.ci;
     let view = state.view.as_ref().unwrap();
     let mut lines = Vec::new();
@@ -107,14 +114,70 @@ fn lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             if log.lines.is_empty() {
                 lines.push(Line::raw("(Empty log)"));
             }
-            for (i, line) in log.lines.iter().enumerate() {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{:>6}  ", i + 1),
-                        Style::default().fg(rgb(theme.muted)),
-                    ),
-                    Span::raw(line.clone()),
-                ]));
+            let output_open = view
+                .groups
+                .get(&crate::ci::GroupId::Output)
+                .copied()
+                .unwrap_or(view.groups_default_open);
+            group_rows.push((crate::ci::GroupId::Output, lines.len()));
+            log_rows.push((crate::ci::GroupId::Output, lines.len()));
+            lines.push(Line::styled(
+                format!(
+                    "{} Job output · {} lines · n/N groups · Space fold · z/Z all",
+                    if output_open { "▾" } else { "▸" },
+                    log.lines.len()
+                ),
+                Style::default()
+                    .fg(rgb(theme.fg))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            let groups: std::collections::BTreeMap<_, _> =
+                log.groups.iter().map(|g| (g.start, g)).collect();
+            for i in if output_open {
+                log.visible(&view.groups, view.groups_default_open)
+            } else {
+                Vec::new()
+            } {
+                log_rows.push((crate::ci::GroupId::Line(i), lines.len()));
+                let mut spans = vec![Span::styled(
+                    format!("{:>6}  ", i + 1),
+                    Style::default().fg(rgb(theme.muted)),
+                )];
+                if let Some(Some(elapsed)) = log.elapsed.get(i) {
+                    spans.push(Span::styled(
+                        crate::ci::elapsed_label(*elapsed),
+                        Style::default()
+                            .fg(rgb(theme.fg))
+                            .bg(rgb(theme.active_panel())),
+                    ));
+                    spans.push(Span::raw(" "));
+                }
+                if let Some(group) = groups.get(&i) {
+                    group_rows.push((group.id, lines.len()));
+                    let open = view
+                        .groups
+                        .get(&group.id)
+                        .copied()
+                        .unwrap_or(view.groups_default_open);
+                    spans.push(Span::styled(
+                        format!(
+                            "{}{} {} · {} lines{}",
+                            "  ".repeat(group.depth.min(20)),
+                            if open { "▾" } else { "▸" },
+                            group.title,
+                            group
+                                .end
+                                .saturating_sub(i + 1 + usize::from(group.complete)),
+                            if group.complete { "" } else { " · incomplete" }
+                        ),
+                        Style::default()
+                            .fg(rgb(theme.fg))
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::raw(log.lines[i].clone()));
+                }
+                lines.push(Line::from(spans));
             }
         } else if job.status.active() {
             lines.push(Line::raw(
@@ -178,7 +241,7 @@ fn lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         lines.push(Line::raw(
             "Summary uses API metadata; GitHub-uploaded step summaries are not exposed.",
         ));
-        if let Some(summary) = app.pr.as_ref().and_then(|p| p.ci.as_ref()) {
+        if let Some(summary) = app.ci_summary() {
             for warning in &summary.warnings {
                 lines.push(Line::raw(format!("CURRENT HEAD NOTICE: {warning}")));
             }
@@ -195,15 +258,10 @@ fn lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
                 lines.extend(check.output.lines().map(|s| Line::raw(s.to_string())));
             }
         }
-    } else if let Some(check) = view.check.and_then(|id| {
-        app.pr
-            .as_ref()?
-            .ci
-            .as_ref()?
-            .checks
-            .iter()
-            .find(|c| c.id == id)
-    }) {
+    } else if let Some(check) = view
+        .check
+        .and_then(|id| app.ci_summary()?.checks.iter().find(|c| c.id == id))
+    {
         lines.push(status_line(check.status, check.name.clone(), theme));
         lines.push(Line::raw(
             "External check · no verified Actions run/job mapping",
@@ -213,7 +271,7 @@ fn lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         lines.extend(check.output.lines().map(|s| Line::raw(s.to_string())));
     } else {
         lines.push(Line::raw("CI Summary · current loaded head"));
-        if let Some(summary) = app.pr.as_ref().and_then(|p| p.ci.as_ref()) {
+        if let Some(summary) = app.ci_summary() {
             lines.push(Line::raw(summary.label()));
             for check in &summary.checks {
                 lines.push(status_line(check.status, check.name.clone(), theme));
@@ -255,11 +313,7 @@ pub(super) fn draw(
         .detail
         .as_ref()
         .is_some_and(|d| !d.warnings.is_empty())
-        || app
-            .pr
-            .as_ref()
-            .and_then(|p| p.ci.as_ref())
-            .is_some_and(|s| !s.warnings.is_empty())
+        || app.ci_summary().is_some_and(|s| !s.warnings.is_empty())
     {
         format!(" PARTIAL · {title}")
     } else {
@@ -353,14 +407,38 @@ pub(super) fn draw(
         || app.ci_cache.theme != app.theme_index
         || app.ci_cache.rows.is_empty()
     {
-        let rows = lines(app, theme);
+        let view = app.ci.view.as_ref().unwrap();
+        let landmark = if !view.follow
+            && app.ci_cache.context == app.ci.context
+            && app.ci_cache.job == view.job
+        {
+            app.ci_cache
+                .log_rows
+                .binary_search_by_key(&view.scroll.top, |(_, row)| *row)
+                .ok()
+                .map(|i| app.ci_cache.log_rows[i].0)
+        } else {
+            None
+        };
+        let mut groups = Vec::new();
+        let mut log_rows = Vec::new();
+        let rows = lines(app, theme, &mut groups, &mut log_rows);
         let width = rows.iter().map(Line::width).max().unwrap_or(0);
+        let view = app.ci.view.as_mut().unwrap();
+        if let Some(id) = landmark
+            && let Some((_, row)) = log_rows.iter().find(|(key, _)| *key == id)
+        {
+            view.scroll.top = *row;
+        }
+        view.group_rows = groups;
         app.ci_cache = Cache {
             context: app.ci.context.clone(),
             revision: app.ci.revision,
             theme: app.theme_index,
             rows,
             width,
+            job: view.job,
+            log_rows,
         };
     }
     let rows = &app.ci_cache.rows;
@@ -387,7 +465,21 @@ pub(super) fn draw(
                 view.horizontal,
                 content_area.width as usize,
                 Style::default().fg(rgb(theme.muted)),
-            )),
+            ))
+            .style(
+                Style::default().bg(rgb(
+                    if view
+                        .group_rows
+                        .binary_search_by_key(&(view.scroll.top + i), |(_, row)| *row)
+                        .ok()
+                        .is_some_and(|n| Some(view.group_rows[n].0) == view.selected_group)
+                    {
+                        theme.panel
+                    } else {
+                        theme.bg
+                    },
+                )),
+            ),
             Rect::new(
                 content_area.x,
                 content_area.y + i as u16,
@@ -436,7 +528,13 @@ pub(super) fn mouse(app: &mut App, geometry: Geometry, mouse: crossterm::event::
             MouseEventKind::ScrollUp => app.ci.scroll(-3),
             MouseEventKind::ScrollDown => app.ci.scroll(3),
             MouseEventKind::Down(MouseButton::Left) => {
-                app.ci.view.as_mut().unwrap().tree_focus = false
+                let view = app.ci.view.as_mut().unwrap();
+                view.tree_focus = false;
+                let row = view.scroll.top + (mouse.row - geometry.ci_content.y) as usize;
+                if let Some((group, _)) = view.group_rows.iter().find(|(_, y)| *y == row) {
+                    let group = *group;
+                    app.ci.toggle_group(group);
+                }
             }
             _ => {}
         }

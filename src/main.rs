@@ -36,7 +36,7 @@ use std::{
     about = "Read and review GitHub pull requests in your terminal"
 )]
 struct Args {
-    /// OWNER/REPO or https://github.com/OWNER/REPO/pull/NUMBER[/anything].
+    /// OWNER/REPO, a GitHub PR URL, or an Actions run/job URL.
     repository: Option<Target>,
     #[arg(long)]
     pr: Option<u64>,
@@ -131,6 +131,7 @@ fn main() -> Result<()> {
         theme::resolve(&theme::catalog(), id)?;
     }
     let (repo, pr_number) = resolve_target(&args)?;
+    let actions = args.repository.as_ref().and_then(|t| t.actions);
     let started = Instant::now();
     let mut timings = Vec::new();
     let host = if args.demo {
@@ -139,12 +140,17 @@ fn main() -> Result<()> {
         validated_host(std::env::var("GH_HOST").ok().as_deref())?
     };
     validate_url_transport(&args, &host)?;
+    let mut ci_seed = None;
     let (account, mut seed) = if args.demo {
         ("demo".into(), None)
     } else {
         let github = GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)));
         eprintln!("Reading GitHub on {host}…");
-        if let Some(number) =
+        if let Some(target) = actions {
+            let account = github.account()?;
+            ci_seed = Some(github.ci_entry(target)?);
+            (account, None)
+        } else if let Some(number) =
             pr_number.filter(|_| !args.archive_draft && !args.archive_conversation)
         {
             let (account, header) = github.bootstrap(number)?;
@@ -162,6 +168,37 @@ fn main() -> Result<()> {
             )
         }
     };
+    if args.check
+        && let Some((run, job)) = &ci_seed
+    {
+        let github = GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)));
+        let detail = github.ci_detail(run.key, &run.head)?;
+        println!(
+            "Read Actions {} run {} attempt {}: {} jobs",
+            repo,
+            run.key.id,
+            run.key.attempt,
+            detail.jobs.len()
+        );
+        if let Some(key) = job {
+            let selected = detail
+                .jobs
+                .iter()
+                .find(|j| j.key == *key)
+                .context("Requested job absent from bounded attempt jobs")?;
+            println!("Selected job {}: {} steps", key.id, selected.steps.len());
+            if selected.status.may_have_log() {
+                let log = github.ci_log(*key, &run.head)?;
+                println!(
+                    "Log: {} lines, {} groups, truncated={}",
+                    log.lines.len(),
+                    log.groups.len(),
+                    log.truncated
+                );
+            }
+        }
+        return Ok(());
+    }
     let root = match args.state_dir {
         Some(path) => path,
         None => directories::ProjectDirs::from("", "", "ght")
@@ -205,7 +242,7 @@ fn main() -> Result<()> {
     }
     let profile = store.root().to_path_buf();
     let mut app = App::new(repo.clone(), account, args.demo, store);
-    app.local.enabled = !args.demo && !args.no_local_git;
+    app.local.enabled = !args.demo && !args.no_local_git && actions.is_none();
     if let Some(id) = &args.theme {
         app.set_theme(id)?;
     }
@@ -216,10 +253,15 @@ fn main() -> Result<()> {
     if let Some(header) = &seed {
         app.receive(0, Ok(Response::Header(header.pr.clone())));
     }
-    let first = if args.demo {
-        Effect::Load(42)
+    if let Some((run, job)) = ci_seed {
+        app.open_ci_entry(run, job);
+    }
+    let first = if actions.is_some() {
+        None
+    } else if args.demo {
+        Some(Effect::Load(42))
     } else {
-        pr_number.map(Effect::Load).unwrap_or(Effect::List)
+        Some(pr_number.map(Effect::Load).unwrap_or(Effect::List))
     };
     if args.check {
         let result = if let Some(header) = seed.take() {
@@ -247,7 +289,12 @@ fn main() -> Result<()> {
             ));
             Response::Loaded(pr)
         } else {
-            perform(&app, &first, &host, Arc::new(AtomicBool::new(false)))?
+            perform(
+                &app,
+                first.as_ref().context("missing read target")?,
+                &host,
+                Arc::new(AtomicBool::new(false)),
+            )?
         };
         match result {
             Response::List(prs) => {
@@ -299,7 +346,7 @@ fn main() -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, rx) = mpsc::channel();
-    let mut pending = Some(first);
+    let mut pending = first;
     let mut job: Option<Job> = None;
     let mut ci_worker = ght::ci_worker::Worker::new(repo.clone(), host.clone());
     let mut local_worker = if app.local.enabled {
@@ -412,6 +459,17 @@ fn main() -> Result<()> {
 
 fn resolve_target(args: &Args) -> Result<(Repo, Option<u64>)> {
     ensure!(args.pr != Some(0), "PR number must be positive");
+    if let Some(target) = args.repository.as_ref().filter(|t| t.actions.is_some()) {
+        ensure!(
+            !args.demo
+                && args.pr.is_none()
+                && !args.archive_draft
+                && !args.archive_conversation
+                && !args.check_local,
+            "Actions URLs cannot be combined with --demo, --pr, archive or --check-local options"
+        );
+        return Ok((target.repo.clone(), None));
+    }
     if args.demo {
         return Ok(("example/demo".parse()?, Some(42)));
     }
@@ -435,9 +493,12 @@ fn validate_url_transport(args: &Args, host: &str) -> Result<()> {
     // Do not silently reinterpret a github.com URL as an Enterprise repository.
     ensure!(
         args.demo
-            || args.repository.as_ref().is_none_or(|t| t.pr.is_none())
+            || args
+                .repository
+                .as_ref()
+                .is_none_or(|t| t.pr.is_none() && t.actions.is_none())
             || matches!(host, "github.com" | "git-agent-proxy.perplexity.ai"),
-        "GitHub.com PR URLs cannot be redirected by this GH_HOST; unset GH_HOST (Enterprise URLs are unsupported)"
+        "GitHub.com URLs cannot be redirected by this GH_HOST; unset GH_HOST (Enterprise URLs are unsupported)"
     );
     Ok(())
 }
