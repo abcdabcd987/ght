@@ -27,7 +27,10 @@ pub fn sidebar_label(entry: &DiscussionEntry) -> String {
     )
 }
 pub fn date(entry: &DiscussionEntry) -> String {
-    let Some(date) = entry.posted_at else {
+    format_date(entry.posted_at)
+}
+pub fn format_date(date: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    let Some(date) = date else {
         return "Date unavailable".into();
     };
     if let (Ok(zone), Ok(instant)) = (

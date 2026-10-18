@@ -1,5 +1,7 @@
 //! An offline fixture exercising the same document and review path as GitHub.
 use crate::domain::*;
+mod ci;
+pub use ci::reply as ci_reply;
 pub fn pull_request() -> PullRequest {
     let patches = [
         (
@@ -31,6 +33,7 @@ pub fn pull_request() -> PullRequest {
         })
         .collect();
     PullRequest {
+        ci: None,
         context:PrContext {state:PrState::Open,base_branch:Some("main".into()),head_branch:Some("fix/cache-expiry".into()),changed_files:Some(2),additions:Some(13),deletions:Some(1)},
         summary:PrSummary { number:42,title:"Expire cached entries before returning them".into(),
             author:"octocat".into(),head_sha:"0123456789abcdef0123456789abcdef01234567".into(),

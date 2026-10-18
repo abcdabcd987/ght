@@ -1,5 +1,7 @@
 pub mod activity;
 pub mod app;
+pub mod ci;
+pub mod ci_worker;
 pub mod conversation;
 pub mod demo;
 pub mod document;

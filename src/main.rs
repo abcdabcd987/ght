@@ -301,6 +301,7 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut pending = Some(first);
     let mut job: Option<Job> = None;
+    let mut ci_worker = ght::ci_worker::Worker::new(repo.clone(), host.clone());
     let mut local_worker = if app.local.enabled {
         match ght::local_worker::Worker::new(profile, repo.clone(), host.clone()) {
             Ok(worker) => Some(worker),
@@ -372,6 +373,7 @@ fn main() -> Result<()> {
                 app.receive(generation, response);
             }
             app.poll_syntax();
+            ci_worker.drive(&mut app);
             if let Some(worker) = &mut local_worker {
                 drive_local(&mut app, worker);
             }
@@ -397,6 +399,7 @@ fn main() -> Result<()> {
         job.stop();
     }
     drop(local_worker);
+    drop(ci_worker);
     terminal.show_cursor()?;
     drop(_guard);
     if args.timings {

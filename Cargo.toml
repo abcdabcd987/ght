@@ -24,6 +24,7 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 unicode-segmentation = "1"
 unicode-width = "0.2"
 similar = { version = "3.2", features = ["unicode"] }
+strip-ansi-escapes = "0.2"
 pulldown-cmark = "0.13"
 html2text = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }

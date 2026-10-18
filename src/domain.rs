@@ -105,6 +105,8 @@ pub struct PrSummary {
 pub struct PullRequest {
     pub summary: PrSummary,
     #[serde(default)]
+    pub ci: Option<crate::ci::Summary>,
+    #[serde(default)]
     pub context: PrContext,
     pub base_sha: String,
     pub files: Vec<ChangedFile>,

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 use tui_textarea::TextArea;
+mod ci;
 pub mod conversation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub ci: crate::ci::State,
+    pub(crate) ci_cache: crate::ui::ci::Cache,
     pub conversation: conversation::State,
     pub folded: std::collections::BTreeSet<String>,
     pub progress: Option<crate::progress::Progress>,
@@ -146,6 +149,8 @@ impl App {
             }
         };
         Self {
+            ci: Default::default(),
+            ci_cache: Default::default(),
             conversation: Default::default(),
             folded: Default::default(),
             progress: None,
@@ -363,6 +368,9 @@ impl App {
                     pr.discussion = self.pr.as_ref().unwrap().discussion.clone();
                 } else {
                     self.reset_transient_activity();
+                }
+                if same_comparison {
+                    pr.ci = self.pr.as_ref().unwrap().ci.clone();
                 }
                 if self.pr.as_ref().is_none_or(|old| {
                     old.summary.number != pr.summary.number
@@ -742,6 +750,7 @@ impl App {
                             band,
                             Some(
                                 document::Band::File
+                                    | document::Band::Section(document::Section::Ci)
                                     | document::Band::Activity(ActivityKey::Remote(..))
                                     | document::Band::Thread(ActivityKey::Remote(..))
                             )
@@ -765,6 +774,7 @@ impl App {
                             band,
                             Some(
                                 document::Band::File
+                                    | document::Band::Section(document::Section::Ci)
                                     | document::Band::Activity(ActivityKey::Remote(..))
                                     | document::Band::Thread(ActivityKey::Remote(..))
                             )
@@ -1123,12 +1133,21 @@ impl App {
             .get(self.sidebar_cursor)
             .map(|e| e.target.clone());
         self.sidebar_entries = self.pr.as_ref().map_or_else(Vec::new, |pr| {
-            sidebar::entries(pr, self.prefs.tree, &self.collapsed)
+            sidebar::entries_with_ci(pr, self.prefs.tree, &self.collapsed, self.ci.expanded)
         });
         self.sidebar_cursor = self
             .sidebar_entries
             .iter()
             .position(|e| e.selectable() && Some(&e.target) == target.as_ref())
+            .or_else(|| {
+                matches!(target, Some(sidebar::Target::Ci(_)))
+                    .then(|| {
+                        self.sidebar_entries
+                            .iter()
+                            .position(|e| e.section() == Some(document::Section::Ci))
+                    })
+                    .flatten()
+            })
             .or_else(|| {
                 matches!(target, Some(sidebar::Target::Activity(_)))
                     .then(|| {
@@ -1166,6 +1185,13 @@ impl App {
             return false;
         }
         self.sidebar_cursor = index;
+        if matches!(self.sidebar_entries[index].target, sidebar::Target::Ci(_)) {
+            self.jump_section(document::Section::Ci);
+            self.sidebar_cursor = index;
+            sidebar::reveal(&self.sidebar_entries, index, &mut self.sidebar_view);
+            self.focus = Focus::Files;
+            return true;
+        }
         sidebar::reveal(
             &self.sidebar_entries,
             self.sidebar_cursor,
@@ -1200,6 +1226,26 @@ impl App {
         true
     }
     pub fn toggle_directory(&mut self) {
+        if let Some(target) = self
+            .sidebar_entries
+            .get(self.sidebar_cursor)
+            .map(|e| e.target.clone())
+        {
+            match target {
+                sidebar::Target::Section(document::Section::Ci) => {
+                    self.ci.expanded = !self.ci.expanded;
+                    self.rebuild_sidebar();
+                    return;
+                }
+                sidebar::Target::Ci(id) => {
+                    if let Err(e) = self.open_ci(Some(id)) {
+                        self.status = e.to_string();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(key) = self
             .sidebar_entries
             .get(self.sidebar_cursor)
@@ -1246,7 +1292,11 @@ impl App {
             .filter(|r| {
                 matches!(
                     r.band,
-                    Some(document::Band::Activity(_) | document::Band::Thread(_))
+                    Some(
+                        document::Band::Activity(_)
+                            | document::Band::Thread(_)
+                            | document::Band::Section(document::Section::Ci)
+                    )
                 )
             })
     }
@@ -1648,7 +1698,7 @@ impl App {
         Ok(())
     }
     pub fn paste(&mut self, text: &str) {
-        if self.input_suspended {
+        if self.input_suspended || self.ci.view.is_some() {
             return;
         }
         if self.conversation.active() {
@@ -1682,6 +1732,10 @@ impl App {
     }
     fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Effect>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.ci.view.is_some() {
+            self.ci_key(key)?;
+            return Ok(None);
+        }
         if self.conversation.active() {
             return self.conversation_key(key);
         }
@@ -1934,6 +1988,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('w') if self.page == Page::Review => self.open_ci(None)?,
             KeyCode::Char('i') => self.diagnostics = Some(0),
             KeyCode::Char('t') => {
                 self.theme_picker = Some(ThemePicker {
@@ -2198,6 +2253,9 @@ impl App {
     }
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/ci_reading.rs"]
+mod ci_tests;
 #[cfg(test)]
 #[path = "../tests/unit/conversation.rs"]
 mod conversation_tests;

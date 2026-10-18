@@ -22,6 +22,7 @@ pub struct Cell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Description,
+    Ci,
     Changes,
     Discussion,
 }
@@ -453,6 +454,9 @@ pub fn build_folded(
     for warning in &pr.warnings {
         prose(&mut rows, &format!("NOTICE: {warning}"), width);
     }
+    if let Some(ci) = &pr.ci {
+        rows.extend(ci_rows(ci, width, theme));
+    }
     // Put secondary discussion after changes: arriving comments cannot push the
     // diff away from the cursor, and the initial reading path stays short.
     rows.push(DocRow::divider(
@@ -730,6 +734,45 @@ pub fn build_folded(
         } else {
             prose(&mut rows, &entry.body, width);
         }
+    }
+    rows
+}
+
+pub fn ci_rows(ci: &crate::ci::Summary, width: usize, theme: &Theme) -> Vec<DocRow> {
+    let mut rows = vec![DocRow::divider(
+        ci.label(),
+        None,
+        Band::Section(Section::Ci),
+    )];
+    prose(
+        &mut rows,
+        "w opens CI Summary / jobs · failed checks are not failed test cases",
+        width,
+    );
+    for check in ci
+        .checks
+        .iter()
+        .filter(|c| c.status == crate::ci::Status::Failed)
+        .take(8)
+    {
+        rows.push(DocRow::prose(Line::styled(
+            format!("  {} · {}", check.status.label(), check.name),
+            Style::default().fg(rgb(theme.removed)),
+        )));
+    }
+    if ci.failed() > 8 {
+        prose(&mut rows, "More failed checks in CI view.", width);
+    }
+    if let Some(warning) = ci.warnings.first() {
+        prose(
+            &mut rows,
+            &format!(
+                "CI: {} notices · {} · w details",
+                ci.warnings.len(),
+                warning.chars().take(160).collect::<String>()
+            ),
+            width,
+        );
     }
     rows
 }

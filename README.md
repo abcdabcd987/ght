@@ -134,6 +134,11 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `PgUp` / `PgDn`, `g` / `G` | Page; first/last |
 | `d` | Jump to selected file's diff |
 | `p` / `P` | Jump to PR Description / Activity (also selectable in sidebar) |
+| `w` | Open read-only CI Summary/jobs; Enter/Space on the sidebar CI root toggles failed-only/all checks |
+| `[` / `]`, `{` / `}` in CI | Previous/next current-head workflow run; previous/next attempt |
+| `Tab`, `j` / `k`, `Enter` in CI | Switch jobs/content focus; select Summary/job; focus content |
+| `r` / `Ctrl+r` in CI | Refresh CI metadata without refreshing the PR or touching drafts |
+| `End` in CI | Follow log tail; Up/Home/PageUp/wheel pauses, resize does not resume |
 | `J` / `K` | Next / previous file; align its header at the top and reveal its tree entry |
 | `F` | Fold/unfold selected file's diff, independently of sidebar folder folding |
 | `V` | Toggle selected file's local reviewed marker; atomic save before changing progress |
@@ -234,6 +239,40 @@ separately; parsing resets at hunk gaps. Unknown syntaxes and parsing errors sta
 plain. Lines over 16 KiB stay plain through the next hunk; after 512 KiB of source
 per file the remainder stays plain. These limits affect colors, not readable
 source, horizontal scrolling, or comment anchors.
+
+### CI status, Summary, and job logs
+
+CI follows the PR description and precedes Changes. The sidebar defaults to failed
+checks; expand its root to see passed, running/queued, skipped, cancelled and
+unknown checks. Color and text/glyphs communicate status together. The root
+reports **failed checks**, not failed test cases: GitHub's generic Actions/Checks
+APIs do not supply a test-case total. Partial feeds, unknown outcomes and active
+workflows remain visible even when the failed-only tree has no children.
+
+`w` opens a separate read-only view modeled on GitHub's Summary/jobs layout.
+Select a check in the canonical sidebar and press Enter to open its mapped job
+or external check output. The run switcher covers the exact loaded head, not all
+repository history. Attempts stay pinned; a rerun never silently changes which
+attempt's jobs or logs you are reading. Current-head counts remain independent
+of the selected historical attempt.
+
+Status/steps poll every five seconds while the selected run or any job is active; the
+current-head summary refreshes every fifteen seconds while open or active, with
+thirty-second backoff for errors/partial reads. `r` retries. Completed-job logs
+are downloaded once per selection, sanitized and cached in memory. This is
+**live status polling plus log snapshots**, not guaranteed live console streaming.
+`End` follows the loaded tail; scrolling away pauses. Logs retain line numbers
+and horizontal scrolling. No workflow is rerun, cancelled or executed.
+
+Summary uses run/job/step metadata and separately labeled check output.
+GitHub-uploaded `GITHUB_STEP_SUMMARY`, artifacts and parsed test reports are not
+retrieved. Logs require a `gh` version supporting `api --allow-escape-sequences`
+(qualified with 2.99); raw bytes remain captured in a child pipe and terminal
+controls are removed before rendering. Reads cap runs/checks/jobs at 300 per
+feed, check-output fields at 16,384 characters, and logs at 4 MiB input /
+30,000 lines / 8,192 characters per line, with visible notices.
+Green status is not a required-check/mergeability verdict and does not prove
+which ref a workflow executed.
 
 ### Themes
 
@@ -433,8 +472,8 @@ Keep archives until you have verified the outcome.
   or aggregate review status. Thread metadata reads are bounded at 300 threads,
   checking PR/base/head on every page and once afterward. Root-only GraphQL
   comment lookup is not a full thread-body fetch; REST feeds supply bounded
-  bodies. Unmapped/outdated entries remain readable in Activity. No CI
-  status/logs, issue browsing, per-thread collapse, or unresolve action yet.
+  bodies. Unmapped/outdated entries remain readable in Activity. No issue
+  browsing, per-thread collapse, or unresolve action yet.
 - Inline replies, new PR conversation comments, and resolution use independent
   frozen previews, account/target preflight, durable intent, and checked receipts.
   Permission can change after preflight; failed/ambiguous outcomes stay uncertain.

@@ -8,12 +8,16 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
+mod ci;
 mod conversation;
 mod threads;
 
 /// A narrow effect boundary; the real adapter uses a fixed gh subprocess.
 pub trait Api {
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value>;
+    fn bytes(&self, _endpoint: &str) -> Result<Vec<u8>> {
+        bail!("Raw downloads unavailable in this transport")
+    }
     /// Expected REST identity for this authenticated transport.
     fn resource_url(&self, endpoint: &str) -> String {
         format!("https://api.github.com/{endpoint}")
@@ -25,6 +29,24 @@ pub struct GhApi {
     cancel: Arc<AtomicBool>,
 }
 impl Api for GhApi {
+    fn bytes(&self, endpoint: &str) -> Result<Vec<u8>> {
+        // Explicitly permit controls only in a captured pipe. The CI log
+        // parser strips them; no raw response is written to the terminal.
+        run_gh(
+            &[
+                "api".into(),
+                "--hostname".into(),
+                self.host.clone(),
+                "--allow-escape-sequences".into(),
+                "-H".into(),
+                "X-GitHub-Api-Version: 2022-11-28".into(),
+                endpoint.into(),
+            ],
+            None,
+            &self.cancel,
+            Duration::from_secs(45),
+        )
+    }
     fn resource_url(&self, endpoint: &str) -> String {
         if matches!(
             self.host.as_str(),
@@ -162,6 +184,7 @@ impl<T: Api> GitHub<T> {
             PrHeader {
                 pr: PullRequest {
                     summary,
+                    ci: Some(Default::default()),
                     context: PrContext {
                         state: PrState::from_remote(
                             remote["state"].as_str(),
@@ -209,6 +232,7 @@ impl<T: Api> GitHub<T> {
         Ok(PrHeader {
             pr: PullRequest {
                 summary,
+                ci: Some(Default::default()),
                 context,
                 base_sha,
                 files: Vec::new(),

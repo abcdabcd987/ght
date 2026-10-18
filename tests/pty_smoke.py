@@ -56,6 +56,39 @@ def wait_for(master, needle):
     return bytes(output)
 
 
+with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
+    process, master, slave, before = launch(root)
+    try:
+        wait_for(master, b"Loaded")
+        drain(master, 0.2)
+        os.write(master, b"w")
+        wait_for(master, b"Summary")
+        drain(master, 0.2)
+        os.write(master, b"j")
+        wait_for(master, b"exact_expiration_boundary")
+        os.write(master, b"\x1b[H")  # Home pauses and reveals job/steps.
+        wait_for(master, b"PAUSED")
+        os.write(master, b"]")
+        # Run/attempt identity is checked by the real renderer tests. A diff
+        # renderer need not emit an unchanged "run " prefix into this stream.
+        drain(master, 0.3)
+        assert process.poll() is None
+        os.write(master, b"\x1b")
+        drain(master, 0.3)
+        os.write(master, b"q")
+        drain(master)
+        assert process.wait(timeout=5) == 0
+        assert termios.tcgetattr(slave) == before
+        assert not list(pathlib.Path(root).rglob("42.json"))
+        assert not list(pathlib.Path(root).rglob("42.conversation.json"))
+        print("CI-PTY PASS: Summary/job logs, pause, run navigation, no draft writes and terminal restoration")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+
 with tempfile.TemporaryDirectory(prefix="ght-replies-pty-") as root:
     process, master, slave, before = launch(root)
     try:

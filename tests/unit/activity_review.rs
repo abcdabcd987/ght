@@ -311,7 +311,7 @@ fn compact_help_pages_scroll_and_own_keys_mouse_and_paste() {
             (0, "Move selection", "quit."),
             (1, "Unified / split diff.", "command menus."),
             (2, "Edit the overall review", "retry."),
-            (3, "Expand context", "browser yet."),
+            (3, "Expand context", "pauses."),
         ] {
             press(&mut app, char::from(b'1' + page));
             render(&mut t, &mut app);

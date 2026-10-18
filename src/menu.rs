@@ -57,6 +57,7 @@ pub fn items(category: usize) -> &'static [Item] {
             item("Selected file changes", "d", Char('d')),
             item("PR description", "p", Char('p')),
             item("Activity / discussion", "P", Char('P')),
+            item("CI Summary / jobs", "w", Char('w')),
             item("Inline comment → current source", "e", Char('e')),
             item("Fold/unfold selected file", "F", Char('F')),
             item("Toggle locally reviewed", "V", Char('V')),

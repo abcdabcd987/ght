@@ -1,4 +1,5 @@
 //! Ratatui paints only visible document rows. Source mapping lives in App.
+pub(crate) mod ci;
 mod conversation;
 mod overlays;
 mod review;
@@ -21,6 +22,8 @@ use ratatui::{
 
 #[derive(Default, Clone, Copy)]
 pub struct Geometry {
+    pub ci_tree: Rect,
+    pub ci_content: Rect,
     pub sidebar: Rect,
     pub content: Rect,
     pub content_start: usize,
@@ -68,7 +71,8 @@ fn pane<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme, sidebar: b
         .style(Style::default().bg(rgb(if sidebar { theme.panel } else { theme.bg })))
 }
 fn canonical_keys_available(app: &App) -> bool {
-    !app.conversation.active()
+    app.ci.view.is_none()
+        && !app.conversation.active()
         && app.editor.is_none()
         && app.review_dialog.is_none()
         && app.theme_picker.is_none()
@@ -225,7 +229,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     } else {
         format!("{conversation_safety} · {safety}")
     };
-    let controls = if app.conversation.active() {
+    let controls = if app.ci.view.is_some() {
+        if app.ci.view.as_ref().is_some_and(|v| v.job.is_none()) {
+            "`Esc` PR · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
+        } else if app.ci.view.as_ref().is_some_and(|v| v.follow) {
+            "FOLLOW · `Esc` PR · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
+        } else {
+            "PAUSED · `End` follow · `Esc` PR · `Tab` focus · `[]` runs · `{}` attempts"
+        }
+    } else if app.conversation.active() {
         if app.conversation.unsaved {
             "Reply UNSAVED · `Ctrl+x` export · `Ctrl+r` reload"
         } else if app.conversation.uncertain() {
@@ -338,7 +350,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             Rect::new(size.x, layout[2].y + 1, size.width, 1),
         );
     }
-    if app.page == Page::List {
+    if app.ci.view.is_some() {
+        ci::draw(frame, app, layout[1], &mut geometry, &theme);
+    } else if app.page == Page::List {
         let pane = block(" Open pull requests · first 100 ", true, &theme);
         let inner = pane.inner(layout[1]);
         geometry.content = inner;
@@ -1402,7 +1416,12 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
     } else {
         app.sidebar_entries
             .iter()
-            .filter(|e| e.file().is_some() || e.directory().is_some() || e.activity().is_some())
+            .filter(|e| {
+                e.file().is_some()
+                    || e.directory().is_some()
+                    || e.activity().is_some()
+                    || matches!(e.target, crate::sidebar::Target::Ci(_))
+            })
             .map(|e| {
                 (e.lines()
                     .iter()
@@ -1410,11 +1429,13 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                     .max()
                     .unwrap_or(0)
                     + unicode_width::UnicodeWidthStr::width(sidebar_prefix(app, e)))
-                .saturating_sub(if e.activity().is_some() {
-                    area.width.saturating_sub(6) as usize
-                } else {
-                    path_width.saturating_sub(2)
-                })
+                .saturating_sub(
+                    if e.activity().is_some() || matches!(e.target, crate::sidebar::Target::Ci(_)) {
+                        area.width.saturating_sub(6) as usize
+                    } else {
+                        path_width.saturating_sub(2)
+                    },
+                )
             })
             .max()
             .unwrap_or(0)
@@ -1446,13 +1467,14 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
     };
     for (i, screen_row, first_line, end_line) in visible {
         let y = area.y + screen_row as u16;
-        let base = Style::default().fg(rgb(theme.fg)).bg(rgb(if i == selected {
+        let background = if i == selected {
             theme.active_panel()
         } else if !drafts && app.sidebar_entries[i].activity().is_some() {
             crate::theme::blend(theme.panel, theme.fg, 4)
         } else {
             theme.panel
-        }));
+        };
+        let base = Style::default().fg(rgb(theme.fg)).bg(rgb(background));
         frame.render_widget(
             Block::default().style(base),
             Rect::new(area.x, y, area.width, (end_line - first_line) as u16),
@@ -1559,10 +1581,22 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                 continue;
             }
             if let Some(section) = entry.section() {
-                let shortcut = if section == crate::document::Section::Description {
-                    "p"
+                let shortcut = match section {
+                    crate::document::Section::Description => "p",
+                    crate::document::Section::Ci => "w",
+                    _ => "P",
+                };
+                let base = if section == crate::document::Section::Ci {
+                    base.fg(ci::status_color(
+                        app.pr
+                            .as_ref()
+                            .and_then(|p| p.ci.as_ref())
+                            .map_or(crate::ci::Status::Unknown, |c| c.status()),
+                        theme,
+                        background,
+                    ))
                 } else {
-                    "P"
+                    base
                 };
                 let cap = if canonical_keys_available(app) {
                     key(theme, shortcut)
@@ -1581,6 +1615,36 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                     Rect::new(area.x + 2, y, label_width, 1),
                 );
                 frame.render_widget(Paragraph::new(cap), Rect::new(area.right() - 4, y, 3, 1));
+                continue;
+            }
+            if let crate::sidebar::Target::Ci(id) = entry.target {
+                let check = app
+                    .pr
+                    .as_ref()
+                    .and_then(|p| p.ci.as_ref())
+                    .and_then(|c| c.checks.iter().find(|c| c.id == id));
+                let status = check.map_or(crate::ci::Status::Unknown, |c| c.status);
+                let line = Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        status.label(),
+                        base.fg(ci::status_color(status, theme, background)),
+                    ),
+                    Span::raw(format!(
+                        " · {}",
+                        check.map_or("Unavailable", |c| c.name.as_str())
+                    )),
+                ]);
+                frame.render_widget(
+                    Paragraph::new(viewport::window(
+                        &line,
+                        app.sidebar_horizontal,
+                        area.width.saturating_sub(4) as usize,
+                        base,
+                    ))
+                    .style(base),
+                    Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1),
+                );
                 continue;
             }
             let file = entry
@@ -2063,6 +2127,10 @@ pub fn mouse(
     mouse: crossterm::event::MouseEvent,
 ) -> Option<Effect> {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+    if app.ci.view.is_some() {
+        ci::mouse(app, geometry, mouse);
+        return None;
+    }
     if app.conversation.active() {
         if !app.input_suspended
             && !app.conversation.sending(app.busy)

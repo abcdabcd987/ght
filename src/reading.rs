@@ -135,6 +135,7 @@ impl ReadDocument {
         summary.body.clear();
         let pr = PullRequest {
             summary,
+            ci: None,
             context: original.context.clone(),
             base_sha: original.base_sha.clone(),
             files: document.files,

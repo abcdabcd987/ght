@@ -220,7 +220,11 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
                 "",
                 "Syntax may arrive later; oversized source can stay plain.",
             ),
-            ("", "No CI logs or browser yet."),
+            (
+                "w",
+                "CI Summary / jobs; [ ] runs, { } attempts, Tab focus, r refresh.",
+            ),
+            ("End", "CI log tail follow; scrolling pauses."),
         ],
     ),
 ];

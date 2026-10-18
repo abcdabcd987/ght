@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Section(Section),
+    Ci(crate::ci::CheckId),
     File(usize),
     Directory(String),
     Activity(ActivityKey),
@@ -155,16 +156,42 @@ pub fn files(files: &[ChangedFile], tree: bool, collapsed: &BTreeSet<String>) ->
     out
 }
 pub fn entries(pr: &PullRequest, tree: bool, collapsed: &BTreeSet<String>) -> Vec<Entry> {
-    let mut out = vec![
-        Entry {
-            content: Content::Label("PR Description".into()),
-            target: Target::Section(Section::Description),
-        },
-        Entry {
-            content: Content::Label("Changed files · [comments]".into()),
-            target: Target::Divider,
-        },
-    ];
+    entries_with_ci(pr, tree, collapsed, false)
+}
+pub fn entries_with_ci(
+    pr: &PullRequest,
+    tree: bool,
+    collapsed: &BTreeSet<String>,
+    expanded: bool,
+) -> Vec<Entry> {
+    let mut out = vec![Entry {
+        content: Content::Label("PR Description".into()),
+        target: Target::Section(Section::Description),
+    }];
+    if let Some(ci) = &pr.ci {
+        out.push(Entry {
+            content: Content::Label(format!(
+                "{} {}",
+                if expanded { "▾" } else { "▸" },
+                ci.label()
+            )),
+            target: Target::Section(Section::Ci),
+        });
+        for check in ci
+            .checks
+            .iter()
+            .filter(|c| expanded || c.status == crate::ci::Status::Failed)
+        {
+            out.push(Entry {
+                content: Content::Label(format!("  {} · {}", check.status.label(), check.name)),
+                target: Target::Ci(check.id),
+            });
+        }
+    }
+    out.push(Entry {
+        content: Content::Label("Changed files · [comments]".into()),
+        target: Target::Divider,
+    });
     let mut counts: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
     let mut partial = pr.discussion_state != DiscussionState::Complete;
     for entry in &pr.discussion {
