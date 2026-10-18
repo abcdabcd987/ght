@@ -642,6 +642,7 @@ fn sidebar_section_click_keeps_keyboard_ownership_and_modal_hints_are_passive() 
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Files);
     press(&mut app, 'j');
+    press(&mut app, 'j'); // CI loading section is a real typed section before files.
     assert_eq!(app.sidebar_entries[app.sidebar_cursor].file(), Some(0));
     press(&mut app, '/');
     let g = render(&mut t, &mut app);

@@ -56,8 +56,20 @@ fn grouped_app() -> (tempfile::TempDir, App) {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    open_output(&mut app, OutputId::Job);
     let request = app.ci_next().unwrap();
-    app.ci_receive(request, Ok(Reply::Log(Log::parse(GROUPED.as_bytes()))));
+    app.ci_receive(
+        request,
+        Ok(Reply::Output(OutputPage {
+            log: Log::parse(GROUPED.as_bytes()),
+            start: 0,
+            next: None,
+            total: GROUPED.len() as u64,
+            source: "fixture".into(),
+        })),
+    );
+    frame(&mut app, 120, 36);
+    app.ci.toggle_group(GroupId::Output);
     (dir, app)
 }
 
@@ -66,13 +78,13 @@ fn ci_completed_groups_fold_keyboard_mouse_and_timestamp_badges_share_projection
     let (_dir, mut app) = grouped_app();
     let draft = serde_json::to_value(&app.draft).unwrap();
     let (text, _) = frame(&mut app, 120, 36);
-    assert!(text.contains("▸ Job output"));
+    assert!(text.contains("Whole job (paged)"));
     assert!(!text.contains("backward"));
     assert!(!app.ci.view.as_ref().unwrap().follow);
     press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Char(' '));
     let (text, _) = frame(&mut app, 120, 36);
-    assert!(text.contains("[0.000000]") && text.contains("▸ same"));
+    assert!(text.contains("[0.000000]") && text.contains("same"));
     press(&mut app, KeyCode::Char('n'));
     press(&mut app, KeyCode::Enter);
     let (_, geometry) = frame(&mut app, 120, 36);
@@ -121,7 +133,7 @@ fn ci_completed_groups_fold_keyboard_mouse_and_timestamp_badges_share_projection
     assert_eq!(serde_json::to_value(&app.draft).unwrap(), draft);
     press(&mut app, KeyCode::Char('z'));
     frame(&mut app, 120, 36);
-    assert_eq!(app.ci.view.as_ref().unwrap().group_rows.len(), 1);
+    assert_eq!(app.ci.view.as_ref().unwrap().group_rows.len(), 6);
     press(&mut app, KeyCode::Char('Z'));
     assert!(frame(&mut app, 120, 36).0.contains("[0.002978]"));
     press(&mut app, KeyCode::End);
@@ -254,6 +266,8 @@ fn ci_direct_entry_freezes_job_attempt_without_loading_or_inventing_pr() {
     assert!(app.editor.is_none() && !app.conversation.active());
     assert!(app.pr.is_none() && app.draft.is_none());
     press(&mut app, KeyCode::Esc);
+    assert!(!app.quit); // First Escape closes the run picker, not standalone CI.
+    press(&mut app, KeyCode::Esc);
     assert!(app.quit);
     drop(worker);
     assert_eq!(
@@ -300,7 +314,10 @@ fn ci_url_job_missing_from_bounded_feed_is_visible_until_cancelled_and_headers_f
     settle(&mut app);
     let summary = &mut app.ci_standalone.as_mut().unwrap().summary;
     summary.runs[1].title = "OTHER RUN TITLE".into();
-    press(&mut app, KeyCode::Char(']'));
+    press(&mut app, KeyCode::Char('w'));
+    frame(&mut app, 120, 36);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     let text = frame(&mut app, 120, 36).0;
     assert!(text.contains("OTHER RUN TITLE") && !text.contains("INITIAL URL RUN"));
     assert!(app.pr.is_none() && app.draft.is_none());
@@ -341,7 +358,7 @@ fn ci_group_defaults_track_completion_but_explicit_overrides_and_job_isolation_s
     // A captured snapshot models the presentation boundary, not live API availability.
     app.ci.log = Some((job, Log::parse(GROUPED.as_bytes())));
     app.ci.revision += 1;
-    assert!(frame(&mut app, 120, 36).0.contains("▾ Job output"));
+    assert!(frame(&mut app, 120, 36).0.contains("Whole job (paged)"));
     app.ci.toggle_group(GroupId::Line(0));
     assert_eq!(
         app.ci.view.as_ref().unwrap().groups.get(&GroupId::Line(0)),
@@ -353,7 +370,7 @@ fn ci_group_defaults_track_completion_but_explicit_overrides_and_job_isolation_s
     detail.jobs[2].status = Status::Passed;
     app.ci_receive(request, Ok(Reply::Detail(detail)));
     let (text, _) = frame(&mut app, 120, 36);
-    assert!(text.contains("▸ Job output"));
+    assert!(text.contains("Whole job (paged)"));
     assert_eq!(
         app.ci.view.as_ref().unwrap().groups.get(&GroupId::Line(0)),
         Some(&false)
@@ -401,12 +418,13 @@ fn ci_paused_raw_top_survives_error_chrome_and_summary_end_still_scrolls() {
     assert!(frame(&mut app, 120, 12).0.contains("notice 59"));
     let job = app.ci.detail.as_ref().unwrap().jobs[0].key;
     app.ci.select_job(Some(job));
+    open_output(&mut app, OutputId::Job);
     let request = app.ci_next().unwrap();
     app.ci_receive(
         request,
-        Ok(Reply::Log(Log::parse(
+        Ok(Reply::Output(OutputPage {log:Log::parse(
             b"##[group]outer\n##[group]inner\nNESTED FINAL OUTPUT\n##[endgroup]\n##[endgroup]\n",
-        ))),
+        ),start:0,next:None,total:90,source:"fixture".into()})),
     );
     frame(&mut app, 120, 12);
     press(&mut app, KeyCode::End);

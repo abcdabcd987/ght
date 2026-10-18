@@ -188,13 +188,33 @@ fn main() -> Result<()> {
                 .context("Requested job absent from bounded attempt jobs")?;
             println!("Selected job {}: {} steps", key.id, selected.steps.len());
             if selected.status.may_have_log() {
-                let log = github.ci_log(*key, &run.head)?;
+                let page = github.ci_first_window(*key, &run.head)?;
                 println!(
-                    "Log: {} lines, {} groups, truncated={}",
-                    log.lines.len(),
-                    log.groups.len(),
-                    log.truncated
+                    "Log window: {} lines, {} groups, truncated={}, more_windows={}",
+                    page.log.lines.len(),
+                    page.log.groups.len(),
+                    page.log.truncated,
+                    page.next.is_some()
                 );
+                if let Some((position, step)) = selected
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.status.may_have_log())
+                {
+                    match github.ci_step_window(*key, step.number, position, &run.head) {
+                        Ok(page) => println!(
+                            "Step {} window: {} lines · {}",
+                            step.number,
+                            page.log.lines.len(),
+                            page.source
+                        ),
+                        Err(error) => println!(
+                            "Step {} output unavailable: {error:#} · whole-job window remains available",
+                            step.number
+                        ),
+                    }
+                }
             }
         }
         return Ok(());

@@ -11,7 +11,7 @@ use std::{
 
 struct Active {
     cancel: Arc<AtomicBool>,
-    handle: thread::JoinHandle<()>,
+    handle: thread::JoinHandle<crate::github::ci_logs::Store>,
 }
 pub struct Worker {
     repo: Repo,
@@ -19,6 +19,7 @@ pub struct Worker {
     tx: mpsc::Sender<(Request, Result<Reply, String>)>,
     rx: mpsc::Receiver<(Request, Result<Reply, String>)>,
     active: Option<Active>,
+    store: crate::github::ci_logs::Store,
 }
 impl Worker {
     pub fn new(repo: Repo, host: String) -> Self {
@@ -29,20 +30,30 @@ impl Worker {
             tx,
             rx,
             active: None,
+            store: Default::default(),
         }
     }
     fn stop(&mut self) {
         if let Some(active) = self.active.take() {
             active.cancel.store(true, Ordering::Relaxed);
-            let _ = active.handle.join();
+            self.store = active.handle.join().unwrap_or_default();
         }
     }
-    fn start(&mut self, request: Request) {
+    fn start(&mut self, request: Request, keep_cache: bool) {
         self.stop();
+        if !keep_cache {
+            self.store = Default::default();
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let github = GitHub::new(self.repo.clone(), self.host.clone(), cancel.clone());
         let cancelled = cancel.clone();
         let tx = self.tx.clone();
+        let mut store = std::mem::take(&mut self.store);
+        if let Read::Output(output) = request.read {
+            store.prepare(&request.context, output.job.run);
+        } else if let Read::Detail(run) = request.read {
+            store.prepare(&request.context, run);
+        }
         let handle = thread::spawn(move || {
             let result = match request.read {
                 Read::Summary => Ok(Reply::Summary(github.ci_summary(&request.context.head))),
@@ -50,11 +61,15 @@ impl Worker {
                     .ci_detail(key, &request.context.head)
                     .map(Reply::Detail),
                 Read::Log(key) => github.ci_log(key, &request.context.head).map(Reply::Log),
+                Read::Output(output) => github
+                    .ci_output(output, &request.context.head, &mut store, &cancelled)
+                    .map(Reply::Output),
             }
             .map_err(|e: anyhow::Error| format!("{e:#}"));
             if !cancelled.load(Ordering::Relaxed) {
                 let _ = tx.send((request, result));
             }
+            store
         });
         self.active = Some(Active { cancel, handle });
     }
@@ -64,6 +79,7 @@ impl Worker {
         }
         if app.ci_context().is_none() {
             self.stop();
+            self.store = Default::default();
             app.ci = Default::default();
             return;
         }
@@ -72,10 +88,13 @@ impl Worker {
                 let reply = crate::demo::ci_reply(&request);
                 app.ci_receive(request, reply);
             } else {
-                self.start(request);
+                self.start(request, app.ci.view.is_some());
             }
         } else if app.ci.pending.is_none() && self.active.is_some() {
             self.stop();
+        }
+        if app.ci.view.is_none() {
+            self.store = Default::default();
         }
     }
 }

@@ -261,6 +261,15 @@ impl App {
                 self.conversation_received(operation, receipt)
             }
             Err(e) => {
+                if self.diff_pending
+                    && let Some(pr) = &mut self.pr
+                    && pr.discussion_state == DiscussionState::Loading
+                {
+                    pr.discussion_state = DiscussionState::Partial;
+                    pr.warnings.push("discussion unavailable: diff acquisition failed before comments were requested; Ctrl+r retries".into());
+                    self.rebuild_sidebar();
+                    self.rebuild_rows();
+                }
                 self.status = if self.conversation.dialog.is_some() && self.conversation.uncertain()
                 {
                     format!(

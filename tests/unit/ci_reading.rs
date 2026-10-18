@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 #[path = "ci_log_navigation.rs"]
 mod navigation;
+#[path = "ci_step_outputs.rs"]
+mod step_outputs;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 fn run_value(id: u64, workflow: u64, conclusion: &str) -> Value {
@@ -152,6 +154,7 @@ fn ci_absent_denied_and_missing_logs_remain_distinct_and_retry_is_explicit() {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    open_output(&mut app, OutputId::Job);
     let request = app.ci_next().unwrap();
     app.ci_receive(request, Err(failure.to_string()));
     assert!(app.ci.log.is_none() && app.ci_next().is_none());
@@ -185,6 +188,10 @@ fn settle(app: &mut App) {
 }
 fn press(app: &mut App, code: KeyCode) {
     assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+}
+fn open_output(app: &mut App, output: OutputId) {
+    frame(app, 120, 36);
+    app.ci.toggle_group(output.group());
 }
 fn frame(app: &mut App, width: u16, height: u16) -> (String, crate::ui::Geometry) {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -536,6 +543,7 @@ fn ci_running_job_selection_preempts_old_log_and_partial_reads_back_off() {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    open_output(&mut app, OutputId::Job);
     let request = app.ci_next().unwrap();
     let running = app.ci.detail.as_ref().unwrap().jobs[2].key;
     app.ci.select_job(Some(running));
@@ -546,11 +554,7 @@ fn ci_running_job_selection_preempts_old_log_and_partial_reads_back_off() {
     let skipped = app.ci.detail.as_ref().unwrap().jobs[3].key;
     app.ci.select_job(Some(skipped));
     assert!(app.ci_next().is_none());
-    assert!(
-        frame(&mut app, 120, 36)
-            .0
-            .contains("no log download requested")
-    );
+    assert!(frame(&mut app, 120, 36).0.contains(Status::Skipped.label()));
     press(&mut app, KeyCode::Esc);
     let mut summary = app.pr.as_ref().unwrap().ci.clone().unwrap();
     summary.checks.clear();
@@ -677,9 +681,13 @@ fn ci_run_job_log_switching_is_modal_and_stale_callbacks_cannot_replace_selectio
     press(&mut app, KeyCode::Char('w'));
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    open_output(&mut app, OutputId::Job);
     let log_request = app.ci_next().unwrap();
-    assert!(matches!(log_request.read, Read::Log(_)));
-    press(&mut app, KeyCode::Char(']'));
+    assert!(matches!(log_request.read, Read::Output(_)));
+    press(&mut app, KeyCode::Char('w'));
+    frame(&mut app, 120, 36);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     let old = app.ci.view.as_ref().unwrap().run;
     app.ci_receive(log_request.clone(), demo::ci_reply(&log_request));
     assert_eq!(app.ci.view.as_ref().unwrap().run, old);
@@ -707,6 +715,7 @@ fn ci_log_follow_pause_is_visible_at_minimum_width_and_resizing_does_not_resume(
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    open_output(&mut app, OutputId::Job);
     settle(&mut app);
     press(&mut app, KeyCode::End);
     let (text, geometry) = frame(&mut app, 55, 12);
@@ -735,7 +744,15 @@ fn ci_log_follow_pause_is_visible_at_minimum_width_and_resizing_does_not_resume(
     app.ci.revision += 1;
     assert!(frame(&mut app, 55, 12).0.contains("READ ERROR"));
     app.ci.error = None;
-    app.ci.log.as_mut().unwrap().1.truncated = true;
+    app.ci
+        .view
+        .as_mut()
+        .unwrap()
+        .output_pages
+        .get_mut(&OutputId::Job)
+        .unwrap()
+        .log
+        .truncated = true;
     app.ci
         .detail
         .as_mut()
@@ -789,8 +806,9 @@ fn ci_external_check_switch_clears_cache_errors_and_old_pending_log_is_preempted
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    open_output(&mut app, OutputId::Job);
     let request = app.ci_next().unwrap();
-    assert!(matches!(request.read, Read::Log(_)));
+    assert!(matches!(request.read, Read::Output(_)));
     app.ci.select_job(None);
     assert!(app.ci.pending.is_none());
     assert!(app.ci_next().is_none());
@@ -804,6 +822,7 @@ fn ci_reselecting_same_job_run_or_attempt_keeps_paused_cached_log_and_scroll() {
     app.open_ci(None).unwrap();
     settle(&mut app);
     press(&mut app, KeyCode::Char('j'));
+    open_output(&mut app, OutputId::Job);
     settle(&mut app);
     frame(&mut app, 120, 20);
     app.ci.scroll(-10);
@@ -815,7 +834,7 @@ fn ci_reselecting_same_job_run_or_attempt_keeps_paused_cached_log_and_scroll() {
     press(&mut app, KeyCode::Char('}'));
     assert_eq!(app.ci.view.as_ref().unwrap().scroll.top, top);
     assert!(!app.ci.view.as_ref().unwrap().follow);
-    assert!(app.ci.log.is_some() && app.ci.next.is_none());
+    assert!(!app.ci.view.as_ref().unwrap().output_pages.is_empty() && app.ci.next.is_none());
     assert_eq!(app.ci.revision, revision);
     press(&mut app, KeyCode::Char('{'));
     settle(&mut app);

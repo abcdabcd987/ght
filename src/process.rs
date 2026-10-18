@@ -66,13 +66,84 @@ pub fn run(
     run_codes(command, input, cancel, timeout, progress, cache, &[0])
 }
 pub fn run_codes(
-    mut command: Command,
+    command: Command,
     input: Option<&[u8]>,
     cancel: &AtomicBool,
     timeout: Duration,
     progress: Option<Progress>,
     cache: Option<&Path>,
     accepted: &[i32],
+) -> Result<Vec<u8>> {
+    run_captured(
+        command,
+        input,
+        cancel,
+        timeout,
+        progress,
+        cache,
+        Capture {
+            accepted,
+            file: None,
+            limit: OUTPUT_LIMIT,
+        },
+    )
+}
+/// A scoped binary download spool, not an increase to JSON/Git stdout budgets.
+pub fn download(
+    command: Command,
+    file: std::fs::File,
+    cancel: &AtomicBool,
+    limit: usize,
+) -> Result<()> {
+    let result = run_captured(
+        command,
+        None,
+        cancel,
+        Duration::from_secs(180),
+        None,
+        None,
+        Capture {
+            accepted: &[0],
+            file: Some(file),
+            limit,
+        },
+    );
+    if let Err(error) = result {
+        // Redirect errors may include signed capability URLs. Unlike ordinary
+        // JSON/Git diagnostics, binary-download stderr must never reach UI.
+        let message = error.to_string();
+        bail!(
+            "{}",
+            if cancel.load(Ordering::Relaxed) {
+                "Log download cancelled"
+            } else if message.contains("HTTP 403") {
+                "Log download denied (HTTP 403)"
+            } else if message.contains("HTTP 404") {
+                "Log download unavailable (HTTP 404)"
+            } else if message.contains("output exceeds") {
+                "Log download exceeded its byte budget"
+            } else if message.contains("timed out") {
+                "Log download timed out"
+            } else {
+                "Log download failed (transport/access/storage); no raw redirect diagnostics displayed"
+            }
+        );
+    }
+    Ok(())
+}
+struct Capture<'a> {
+    accepted: &'a [i32],
+    file: Option<std::fs::File>,
+    limit: usize,
+}
+fn run_captured(
+    mut command: Command,
+    input: Option<&[u8]>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    progress: Option<Progress>,
+    cache: Option<&Path>,
+    capture: Capture<'_>,
 ) -> Result<Vec<u8>> {
     ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
     if let Some(cache) = cache {
@@ -100,13 +171,19 @@ pub fn run_codes(
     let filter_refused = Arc::new(AtomicBool::new(false));
     let mut stdout = child.stdout.take().unwrap();
     let flag = overflow.clone();
+    let limit = capture.limit;
+    let output_file = capture.file;
     let out = thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        stdout
-            .by_ref()
-            .take(OUTPUT_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > OUTPUT_LIMIT {
+        let count = if let Some(mut file) = output_file {
+            std::io::copy(&mut stdout.by_ref().take(limit as u64 + 1), &mut file)?
+        } else {
+            stdout
+                .by_ref()
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)? as u64
+        };
+        if count > limit as u64 {
             flag.store(true, Ordering::Relaxed);
         }
         Ok(bytes)
@@ -176,7 +253,10 @@ pub fn run_codes(
             ));
         }
         if overflow.load(Ordering::Relaxed) {
-            break Err(anyhow::anyhow!("command output exceeds 64 MiB limit"));
+            break Err(anyhow::anyhow!(
+                "command output exceeds {} MiB limit",
+                limit / 1024 / 1024
+            ));
         }
         if filter_refused.load(Ordering::Relaxed) {
             break Err(anyhow::anyhow!(
@@ -237,10 +317,14 @@ pub fn run_codes(
         "Git server refused partial filtering; no automatic full-clone fallback"
     );
     ensure!(
-        bytes.len() <= OUTPUT_LIMIT,
-        "command output exceeds 64 MiB limit"
+        !overflow.load(Ordering::Relaxed) && bytes.len() <= limit,
+        "command output exceeds {} MiB limit",
+        limit / 1024 / 1024
     );
-    if !status.code().is_some_and(|code| accepted.contains(&code)) {
+    if !status
+        .code()
+        .is_some_and(|code| capture.accepted.contains(&code))
+    {
         bail!(
             "native command: {}",
             crate::domain::safe_text(&String::from_utf8_lossy(&errors)).trim()

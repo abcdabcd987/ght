@@ -23,6 +23,7 @@ use ratatui::{
 #[derive(Default, Clone, Copy)]
 pub struct Geometry {
     pub ci_tree: Rect,
+    pub ci_picker: Rect,
     pub ci_content: Rect,
     pub sidebar: Rect,
     pub content: Rect,
@@ -232,14 +233,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
         format!("{conversation_safety} · {safety}")
     };
     let controls = if app.ci.view.is_some() {
-        if app.ci.view.as_ref().is_some_and(|v| v.job.is_none()) {
+        if app.ci.view.as_ref().is_some_and(|v| v.run_picker.is_some()) {
+            "`↑↓` choose run · `Enter` select · `Esc` cancel"
+        } else if app.ci.view.as_ref().is_some_and(|v| v.job.is_none()) {
             if app.ci_standalone.is_some() {
-                "`Esc` quit · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
+                "`Esc` quit · `Tab` focus · `[]` width · `w` runs · `{}` attempts"
             } else {
-                "`Esc` PR · `Tab` focus · `[]` runs · `{}` attempts · `r` refresh"
+                "`Esc` PR · `Tab` focus · `[]` width · `w` runs · `{}` attempts"
             }
         } else {
-            "`n/N` groups · `Space` fold · `z/Z` all · `End` follow · `Esc` back"
+            "`n/N` group · `Space` toggle · `,/.` pages · `[]` width · `w` runs"
         }
     } else if app.conversation.active() {
         if app.conversation.unsaved {

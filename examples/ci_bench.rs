@@ -25,20 +25,47 @@ fn main() -> anyhow::Result<()> {
     app.ci_receive(request.clone(), demo::ci_reply(&request));
     let job = app.ci.detail.as_ref().unwrap().jobs[0].key;
     app.ci.select_job(Some(job));
+    let mut terminal = Terminal::new(TestBackend::new(120, 36))?;
+    terminal.draw(|f| {
+        ui::draw(f, &mut app);
+    })?;
+    let number = app.ci.detail.as_ref().unwrap().jobs[0].steps[0].number;
+    app.ci.toggle_group(GroupId::Step(number));
     let request = app.ci_next().unwrap();
     let grouped = std::env::args().any(|a| a == "--grouped");
     let input = if grouped {
-        "2026-10-17T18:20:00Z ##[group]Repeated title\n2026-10-17T18:20:01Z Unicode 世界\n2026-10-17T18:20:02Z ##[endgroup]\n".repeat(10_000)
+        "2026-10-17T18:20:00Z ##[group]X\n2026-10-17T18:20:01Z 世界\n2026-10-17T18:20:02Z ##[endgroup]\n".repeat(10_000)
     } else {
-        "2026-10-17T18:20:00Z  Unicode 世界 · bounded fixture job output, not live CI.\n"
-            .repeat(30_000)
+        "2026-10-17T18:20:00Z x\n".repeat(30_000)
     };
     let log = Log::parse(input.as_bytes());
-    let groups = log.groups.iter().map(|g| (g.id, true)).collect();
-    app.ci_receive(request, Ok(Reply::Log(log)));
+    assert!(input.len() <= 1024 * 1024);
+    let mut groups: std::collections::BTreeMap<_, _> = log
+        .groups
+        .iter()
+        .map(|g| {
+            (
+                match g.id {
+                    GroupId::Line(i) => GroupId::StepLine(number, i),
+                    id => id,
+                },
+                true,
+            )
+        })
+        .collect();
+    groups.insert(GroupId::Step(number), true);
+    app.ci_receive(
+        request,
+        Ok(Reply::Output(OutputPage {
+            log,
+            start: 0,
+            next: None,
+            total: input.len() as u64,
+            source: "synthetic step window".into(),
+        })),
+    );
     app.ci.view.as_mut().unwrap().groups = groups;
     app.ci.follow_tail();
-    let mut terminal = Terminal::new(TestBackend::new(120, 36))?;
     let first = Instant::now();
     terminal.draw(|f| {
         ui::draw(f, &mut app);

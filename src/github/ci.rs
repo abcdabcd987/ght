@@ -350,6 +350,10 @@ impl<T: Api> GitHub<T> {
                 runner: optional(&value, "runner_name"),
                 started: optional(&value, "started_at"),
                 completed: optional(&value, "completed_at"),
+                archive_name: value["name"]
+                    .as_str()
+                    .filter(|name| crate::domain::safe_text(name) == *name)
+                    .and_then(super::ci_logs::archive_job_name),
             });
         }
         let final_run = run(&self.api(&endpoint, None)?, head)?;

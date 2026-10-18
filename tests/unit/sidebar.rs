@@ -13,6 +13,6 @@ fn collapsed_tree_keeps_original_file_identity_and_flat_view_restores_all() {
     assert!(visible.iter().any(|e| e.file() == Some(1)));
     assert_eq!(
         entries(&pr, false, &collapsed).len(),
-        6 + pr.discussion.len()
+        7 + pr.discussion.len()
     );
 }

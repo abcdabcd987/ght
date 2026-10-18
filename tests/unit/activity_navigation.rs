@@ -219,7 +219,12 @@ fn dividers_skip_keyboard_and_mouse_without_activating_previous_directory() {
         );
     }
     app.focus = Focus::Content;
-    click(&mut app, g, 1);
+    let divider = app
+        .sidebar_entries
+        .iter()
+        .position(|e| !e.selectable())
+        .unwrap();
+    click(&mut app, g, divider);
     assert_eq!(app.focus, Focus::Content);
 }
 

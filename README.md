@@ -140,12 +140,14 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `d` | Jump to selected file's diff |
 | `p` / `P` | Jump to PR Description / Activity (also selectable in sidebar) |
 | `w` | Open read-only CI Summary/jobs; Enter/Space on the sidebar CI root toggles failed-only/all checks |
-| `[` / `]`, `{` / `}` in CI | Previous/next current-head workflow run; previous/next attempt |
+| `[` / `]`, `{` / `}` in CI | Shrink/grow sidebar; previous/next attempt (current/latest-known shown) |
+| `w` in CI | Choose a run explicitly: same loaded commit, all workflows/events; Enter selects, Esc cancels |
 | `Tab`, `j` / `k`, `Enter` in CI | Switch jobs/content focus; select Summary/job; focus content |
 | `r` / `Ctrl+r` in CI | Refresh CI metadata without refreshing the PR or touching drafts |
 | `End` in CI | Follow log tail; Up/Home/PageUp/wheel pauses, resize does not resume |
 | `n` / `N`, `Space` / `Enter` in CI logs | Select next/previous visible group; toggle its fold (or click the header) |
-| `z` / `Z` in CI logs | Collapse / expand all groups, including Job output |
+| `z` / `Z` in CI logs | Collapse / expand already loaded groups, without downloading every step |
+| `,` / `.` in CI output | Previous/next bounded output window for the selected step or whole job |
 | `J` / `K` | Next / previous file; align its header at the top and reveal its tree entry |
 | `F` | Fold/unfold selected file's diff, independently of sidebar folder folding |
 | `V` | Toggle selected file's local reviewed marker; atomic save before changing progress |
@@ -265,22 +267,41 @@ of the selected historical attempt.
 
 Status/steps poll every five seconds while the selected run or any job is active; the
 current-head summary refreshes every fifteen seconds while open or active, with
-thirty-second backoff for errors/partial reads. `r` retries. Completed-job logs
-are downloaded once per selection, sanitized and cached in memory. This is
+thirty-second backoff for errors/partial reads. `r` refreshes metadata. Actual
+step names/status remain visible before any log download. Completed steps start
+collapsed; click their prominent **+** keycap or press Space to load output. This is
 **live status polling plus log snapshots**, not guaranteed live console streaming.
 `End` follows the loaded tail and opens the groups containing it; scrolling away
-pauses. Completed logs start folded under **Job output**, with nested explicit
-GitHub groups inside. Active-job presentation defaults open; this does not change
+pauses. Nested explicit GitHub log groups remain separate from metadata-backed
+steps. Active-job presentation defaults open; this does not change
 log availability. `n`/`N` selects visible groups, `Space`/`Enter` or a header click
-toggles one, and `z`/`Z` collapses/expands all. Manual folding pauses follow;
+toggles one, and `z`/`Z` collapses/expands loaded output. Manual folding pauses follow;
 explicit choices survive status polling, theme changes and resizing. These are
-log groups, not inferred step boundaries.
+real step identities, not step boundaries guessed from timestamps or group titles.
+
+Step acquisition prefers the documented selective endpoint (zero-based position),
+then a frozen completed-attempt ZIP member (actual step number). Archives may omit
+step files and the selective endpoint may return 404. Ambiguous job-name mappings,
+partial job lists, unsupported ZIP metadata and missing members remain explicit
+unavailable states. **Whole job (paged)** is an independent fallback, never
+misattributed to a step. Close/reopen an unavailable step to retry.
+
+Large output bypasses the generic 64 MiB collector. Private disk spools and
+1 MiB / 30,000-line windows bound memory; `,`/`.` pages rather than retaining
+the entire log on screen. Whole-job windows use validated HTTP 206 ranges,
+stable total size and a strong ETag; ignored ranges or changed objects are errors,
+not appended data. Step archives require a bounded full download and the selected
+member is decoded/CRC-checked before paging; this is not streaming ZIP extraction.
+Each spool is capped at 480 MiB (under 2 GiB including in-flight files); oversized
+steps can use whole-job windows. Four parsed output windows are retained.
 
 Timestamp badges have a distinct background and show `[seconds.microseconds]`
-relative to the first valid timestamp in the entire retained log, before folding.
+relative to the first valid timestamp in the qualified job-log prefix, before
+folding or paging. If that origin is unavailable, absolute timestamps remain
+literal rather than silently rebasing each step.
 Seven-digit fractional timestamps are converted using integer microsecond
 truncation; clock regressions stay signed. Malformed/untimestamped text remains
-literal. Original log line numbers and horizontal scrolling are retained.
+literal. Line numbers are window-local; horizontal scrolling is retained.
 No workflow is rerun, cancelled or executed.
 
 An Actions run/job URL opens the same CI reader independently of a PR, including
@@ -296,8 +317,10 @@ GitHub-uploaded `GITHUB_STEP_SUMMARY`, artifacts and parsed test reports are not
 retrieved. Logs require a `gh` version supporting `api --allow-escape-sequences`
 (qualified with 2.99); raw bytes remain captured in a child pipe and terminal
 controls are removed before rendering. Reads cap runs/checks/jobs at 300 per
-feed, check-output fields at 16,384 characters, and logs at 4 MiB input /
-30,000 lines / 8,192 characters per line, with visible notices.
+feed, check-output fields at 16,384 characters, and output windows at 1 MiB /
+30,000 lines / 8,192 characters per line, with visible notices. ZIP indexing is
+limited before allocation to an 8 MiB directory and 10,000 entries. Signed log
+URLs and raw redirect diagnostics are neither persisted nor rendered.
 Green status is not a required-check/mergeability verdict and does not prove
 which ref a workflow executed.
 

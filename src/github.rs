@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 mod ci;
+pub(crate) mod ci_logs;
 mod conversation;
 mod threads;
 
@@ -17,6 +18,17 @@ pub trait Api {
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value>;
     fn bytes(&self, _endpoint: &str) -> Result<Vec<u8>> {
         bail!("Raw downloads unavailable in this transport")
+    }
+    fn range(&self, _endpoint: &str, _start: u64, _length: usize) -> Result<ci_logs::ByteRange> {
+        bail!("Byte-range logs unavailable in this transport")
+    }
+    fn download(&self, endpoint: &str, file: std::fs::File, limit: usize) -> Result<()> {
+        use std::io::Write;
+        let bytes = self.bytes(endpoint)?;
+        ensure!(bytes.len() <= limit, "Archive download exceeds budget");
+        let mut file = file;
+        file.write_all(&bytes)?;
+        Ok(())
     }
     /// Expected REST identity for this authenticated transport.
     fn resource_url(&self, endpoint: &str) -> String {
@@ -29,6 +41,35 @@ pub struct GhApi {
     cancel: Arc<AtomicBool>,
 }
 impl Api for GhApi {
+    fn download(&self, endpoint: &str, file: std::fs::File, limit: usize) -> Result<()> {
+        let mut command = self.log_command(endpoint);
+        command.arg("--allow-escape-sequences");
+        crate::process::download(command, file, &self.cancel, limit)
+    }
+    fn range(&self, endpoint: &str, start: u64, length: usize) -> Result<ci_logs::ByteRange> {
+        use std::io::{Read, Seek};
+        ensure!(
+            length > 0 && length <= ci_logs::PAGE_BYTES,
+            "Invalid log window"
+        );
+        let end = start
+            .checked_add(length as u64 - 1)
+            .context("Log offset overflow")?;
+        let mut file = tempfile::tempfile()?;
+        let mut command = self.log_command(endpoint);
+        command.args([
+            "--include",
+            "--allow-escape-sequences",
+            "-H",
+            &format!("Range: bytes={start}-{end}"),
+        ]);
+        crate::process::download(command, file.try_clone()?, &self.cancel, length + 64 * 1024)
+            .context("Bounded log range unavailable")?;
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        ci_logs::parse_range(&bytes, start, length)
+    }
     fn bytes(&self, endpoint: &str) -> Result<Vec<u8>> {
         // Explicitly permit controls only in a captured pipe. The CI log
         // parser strips them; no raw response is written to the terminal.
@@ -84,6 +125,25 @@ impl Api for GhApi {
             Duration::from_secs(45),
         )?;
         serde_json::from_slice(&bytes).context("GitHub returned invalid JSON")
+    }
+}
+impl GhApi {
+    fn log_command(&self, endpoint: &str) -> Command {
+        let mut command = Command::new("gh");
+        command
+            .args([
+                "api",
+                "--hostname",
+                &self.host,
+                "-H",
+                "X-GitHub-Api-Version: 2026-03-10",
+                endpoint,
+            ])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_PAGER", "cat")
+            .env("NO_COLOR", "1")
+            .env_remove("GH_DEBUG");
+        command
     }
 }
 #[derive(Clone)]

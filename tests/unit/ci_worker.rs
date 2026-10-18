@@ -21,6 +21,14 @@ fn changing_job_to_no_read_cancels_and_joins_the_owned_lane_and_rejects_queued_c
         let completed = app.ci.detail.as_ref().unwrap().jobs[0].key;
         let running = app.ci.detail.as_ref().unwrap().jobs[2].key;
         app.ci.select_job(Some(completed));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|f| {
+                crate::ui::draw(f, &mut app);
+            })
+            .unwrap();
+        app.ci.toggle_group(GroupId::Output);
         let old = app.ci_next().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let joined = Arc::new(AtomicBool::new(false));
@@ -39,6 +47,7 @@ fn changing_job_to_no_read_cancels_and_joins_the_owned_lane_and_rejects_queued_c
                 .send((old, Ok(Reply::Log(Log::parse(b"obsolete")))))
                 .unwrap();
             ended.store(true, Ordering::Relaxed);
+            crate::github::ci_logs::Store::default()
         });
         started.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.active = Some(Active {

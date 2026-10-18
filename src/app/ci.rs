@@ -175,16 +175,49 @@ impl App {
         }
         match (request.read, result) {
             (Read::Summary, Ok(Reply::Summary(summary))) => {
+                let picker_anchor = self
+                    .ci
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.run_picker.as_ref())
+                    .map(|p| {
+                        let runs = self.ci_summary().map(|s| &s.runs);
+                        (
+                            runs.and_then(|r| r.get(p.scroll.top)).map(|r| r.key.id),
+                            runs.and_then(|r| r.iter().position(|r| Some(r.key.id) == p.selected))
+                                .is_some_and(|i| p.scroll.contains(i)),
+                        )
+                    });
                 if self
                     .ci
                     .view
                     .as_ref()
-                    .is_some_and(|v| v.run.is_none() && v.check.is_none())
+                    .is_some_and(|v| v.run.is_none() && v.check.is_none() && v.run_picker.is_none())
                     && let Some(run) = summary.runs.first()
                 {
                     self.ci.select_run(run.key);
                 }
                 self.install_ci_summary(summary);
+                if let Some((top, visible)) = picker_anchor {
+                    let runs = self
+                        .ci_summary()
+                        .map(|s| s.runs.iter().map(|r| r.key.id).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    if let Some(p) = self.ci.view.as_mut().and_then(|v| v.run_picker.as_mut()) {
+                        if p.selected.is_none() {
+                            p.selected = runs.first().copied();
+                        }
+                        p.scroll.top = top
+                            .and_then(|id| runs.iter().position(|r| *r == id))
+                            .unwrap_or(0);
+                        if visible && let Some(i) = runs.iter().position(|r| Some(*r) == p.selected)
+                        {
+                            p.scroll.reveal(i, runs.len());
+                        } else {
+                            p.scroll.resize(p.scroll.height, runs.len());
+                        }
+                    }
+                }
             }
             (Read::Detail(key), Ok(Reply::Detail(detail)))
                 if detail.run.key == key && detail.run.head == request.context.head =>
@@ -289,6 +322,65 @@ impl App {
                 self.ci.log = Some((key, log));
                 self.ci.error = None;
             }
+            (Read::Output(output), Ok(Reply::Output(page))) => {
+                if let Some(view) = &mut self.ci.view {
+                    if let Some(old) = view.output_pages.get(&output.output)
+                        && old.start != page.start
+                    {
+                        let history = view.page_history.entry(output.output).or_default();
+                        if history.last() == Some(&page.start) {
+                            history.pop();
+                        } else {
+                            history.push(old.start);
+                        }
+                        view.groups.retain(|id, _| match (output.output, id) {
+                            (crate::ci::OutputId::Job, crate::ci::GroupId::Line(_)) => false,
+                            (
+                                crate::ci::OutputId::Step { number, .. },
+                                crate::ci::GroupId::StepLine(n, _),
+                            ) => number != *n,
+                            _ => true,
+                        });
+                        if view.page_reveal_pending
+                            && view
+                                .selected_group
+                                .is_some_and(|id| match (output.output, id) {
+                                    (
+                                        crate::ci::OutputId::Job,
+                                        crate::ci::GroupId::Output | crate::ci::GroupId::Line(_),
+                                    ) => true,
+                                    (
+                                        crate::ci::OutputId::Step { number, .. },
+                                        crate::ci::GroupId::Step(n)
+                                        | crate::ci::GroupId::StepLine(n, _),
+                                    ) => number == n,
+                                    _ => false,
+                                })
+                        {
+                            view.reveal_output = Some(output.output.group());
+                            view.selected_group = Some(output.output.group());
+                        }
+                    }
+                    view.output_errors.remove(&output.output);
+                    // Bounded parsed retention, independent of disk spools.
+                    if view.output_pages.len() >= 4
+                        && !view.output_pages.contains_key(&output.output)
+                        && let Some(old) = view.output_pages.keys().next().copied()
+                    {
+                        view.output_pages.remove(&old);
+                        view.page_history.remove(&old);
+                        view.output_errors.remove(&old);
+                        view.groups.insert(old.group(), false);
+                    }
+                    view.output_pages.insert(output.output, page);
+                }
+                self.ci.error = None;
+            }
+            (Read::Output(output), Err(error)) => {
+                if let Some(view) = &mut self.ci.view {
+                    view.output_errors.insert(output.output, safe_text(&error));
+                }
+            }
             (read, Err(error)) => self.ci.error = Some((read, safe_text(&error))),
             (read, _) => self.ci.error = Some((read, "CI returned a mismatched response".into())),
         }
@@ -322,20 +414,38 @@ impl App {
                 5
             };
             if let Some(view) = &self.ci.view {
-                if let Some(job) = view.job
-                    && self.ci.log.as_ref().is_none_or(|(key, _)| *key != job)
-                    && !self
-                        .ci
-                        .error
-                        .as_ref()
-                        .is_some_and(|(read, _)| *read == Read::Log(job))
-                    && self.ci.detail.as_ref().is_some_and(|d| {
-                        d.jobs
-                            .iter()
-                            .any(|j| j.key == job && j.status.may_have_log())
-                    })
+                if let Some(job) = self
+                    .ci
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.jobs.iter().find(|j| Some(j.key) == view.job))
+                    .filter(|j| j.status.may_have_log())
                 {
-                    return self.ci_request(context, Read::Log(job));
+                    let outputs = job
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.status.may_have_log())
+                        .map(|(position, s)| crate::ci::OutputId::Step {
+                            number: s.number,
+                            position,
+                        })
+                        .chain(std::iter::once(crate::ci::OutputId::Job));
+                    for output in outputs {
+                        if view.groups.get(&output.group()).copied().unwrap_or(false)
+                            && !view.output_pages.contains_key(&output)
+                            && !view.output_errors.contains_key(&output)
+                        {
+                            return self.ci_request(
+                                context,
+                                Read::Output(crate::ci::OutputRequest {
+                                    job: job.key,
+                                    output,
+                                    start: 0,
+                                }),
+                            );
+                        }
+                    }
                 }
                 if let Some(run) = view.run
                     && self.ci.detail_at.elapsed() >= Duration::from_secs(delay)
@@ -370,6 +480,7 @@ impl App {
             read,
         };
         self.ci.pending = Some(request.clone());
+        self.ci.revision += 1;
         Some(request)
     }
     pub fn ci_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -383,6 +494,50 @@ impl App {
             return Ok(());
         }
         if self.input_suspended {
+            return Ok(());
+        }
+        if self
+            .ci
+            .view
+            .as_ref()
+            .is_some_and(|v| v.run_picker.is_some())
+        {
+            let runs = self
+                .ci_summary()
+                .map(|s| s.runs.iter().map(|r| r.key).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let picker = self.ci.view.as_mut().unwrap().run_picker.as_mut().unwrap();
+            match key.code {
+                KeyCode::Esc => self.ci.view.as_mut().unwrap().run_picker = None,
+                KeyCode::Enter => {
+                    let chosen = runs
+                        .iter()
+                        .find(|k| picker.scroll.height > 0 && Some(k.id) == picker.selected)
+                        .copied();
+                    self.ci.view.as_mut().unwrap().run_picker = None;
+                    if let Some(run) = chosen {
+                        self.ci.select_run(run);
+                    }
+                }
+                KeyCode::Down | KeyCode::Up | KeyCode::Char('j' | 'k') => {
+                    let i = runs
+                        .iter()
+                        .position(|k| Some(k.id) == picker.selected)
+                        .unwrap_or(0);
+                    let i = i
+                        .saturating_add_signed(
+                            if matches!(key.code, KeyCode::Down | KeyCode::Char('j')) {
+                                1
+                            } else {
+                                -1
+                            },
+                        )
+                        .min(runs.len().saturating_sub(1));
+                    picker.selected = runs.get(i).map(|k| k.id);
+                    picker.scroll.reveal(i, runs.len());
+                }
+                _ => {}
+            }
             return Ok(());
         }
         match key.code {
@@ -412,25 +567,40 @@ impl App {
                 );
             }
             KeyCode::Char('[' | ']') => {
-                let runs = self.ci_summary().map(|s| &s.runs);
-                if let Some(runs) = runs.filter(|r| !r.is_empty()) {
-                    let current = self.ci.view.as_ref().and_then(|v| v.run).map(|k| k.id);
-                    let i = runs
-                        .iter()
-                        .position(|r| Some(r.key.id) == current)
-                        .unwrap_or(0);
-                    let i = i
-                        .saturating_add_signed(if key.code == KeyCode::Char(']') {
-                            1
-                        } else {
-                            -1
-                        })
-                        .min(runs.len() - 1);
-                    if current != Some(runs[i].key.id) {
-                        self.ci.select_run(runs[i].key);
+                let limit = self.ci.view.as_ref().map_or(200, |v| {
+                    if v.sidebar_limit == 0 {
+                        200
+                    } else {
+                        v.sidebar_limit.max(16)
                     }
+                });
+                self.set_sidebar_width(
+                    self.prefs
+                        .sidebar_width
+                        .min(limit)
+                        .saturating_add_signed(if key.code == KeyCode::Char(']') {
+                            4
+                        } else {
+                            -4
+                        })
+                        .min(limit),
+                );
+                self.save_preferences()?;
+            }
+            KeyCode::Char('w') => {
+                let first = self
+                    .ci_summary()
+                    .and_then(|s| s.runs.first())
+                    .map(|r| r.key.id);
+                if let Some(view) = &mut self.ci.view {
+                    view.run_picker = Some(crate::ci::RunPicker {
+                        selected: view.run.map(|r| r.id).or(first),
+                        reveal: true,
+                        ..Default::default()
+                    });
                 }
             }
+            KeyCode::Char(',' | '.') => self.ci.page_output(key.code == KeyCode::Char('.')),
             KeyCode::Char('{' | '}') => {
                 if let Some(mut run) = self.ci.view.as_ref().and_then(|v| v.run) {
                     let latest = self
@@ -494,6 +664,7 @@ impl App {
                 }
             }
             KeyCode::Char('z' | 'Z') => {
+                self.ci.fold_loaded(key.code == KeyCode::Char('Z'));
                 if let (Some(view), Some((_, log))) = (&mut self.ci.view, &self.ci.log) {
                     let open = key.code == KeyCode::Char('Z');
                     view.groups = log

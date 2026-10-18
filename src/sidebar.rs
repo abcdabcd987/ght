@@ -187,6 +187,11 @@ pub fn entries_with_ci(
                 target: Target::Ci(check.id),
             });
         }
+    } else {
+        out.push(Entry {
+            content: Content::Label("CI · loading…".into()),
+            target: Target::Section(Section::Ci),
+        });
     }
     out.push(Entry {
         content: Content::Label("Changed files · [comments]".into()),
@@ -233,7 +238,14 @@ pub fn entries_with_ci(
         target: Target::Divider,
     });
     out.push(Entry {
-        content: Content::Label("Activity".into()),
+        content: Content::Label(
+            match pr.discussion_state {
+                crate::domain::DiscussionState::Loading => "Activity · loading…",
+                crate::domain::DiscussionState::Partial => "Activity · partial / unavailable",
+                crate::domain::DiscussionState::Complete => "Activity",
+            }
+            .into(),
+        ),
         target: Target::Section(Section::Discussion),
     });
     for (index, entry) in pr.discussion.iter().enumerate() {

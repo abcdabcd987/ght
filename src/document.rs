@@ -456,6 +456,8 @@ pub fn build_folded(
     }
     if let Some(ci) = &pr.ci {
         rows.extend(ci_rows(ci, width, theme));
+    } else {
+        rows.extend(ci_rows(&crate::ci::Summary::default(), width, theme));
     }
     // Put secondary discussion after changes: arriving comments cannot push the
     // diff away from the cursor, and the initial reading path stays short.

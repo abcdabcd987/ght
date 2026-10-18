@@ -46,6 +46,7 @@ fn jobs(key: RunKey) -> Vec<Job> {
                 id: key.id * 100 + key.attempt * 10 + i as u64 + 1,
             },
             name: name.into(),
+            archive_name: Some(name.into()),
             status,
             check_id: Some(1000 + i as u64),
             runner: "ubuntu-latest".into(),
@@ -82,6 +83,33 @@ pub fn reply(request: &Request) -> Result<Reply, String> {
         attempt: 2,
     };
     match request.read {
+        Read::Output(output) => {
+            let title = match output.output {
+                OutputId::Job => "Whole job".to_string(),
+                OutputId::Step { number, .. } => jobs(output.job.run)
+                    .into_iter()
+                    .find(|j| j.key == output.job)
+                    .and_then(|j| j.steps.into_iter().find(|s| s.number == number))
+                    .map_or("Step".into(), |s| s.name),
+            };
+            let mut bytes = format!(
+                "2026-10-17T18:20:00Z SAMPLE · {title}\n2026-10-17T18:20:00.125Z ##[group]Command output\n"
+            );
+            for i in 1..=60 {
+                bytes.push_str(&format!(
+                    "2026-10-17T18:20:{:02}Z sample_line_{i:03} · completed\n",
+                    i % 60
+                ));
+            }
+            bytes.push_str("2026-10-17T18:21:00Z ##[endgroup]\n2026-10-17T18:21:01Z SAMPLE END\n");
+            Ok(Reply::Output(OutputPage {
+                log: Log::parse(bytes.as_bytes()),
+                start: 0,
+                next: None,
+                total: bytes.len() as u64,
+                source: "SAMPLE step output · not live data".into(),
+            }))
+        }
         Read::Summary => Ok(Reply::Summary(Summary {
             loaded: true,
             checks: jobs(latest)

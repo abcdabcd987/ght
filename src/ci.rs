@@ -222,6 +222,8 @@ pub struct Job {
     pub runner: String,
     pub started: String,
     pub completed: String,
+    /// None if the raw remote name cannot safely identify an archive folder.
+    pub archive_name: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Detail {
@@ -236,6 +238,27 @@ pub const LOG_LINE_CHARS: usize = 8_192;
 pub enum GroupId {
     Output,
     Line(usize),
+    Step(u64),
+    StepLine(u64, usize),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OutputId {
+    Job,
+    Step { number: u64, position: usize },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputRequest {
+    pub job: JobKey,
+    pub output: OutputId,
+    pub start: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputPage {
+    pub log: Log,
+    pub start: u64,
+    pub next: Option<u64>,
+    pub total: u64,
+    pub source: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogGroup {
@@ -256,6 +279,19 @@ pub struct Log {
 }
 impl Log {
     pub fn parse(bytes: &[u8]) -> Self {
+        Self::parse_from(bytes, None, true).0
+    }
+    pub fn first_timestamp(bytes: &[u8]) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        Self::parse_from(bytes, None, true).1
+    }
+    pub fn parse_at(bytes: &[u8], origin: Option<chrono::DateTime<chrono::FixedOffset>>) -> Self {
+        Self::parse_from(bytes, origin, false).0
+    }
+    fn parse_from(
+        bytes: &[u8],
+        mut origin: Option<chrono::DateTime<chrono::FixedOffset>>,
+        discover: bool,
+    ) -> (Self, Option<chrono::DateTime<chrono::FixedOffset>>) {
         // Capture is separately bounded by the process boundary. Bound decoded
         // work before parsing controls; no ZIP extraction or terminal execution.
         let mut truncated = bytes.len() > LOG_BYTES;
@@ -287,7 +323,6 @@ impl Log {
             lines.push(line);
         }
         let mut elapsed = Vec::new();
-        let mut origin = None;
         let mut groups: Vec<LogGroup> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
         let mut group_ends = BTreeSet::new();
@@ -304,7 +339,10 @@ impl Log {
                     .map(|time| (time, rest.to_string()))
             });
             elapsed.push(timestamp.and_then(|(time, rest)| {
-                let first = *origin.get_or_insert(time);
+                if origin.is_none() && discover {
+                    origin = Some(time);
+                }
+                let first = origin?;
                 let micros = time.signed_duration_since(first).num_microseconds()?;
                 *line = rest;
                 Some(micros)
@@ -331,13 +369,16 @@ impl Log {
                 group_ends.insert(i);
             }
         }
-        Self {
-            lines,
-            truncated,
-            elapsed,
-            groups,
-            group_ends,
-        }
+        (
+            Self {
+                lines,
+                truncated,
+                elapsed,
+                groups,
+                group_ends,
+            },
+            origin,
+        )
     }
     /// Raw line identities survive folds. Only matched end markers disappear.
     pub fn visible(&self, overrides: &BTreeMap<GroupId, bool>, default_open: bool) -> Vec<usize> {
@@ -389,6 +430,7 @@ pub enum Read {
     Summary,
     Detail(RunKey),
     Log(JobKey),
+    Output(OutputRequest),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -400,6 +442,13 @@ pub enum Reply {
     Summary(Summary),
     Detail(Detail),
     Log(Log),
+    Output(OutputPage),
+}
+#[derive(Default)]
+pub struct RunPicker {
+    pub selected: Option<u64>,
+    pub scroll: crate::viewport::Scroll,
+    pub reveal: bool,
 }
 #[derive(Default)]
 pub struct View {
@@ -418,6 +467,14 @@ pub struct View {
     pub selected_group: Option<GroupId>,
     pub group_rows: Vec<(GroupId, usize)>,
     pub groups_default_open: bool,
+    pub run_picker: Option<RunPicker>,
+    pub output_pages: BTreeMap<OutputId, OutputPage>,
+    pub output_errors: BTreeMap<OutputId, String>,
+    pub page_history: BTreeMap<OutputId, Vec<u64>>,
+    pub reveal_output: Option<GroupId>,
+    pub follow_output: Option<OutputId>,
+    pub sidebar_limit: u16,
+    pub page_reveal_pending: bool,
 }
 pub struct Standalone {
     pub run: Run,
@@ -490,6 +547,9 @@ impl State {
         view.horizontal = 0;
         view.follow = true;
         view.groups.clear();
+        view.output_pages.clear();
+        view.output_errors.clear();
+        view.page_history.clear();
         view.selected_group = None;
         view.group_rows.clear();
         view.groups_default_open = self.detail.as_ref().is_some_and(|d| {
@@ -500,25 +560,32 @@ impl State {
         self.log = None;
         self.error = None;
         self.pending = None;
-        self.next = job
-            .filter(|key| {
-                self.detail.as_ref().is_some_and(|d| {
-                    d.jobs
-                        .iter()
-                        .any(|j| j.key == *key && j.status.may_have_log())
-                })
-            })
-            .map(Read::Log);
+        view.follow = false;
+        view.selected_group = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.jobs.iter().find(|j| Some(j.key) == job))
+            .and_then(|j| j.steps.first())
+            .map(|s| GroupId::Step(s.number));
+        self.next = None; // Metadata is useful without downloading any output.
     }
     pub fn wants(&self, read: Read) -> bool {
         match read {
             Read::Summary => true,
             Read::Detail(key) => self.view.as_ref().is_some_and(|v| v.run == Some(key)),
             Read::Log(key) => self.view.as_ref().is_some_and(|v| v.job == Some(key)),
+            Read::Output(request) => self.view.as_ref().is_some_and(|v| {
+                v.job == Some(request.job)
+                    && v.groups
+                        .get(&request.output.group())
+                        .copied()
+                        .unwrap_or(v.groups_default_open)
+            }),
         }
     }
     pub fn scroll(&mut self, amount: isize) {
         if let Some(view) = &mut self.view {
+            view.page_reveal_pending = false;
             view.follow = false;
             view.scroll.scroll(amount, view.len);
         }
@@ -539,12 +606,63 @@ impl State {
         view.follow = false;
         view.scroll.reveal(row, view.len);
         self.revision += 1;
+        let output = match group {
+            GroupId::Output => Some(OutputId::Job),
+            GroupId::Step(number) => self
+                .detail
+                .as_ref()
+                .and_then(|d| d.jobs.iter().find(|j| Some(j.key) == view.job))
+                .and_then(|j| j.steps.iter().position(|s| s.number == number))
+                .map(|position| OutputId::Step { number, position }),
+            _ => None,
+        };
+        if let Some(output) = output {
+            let eligible = self
+                .detail
+                .as_ref()
+                .and_then(|d| d.jobs.iter().find(|j| Some(j.key) == view.job))
+                .is_some_and(|j| {
+                    j.status.may_have_log()
+                        && match output {
+                            OutputId::Job => true,
+                            OutputId::Step { number, .. } => j
+                                .steps
+                                .iter()
+                                .any(|s| s.number == number && s.status.may_have_log()),
+                        }
+                });
+            if !open && eligible && !view.output_pages.contains_key(&output) {
+                view.output_errors.remove(&output);
+                if let Some(job) = view.job {
+                    self.next = Some(Read::Output(OutputRequest {
+                        job,
+                        output,
+                        start: 0,
+                    }));
+                    self.pending = None;
+                }
+            } else if open
+                && (self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.read,Read::Output(p) if p.output==output))
+                    || self
+                        .next
+                        .is_some_and(|r| matches!(r,Read::Output(p) if p.output==output)))
+            {
+                self.pending = None;
+                self.next = None;
+            }
+        }
     }
     pub fn follow_tail(&mut self) {
         if let Some(view) = &mut self.view {
             view.follow = true;
             view.scroll.scroll(isize::MAX, view.len);
-            view.groups.insert(GroupId::Output, true);
+            // Follow only already loaded output, never fetch every folded step.
+            if self.log.is_some() {
+                view.groups.insert(GroupId::Output, true);
+            }
             if let Some((_, log)) = &self.log {
                 let last = (0..log.lines.len())
                     .rev()
@@ -555,7 +673,126 @@ impl State {
                     }
                 }
             }
+            let preferred = view.selected_group.and_then(|g| {
+                view.output_pages
+                    .keys()
+                    .find(|o| match (o, g) {
+                        (OutputId::Job, GroupId::Output | GroupId::Line(_)) => true,
+                        (
+                            OutputId::Step { number, .. },
+                            GroupId::Step(n) | GroupId::StepLine(n, _),
+                        ) => *number == n,
+                        _ => false,
+                    })
+                    .copied()
+            });
+            view.follow_output = preferred.or_else(|| {
+                view.output_pages
+                    .keys()
+                    .rev()
+                    .find(|o| view.groups.get(&o.group()) == Some(&true))
+                    .copied()
+            });
+            if let Some(output) = view.follow_output
+                && let Some(page) = view.output_pages.get(&output)
+            {
+                view.groups.insert(output.group(), true);
+                if let Some(last) = (0..page.log.lines.len())
+                    .rev()
+                    .find(|i| !page.log.group_ends.contains(i))
+                {
+                    for g in &page.log.groups {
+                        if g.start <= last && last < g.end {
+                            view.groups
+                                .insert(output.line(page.start as usize + g.start), true);
+                        }
+                    }
+                }
+            }
             self.revision += 1;
+        }
+    }
+    pub fn fold_loaded(&mut self, open: bool) {
+        let Some(view) = &mut self.view else { return };
+        for (id, _) in &view.group_rows {
+            view.groups.insert(
+                *id,
+                open && !matches!(id, GroupId::Step(_) | GroupId::Output),
+            );
+        }
+        for (output, page) in &view.output_pages {
+            view.groups.insert(output.group(), open);
+            for group in &page.log.groups {
+                view.groups
+                    .insert(output.line(page.start as usize + group.start), open);
+            }
+        }
+        view.follow = false;
+        self.revision += 1;
+    }
+    pub fn page_output(&mut self, next: bool) {
+        let Some(view) = &mut self.view else { return };
+        let Some(output) = view.selected_group.and_then(|g| match g {
+            GroupId::Output | GroupId::Line(_) => Some(OutputId::Job),
+            GroupId::Step(n) | GroupId::StepLine(n, _) => self
+                .detail
+                .as_ref()?
+                .jobs
+                .iter()
+                .find(|j| Some(j.key) == view.job)?
+                .steps
+                .iter()
+                .position(|s| s.number == n)
+                .map(|position| OutputId::Step {
+                    number: n,
+                    position,
+                }),
+        }) else {
+            return;
+        };
+        let Some(page) = view.output_pages.get(&output) else {
+            return;
+        };
+        if !view.groups.get(&output.group()).copied().unwrap_or(false) {
+            return;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|r| matches!(r.read,Read::Output(p) if p.output==output))
+            || self
+                .next
+                .is_some_and(|r| matches!(r,Read::Output(p) if p.output==output))
+        {
+            return;
+        }
+        let start = if next {
+            page.next
+        } else {
+            view.page_history
+                .get(&output)
+                .and_then(|v| v.last().copied())
+        };
+        if let (Some(start), Some(job)) = (start, view.job) {
+            view.page_reveal_pending = true;
+            view.follow = false;
+            self.pending = None;
+            self.next = Some(Read::Output(OutputRequest { job, output, start }));
+            self.revision += 1;
+        }
+    }
+}
+impl OutputId {
+    pub fn group(self) -> GroupId {
+        match self {
+            Self::Job => GroupId::Output,
+            Self::Step { number, .. } => GroupId::Step(number),
+        }
+    }
+    pub fn line(self, line: usize) -> GroupId {
+        match self {
+            Self::Job => GroupId::Line(line),
+            Self::Step { number, .. } => GroupId::StepLine(number, line),
         }
     }
 }
