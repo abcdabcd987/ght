@@ -155,6 +155,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `w` in CI | Focus the integrated runs/attempts/jobs tree for the loaded commit |
 | `Tab`, `j` / `k`, `Enter` in CI | Switch tree/content focus; select exact tree item; toggle run/attempt or focus job content |
 | `r` / `Ctrl+r` in CI | Retry the visible output failure, failed metadata, or selected check report; never refresh PR drafts |
+| `s` / `S` on a run Summary | Read runtime job summaries / review cookie access; initial approval lasts this session; `x` inside the dialog revokes |
 | `End` in CI content | Follow log tail; Up/Home/PageUp/wheel pauses, resize does not resume; in the tree, page/Home/End scroll only the tree |
 | `n` / `N`, `Space` / `Enter` in CI logs | Select next/previous visible group; toggle its fold (or click the header) |
 | `z` / `Z` in CI logs | Collapse / expand already loaded groups, without downloading every step |
@@ -345,10 +346,13 @@ report refresh while keeping old content visible. These Checks fields are **not*
 runtime `GITHUB_STEP_SUMMARY`.
 
 On a **run Summary**, **s** opens a consent dialog for runtime job-summary
-Markdown. Choose Chrome/a supported Chromium browser (including Comet), Safari's
-default profile on macOS, or `GHT_GITHUB_USER_SESSION`. Read the explanation and
-press **y** for one exact run/attempt read. **Every read asks**, even with the
-environment variable supplied; Escape declines and Ctrl+g cancels. Native imports
+Markdown. All detected browser sources appear together, with Left/Right or click
+selection: Chrome/Chromium browsers (including Comet), Safari's default profile
+on macOS, or `GHT_GITHUB_USER_SESSION`. Read the one-page explanation and press
+**y** to allow **this ght session**. Initial approval is required even with the
+environment variable supplied; later **s** reads reuse permission. **S** reopens
+cookie access; **x** there revokes it. Changing source/profile/account requires
+approval again. Escape declines and Ctrl+g cancels the read. Native imports
 may require Keychain/keyring access; Safari may require Full Disk Access.
 The browser credential is account-wide, not read-only. Requests are GET-only to
 github.com with redirects disabled, and the session must match the `gh` account.

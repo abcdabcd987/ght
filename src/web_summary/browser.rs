@@ -99,18 +99,7 @@ pub(super) fn import(source: Source, profile: &str) -> Result<Zeroizing<String>>
             && !profile.chars().any(char::is_control),
         "Use a profile directory name such as Default or Profile 1, not a path."
     );
-    let id = match source {
-        Source::Chrome => "chrome",
-        Source::Chromium => "chromium",
-        Source::Brave => "brave",
-        Source::Edge => "edge",
-        Source::Vivaldi => "vivaldi",
-        Source::Arc => "arc",
-        Source::Opera => "opera",
-        Source::Safari => "safari",
-        Source::Comet => "comet",
-        Source::Environment => unreachable!(),
-    };
+    let id = source.id();
     // Comet is not registered in the pinned library. Use its explicit legacy
     // adapter with ONE known key identity; never probe other browser keys.
     let result = if source == Source::Safari {
@@ -119,7 +108,9 @@ pub(super) fn import(source: Source, profile: &str) -> Result<Zeroizing<String>>
             "Safari is available only on macOS"
         );
         let home = PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is unavailable"))?,
+            std::env::var_os("HOME")
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("HOME is unavailable"))?,
         );
         let path = [
             home.join("Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"),
@@ -135,16 +126,9 @@ pub(super) fn import(source: Source, profile: &str) -> Result<Zeroizing<String>>
         )
         .map_err(|_| ())
     } else if source == Source::Comet {
-        let home =
-            std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is unavailable"))?;
-        let root = if cfg!(target_os = "macos") {
-            PathBuf::from(home).join("Library/Application Support/Comet")
-        } else {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(home).join(".config"))
-                .join("comet")
-        };
+        let root = super::detection::Locations::environment()
+            .comet_root(std::env::consts::OS)
+            .ok_or_else(|| anyhow::anyhow!("Comet configuration directory is unavailable"))?;
         let dir = root.join(profile);
         let path = [dir.join("Network/Cookies"), dir.join("Cookies")].into_iter()
             .find(|p| p.is_file()).ok_or_else(|| anyhow::anyhow!(

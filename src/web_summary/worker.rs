@@ -77,6 +77,20 @@ impl Worker {
         {
             return;
         }
+        if !app
+            .web_summary
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.allows(&self.repo.to_string(), &request))
+        {
+            app.web_summary.receive(
+                request,
+                Err("Session permission changed. Press S to review cookie access.".into()),
+            );
+            app.status = "Web-summary session permission is not valid.".into();
+            app.ci.revision += 1;
+            return;
+        }
         if self.host != "github.com" || app.demo {
             let message = if app.demo {
                 "Demo mode never reads browser cookies or the network."

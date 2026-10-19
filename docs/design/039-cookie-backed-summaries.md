@@ -5,11 +5,24 @@
 Open CI and select a **run Summary**, then press/click **s**. The dialog explains
 why the web session is needed, what local data may be accessed, the account-wide
 credential risk, the exact repository/run/attempt/account, OS permissions, the
-environment alternative, and the GET-only use. Read/scroll the explanation, choose
-a source with Left/Right, optionally press **p** to edit the Chromium **directory
-name** (`Default`, `Profile 1`, etc.), then **y** authorizes **one read**.
+environment alternative, and the GET-only use. The disclosure fits on one page,
+with bold/background section labels. All detected browser sources are visible;
+Left/Right or a click selects a highlighted source. Optionally press **p** to edit
+the Chromium **directory name** (`Default`, `Profile 1`, etc.), then **y** authorizes
+summary reads for **this ght session**.
 Enter never authorizes; Escape declines. Environment input does **not** bypass
-the dialog. Each new read/retry asks again. No automatic summary polling.
+the initial dialog. Subsequent **s** reads/retries reuse permission for the same
+repository/account/source/profile, across selected runs and attempts. No automatic
+summary polling. **S** opens cookie-access settings; **x** there revokes permission
+and cancels any active read. A different source/profile/account needs approval.
+Permission is memory-only and disappears when ght exits.
+
+This session-scoped policy supersedes the original per-read approval requirement,
+at the user's explicit request. It remembers permission, **not imported cookies**:
+each read still has an isolated reader, and OS Keychain/keyring prompts remain
+under the operating system's control. Very small terminals or unusually long
+identities require resizing; hidden disclosure cannot be approved by scrolling
+past it. No scroll-to-end ritual is needed.
 
 The existing summary page renders a bounded Markdown snapshot below Checks
 output. This is the job-level `GITHUB_STEP_SUMMARY` source, not Checks output and
@@ -25,9 +38,16 @@ cannot update the new view. Successful content remains readable if a retry fails
 | Comet | Explicit Comet adapter, Keychain | Explicit `.config/comet` adapter, keyring; only if such an installation exists |
 | Arc | Native store + Keychain | Not offered |
 | Safari | Default-profile binarycookies only | Not offered; Safari has no Linux implementation |
-| Environment | Supported, still asks | Supported, still asks |
+| Environment | Supported, initial approval | Supported, initial approval |
 
-Browser discovery/decryption uses pinned **rookie-cookies 0.6.0** (MIT), with
+The selector shows only detected local browser-data roots (or Safari's public
+application bundle), plus the environment alternative. Inventory uses directory
+metadata only: no profile enumeration, cookie database reads, or key access.
+It reuses the pinned library's embedded path definitions, including supported
+channels/Snap/Flatpak roots, and mirrors its nonempty XDG/Chrome config overrides.
+Nonstandard profile roots may need the environment fallback.
+
+Approved profile discovery/decryption uses pinned **rookie-cookies 0.6.0** (MIT), with
 default/app-bound features disabled. Registry adapters select the named profile,
 not all profiles. Comet's explicit adapter uses:
 
@@ -85,11 +105,13 @@ pipe to the reader. The shared command boundary also strips it defensively.
 
 ## Component and security boundaries
 
-- `web_summary::State`: only consent intent, exact identity, pending/error and
-  Markdown results; never credentials. No persisted opt-in.
+- `web_summary::State`: session grant, consent intent, exact identity, pending/error
+  and Markdown results; never credentials. No persisted opt-in.
+- `web_summary::detection`: metadata-only inventory and shared Comet root resolution.
 - `app/web_summary`: modal input, explicit approval, stale-target gate.
 - `web_summary::Worker`: owns the captured environment value, starts a single
-  one-shot child only after approval, handles cancellation/stale replies.
+  one-shot child only under a matching session grant, handles cancellation/stale
+  replies. It rechecks repository/account/source/profile before every launch.
 - `web_summary::child`: hidden piped protocol, refuses terminal stdin/stdout,
   caps input at 1 MiB, never returns imported credentials.
 - `web_summary::browser`: selected browser only, native decryption or environment.
@@ -98,7 +120,7 @@ pipe to the reader. The shared command boundary also strips it defensively.
 - `web_summary::reader`: private HTTPS GET-only client for `github.com`, redirects
   disabled, in-memory cookie jar honoring response cookie updates, no telemetry,
   no arbitrary URL method and no subprocess cookie argv.
-- `ui/web_summary`: scrollable disclosure and normal Markdown display. Untrusted
+- `ui/web_summary`: one-page disclosure and normal Markdown display. Untrusted
   Markdown never becomes an executable command or an authored mouse shortcut.
 
 Native browser extraction can inspect profile metadata and read/copy a whole
@@ -135,7 +157,8 @@ long-term cookie-lifetime qualification.
 macOS CI compiles the native backend and runs the synthetic summary/worker
 tests; it does not read real browser stores or query a real Keychain.
 
-Local Linux validation (2026-10-19 UTC): `cargo fmt --check`,
+Initial implementation baseline `a829132` (before the session-policy/UI revision):
+local Linux validation (2026-10-19 UTC) passed `cargo fmt --check`,
 `cargo clippy --locked --all-targets -- -D warnings`,
 `cargo test --locked --all-targets` (**369 passed, 2 ignored, zero failures**),
 `cargo build --release --locked`, and all four `tests/pty_smoke.py` groups passed.
@@ -152,7 +175,36 @@ for wrapping, overflow, reachability and contrast.
 Real cookie-store/keychain/keyring imports have **not** been exercised against a
 signed-in personal browser on either OS in this implementation pass. The earlier
 HTTP investigation used a separately exported cookie, not this Rust importer.
-The macOS CI job's result is separate from these local results.
+The initial implementation's [hosted Linux and macOS checks](https://github.com/abcdabcd987/ght/actions/runs/39202278442)
+also passed.
+
+### Session-permission and compact-consent revision
+
+Local Linux validation (2026-10-19 UTC) passed formatting, strict all-target
+Clippy, all-target tests (**377 passed, 2 ignored, zero failures**), the locked
+release build, and all four release-binary PTY smoke groups. The summary-specific
+suite has 17 tests, including metadata-only detection with synthetic filesystem
+roots, config-root equivalence, scoped grants, rejection before effects, styled
+mouse shortcuts, and all ten possible source choices fitting at **80×24**.
+
+Independent offline PTY review additionally verified:
+
+- 80×24: all seven Linux browser sources plus Environment, one-page disclosure,
+  styled labels, arrows/mouse, distinct selection/hover, session reuse,
+  revocation and fresh approval after restart;
+- 86×29: only synthetic Chrome/Comet detected, and the missing-environment error
+  leaves the explanation and source selector reachable;
+- 55×12 → 80×24: hidden disclosure cannot be approved, resizing restores approval;
+- 160×48: the summary body's `s` keycap has bold/background styling and opens the
+  same dialog by mouse.
+
+Every tested normal exit restored terminal settings. These checks used empty
+browser-directory fixtures and synthetic environment input, never personal
+cookies or OS keys. Native dark/light screenshots were visually inspected.
+The byte-stream smoke's revoke assertion explicitly repaints before matching
+the full status; unchanged terminal cells are not required to be re-emitted.
+Hosted results for this revision are recorded separately in the evidence bundle;
+the earlier green workflow is not evidence for these newer changes.
 
 ### Comet macOS acceptance
 
@@ -160,13 +212,14 @@ The macOS CI job's result is separate from these local results.
 2. Run `target/release/ght OWNER/REPO` and open a completed CI run with a known
    runtime summary. Select the run Summary, then **s**.
 3. Choose Comet, profile `Default` (or the directory named in `comet://version`'s
-   Profile Path), scroll the disclosure, then **y**.
+   Profile Path), read the one-page disclosure, then **y**.
 4. Approve the **Comet Safe Storage** Keychain request only when it was triggered
    by the ght build you intended; macOS may name its `security` helper in the
    prompt. Prefer a one-time approval rather than “Always Allow” for testing.
    A denial should produce a readable error, not switch to Chrome or another profile.
 5. Check the expected Markdown and exact attempt. Try Escape before consent,
-   a second read, Ctrl+g during a read, and a different GitHub profile.
+   a second read (no new ght popup), Ctrl+g during a read, **S** then **x** to
+   revoke, and **S** to choose a different GitHub profile (new approval).
 6. If import fails, report the **non-secret error**, macOS/Comet version and
    profile directory. Do not send a cookie or keychain password. The manual
    environment alternative can separate importer issues from HTTP-reader issues.

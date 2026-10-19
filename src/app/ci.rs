@@ -777,6 +777,10 @@ impl App {
             self.open_web_summary();
             return Ok(());
         }
+        if key.code == KeyCode::Char('S') && !ctrl {
+            self.configure_web_summary();
+            return Ok(());
+        }
         if ctrl && key.code == KeyCode::Char('g') {
             self.web_summary.cancel();
             self.status = "Web summary read cancelled.".into();

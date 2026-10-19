@@ -48,6 +48,7 @@ pub struct Geometry {
     pub review_submit: Rect,
     pub review_cancel: Rect,
     pub review_composer: Rect,
+    pub web_summary_sources: [Option<Rect>; 10],
     pub(crate) shortcuts: [Option<pointer::ShortcutHit>; 32],
     pub add_comment: Option<(Rect, usize, Side)>,
     pub ci_revision: u64,
@@ -2403,14 +2404,15 @@ pub fn mouse(
         return None;
     }
     if app.web_summary.dialog.is_some() {
-        match mouse.kind {
-            MouseEventKind::ScrollDown => {
-                app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-            }
-            MouseEventKind::ScrollUp => {
-                app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-            }
-            _ => {}
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && !app.input_suspended
+            && geometry.projection_generation == app.projection_generation
+            && let Some(index) = geometry
+                .web_summary_sources
+                .iter()
+                .position(|r| r.is_some_and(|r| r.contains((mouse.column, mouse.row).into())))
+        {
+            app.select_web_summary_source(index);
         }
         return None;
     }

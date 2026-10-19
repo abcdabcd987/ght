@@ -370,6 +370,7 @@ fn main() -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "interactive mode needs a terminal; use --check for a read-only smoke test"
     );
+    app.web_summary.sources = ght::web_summary::detected_sources();
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, rx) = mpsc::channel();

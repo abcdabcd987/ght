@@ -30,7 +30,8 @@ def launch(root):
         [binary, "--demo", "--state-dir", root],
         stdin=slave, stdout=slave, stderr=slave,
         preexec_fn=child_setup,
-        env={**os.environ, "TERM": "xterm-256color", "TZ": "America/Los_Angeles"},
+        env={**os.environ, "TERM": "xterm-256color", "TZ": "America/Los_Angeles",
+             "GHT_GITHUB_USER_SESSION": "synthetic-offline-pty-value"},
     )
     return process, master, slave, before
 
@@ -81,13 +82,18 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         wait_for(master, b"Allow GitHub web cookie?")
         os.write(master, b"\r")  # Enter is never consent.
         wait_repainted(process, master, slave, b"Allow GitHub web cookie?")
-        os.write(master, b"\x1b[F")  # End exposes the full disclosure's end.
-        wait_repainted(process, master, slave, b"allow this read")
+        wait_repainted(process, master, slave, b"allow for this session")
         os.write(master, b"y")
         wait_for(master, b"Demo mode never reads browser cookies or the network.")
         os.write(master, b"s")
+        wait_repainted(process, master, slave, b"Demo mode never reads browser cookies or the network.")
+        os.write(master, b"S")
         wait_for(master, b"Allow GitHub web cookie?")
-        os.write(master, b"\x1b")  # Fresh consent each time; declining has no effect.
+        os.write(master, b"x")  # Revoke the session grant; next read asks again.
+        wait_repainted(process, master, slave, b"Web-cookie permission revoked for this session.")
+        os.write(master, b"s")
+        wait_for(master, b"Allow GitHub web cookie?")
+        os.write(master, b"\x1b")
         drain(master, 0.2)
         os.write(master, b"j")
         wait_for(master, b"Run checks")
@@ -114,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         assert termios.tcgetattr(slave) == before
         assert not list(pathlib.Path(root).rglob("42.json"))
         assert not list(pathlib.Path(root).rglob("42.conversation.json"))
-        print("CI-PTY PASS: Summary, explicit/repeated web-cookie consent, demo effect gate, folded step selection/lazy output, nested folds/follow/pause, sidebar width, no draft writes and terminal restoration")
+        print("CI-PTY PASS: Summary, initial/session/revoked web-cookie consent, demo effect gate, folded step selection/lazy output, nested folds/follow/pause, sidebar width, no draft writes and terminal restoration")
     finally:
         if process.poll() is None:
             process.kill()

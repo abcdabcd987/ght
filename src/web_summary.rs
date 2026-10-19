@@ -2,11 +2,13 @@
 //! App state carries intent/results, never authentication material.
 mod browser;
 mod child;
+mod detection;
 mod reader;
 mod worker;
 pub use browser::{Environment, take_environment};
 #[doc(hidden)]
 pub use child::run as run_child;
+pub use detection::detected_sources;
 pub use worker::Worker;
 
 use crate::{ci, domain::safe_text};
@@ -27,9 +29,9 @@ pub enum Source {
     Safari,
 }
 impl Source {
-    pub fn choices() -> Vec<Self> {
+    pub(super) fn candidates(platform: &str) -> Vec<Self> {
         let mut choices = vec![Self::Environment];
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
+        if matches!(platform, "macos" | "linux") {
             choices.extend([
                 Self::Chrome,
                 Self::Chromium,
@@ -40,7 +42,7 @@ impl Source {
                 Self::Opera,
             ]);
         }
-        if cfg!(target_os = "macos") {
+        if platform == "macos" {
             choices.extend([Self::Arc, Self::Safari]);
         }
         choices
@@ -62,6 +64,27 @@ impl Source {
     pub fn has_profile(self) -> bool {
         !matches!(self, Self::Environment | Self::Safari)
     }
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::Chrome => "chrome",
+            Self::Chromium => "chromium",
+            Self::Comet => "comet",
+            Self::Brave => "brave",
+            Self::Edge => "edge",
+            Self::Vivaldi => "vivaldi",
+            Self::Arc => "arc",
+            Self::Opera => "opera",
+            Self::Safari => "safari",
+        }
+    }
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Environment => "Environment",
+            Self::Safari => "Safari",
+            _ => self.label(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -80,29 +103,45 @@ pub struct Request {
     pub serial: u64,
 }
 
+#[derive(Clone)]
 pub struct Consent {
     pub target: Target,
+    pub sources: Vec<Source>,
     pub source_index: usize,
     pub profile: String,
     pub editing_profile: bool,
-    pub scroll: usize,
     pub error: Option<String>,
-    /// Consent is disabled until the complete explanation fits or has been read.
-    pub read_to_end: bool,
+    /// The full disclosure must be visible on one page before approval.
+    pub fits: bool,
 }
 impl Consent {
     pub fn source(&self) -> Source {
-        Source::choices()[self.source_index]
+        self.sources[self.source_index]
     }
 }
 
+/// Permission, not a credential. Never serialized or saved in preferences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub repo: String,
+    pub account: String,
+    pub source: Source,
+    pub profile: String,
+}
+impl Grant {
+    pub fn allows(&self, repo: &str, request: &Request) -> bool {
+        self.repo == repo
+            && self.account == request.target.account
+            && self.source == request.source
+            && self.profile == request.profile
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub check: u64,
     pub name: String,
     pub markdown: String,
 }
-#[derive(Default)]
 pub struct State {
     pub dialog: Option<Consent>,
     pub next: Option<Request>,
@@ -110,9 +149,38 @@ pub struct State {
     pub result: Option<(Target, Vec<Summary>)>,
     pub error: Option<(Target, String)>,
     pub environment_available: bool,
+    pub sources: Vec<Source>,
+    pub grant: Option<Grant>,
     pub serial: u64,
 }
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            dialog: None,
+            next: None,
+            pending: None,
+            result: None,
+            error: None,
+            environment_available: false,
+            sources: vec![Source::Environment],
+            grant: None,
+            serial: 0,
+        }
+    }
+}
 impl State {
+    pub fn begin(&mut self, target: Target, source: Source, profile: String) {
+        self.serial += 1;
+        let request = Request {
+            target,
+            source,
+            profile,
+            serial: self.serial,
+        };
+        self.next = Some(request.clone());
+        self.pending = Some(request);
+        self.error = None;
+    }
     pub fn cancel(&mut self) {
         self.serial += 1;
         self.next = None;

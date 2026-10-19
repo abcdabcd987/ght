@@ -114,6 +114,7 @@ fn app() -> (tempfile::TempDir, crate::app::App) {
     app.open_ci(None).unwrap();
     worker.drive(&mut app);
     app.ci.select_job(None);
+    app.web_summary.sources = vec![Source::Environment, Source::Chrome, Source::Comet];
     (dir, app)
 }
 fn key(app: &mut crate::app::App, code: crossterm::event::KeyCode) {
@@ -143,9 +144,9 @@ fn rendered(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Stri
 }
 
 #[test]
-fn consent_is_required_even_for_environment_and_not_enter_or_profile_text() {
+fn environment_requires_initial_consent_then_permission_lasts_only_for_the_session() {
     use crossterm::event::KeyCode;
-    for (width, height) in [(55, 12), (86, 29), (160, 48)] {
+    for (width, height) in [(80, 24), (86, 29), (160, 48)] {
         let (_dir, mut app) = app();
         app.web_summary.environment_available = true;
         let mut terminal =
@@ -158,11 +159,12 @@ fn consent_is_required_even_for_environment_and_not_enter_or_profile_text() {
             Source::Environment
         );
         key(&mut app, KeyCode::Enter);
-        key(&mut app, KeyCode::Char('y'));
         assert!(app.web_summary.next.is_none());
-        key(&mut app, KeyCode::End);
-        render(&mut app, &mut terminal);
-        assert!(app.web_summary.dialog.as_ref().unwrap().read_to_end);
+        assert!(
+            app.web_summary.dialog.as_ref().unwrap().fits,
+            "{}",
+            rendered(&terminal)
+        );
         key(&mut app, KeyCode::Enter);
         assert!(app.web_summary.next.is_none());
         key(&mut app, KeyCode::Char('y'));
@@ -174,12 +176,224 @@ fn consent_is_required_even_for_environment_and_not_enter_or_profile_text() {
         app.web_summary.cancel();
         key(&mut app, KeyCode::Char('s'));
         assert!(
-            app.web_summary.dialog.is_some(),
-            "there is no remembered consent"
+            app.web_summary.dialog.is_none(),
+            "the session remembers permission"
         );
+        assert!(app.web_summary.next.is_some());
+        key(&mut app, KeyCode::Char('S'));
+        render(&mut app, &mut terminal);
+        assert!(app.web_summary.dialog.is_some());
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.web_summary.grant.is_none());
+        assert!(app.web_summary.next.is_none());
+        key(&mut app, KeyCode::Char('s'));
+        assert!(app.web_summary.dialog.is_some());
         key(&mut app, KeyCode::Esc);
         assert!(app.web_summary.next.is_none());
     }
+}
+
+#[test]
+fn one_page_disclosure_and_browser_selector_are_visible_styled_and_clickable() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (_dir, mut app) = app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(86, 29)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    let geometry = render(&mut app, &mut terminal);
+    assert!(
+        app.web_summary.dialog.as_ref().unwrap().fits,
+        "{}",
+        rendered(&terminal)
+    );
+    for text in [
+        "Chrome",
+        "Comet",
+        "WHY",
+        "HOW",
+        "WHAT",
+        "USE",
+        "RISK",
+        "ENV",
+        "allow for this session",
+    ] {
+        assert!(
+            rendered(&terminal).contains(text),
+            "{text}: {}",
+            rendered(&terminal)
+        );
+    }
+    assert!(!rendered(&terminal).contains("Safari"));
+    assert!(!rendered(&terminal).contains("Brave"));
+    let chrome = geometry.web_summary_sources[1].unwrap();
+    let comet = geometry.web_summary_sources[2].unwrap();
+    let cell = &terminal.backend().buffer()[(chrome.x, chrome.y)];
+    assert_eq!(cell.bg, crate::theme::rgb(app.theme().fg));
+    assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+    assert_ne!(cell.bg, terminal.backend().buffer()[(comet.x, comet.y)].bg);
+    crate::ui::mouse(
+        &mut app,
+        geometry,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: comet.x,
+            row: comet.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert_eq!(
+        app.web_summary.dialog.as_ref().unwrap().source(),
+        Source::Comet
+    );
+    assert!(app.web_summary.grant.is_none());
+    key(&mut app, KeyCode::Right);
+    assert_eq!(
+        app.web_summary.dialog.as_ref().unwrap().source(),
+        Source::Environment
+    );
+    key(&mut app, KeyCode::Left);
+    assert_eq!(
+        app.web_summary.dialog.as_ref().unwrap().source(),
+        Source::Comet
+    );
+    render(&mut app, &mut terminal);
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        app.web_summary.grant.as_ref().unwrap().source,
+        Source::Comet
+    );
+}
+
+#[test]
+fn small_terminal_cannot_approve_hidden_disclosure_and_resize_recovers() {
+    use crossterm::event::KeyCode;
+    let (_dir, mut app) = app();
+    let mut small = ratatui::Terminal::new(ratatui::backend::TestBackend::new(55, 12)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    render(&mut app, &mut small);
+    key(&mut app, KeyCode::Char('y'));
+    assert!(app.web_summary.grant.is_none());
+    assert!(app.web_summary.next.is_none());
+    assert!(rendered(&small).contains("One-page permission"));
+    let mut large = ratatui::Terminal::new(ratatui::backend::TestBackend::new(86, 29)).unwrap();
+    render(&mut app, &mut large);
+    assert!(app.web_summary.dialog.as_ref().unwrap().fits);
+    assert!(app.web_summary.dialog.as_ref().unwrap().error.is_none());
+    key(&mut app, KeyCode::Char('y'));
+    assert!(app.web_summary.next.is_some());
+}
+
+#[test]
+fn session_permission_does_not_silently_change_source_profile_account_or_repository() {
+    use crossterm::event::KeyCode;
+    let (_dir, mut app) = app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 32)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    render(&mut app, &mut terminal);
+    key(&mut app, KeyCode::Char('y'));
+    let first = app.web_summary.next.clone().unwrap();
+    let grant = app.web_summary.grant.clone().unwrap();
+    let repo = app.repo.to_string();
+    assert!(grant.allows(&repo, &first));
+    let mut other_run = first.clone();
+    other_run.target.run.id += 1;
+    assert!(
+        grant.allows(&repo, &other_run),
+        "permission covers selected runs in this session"
+    );
+    assert!(!grant.allows("elsewhere/repo", &first));
+    for changed in [
+        Request {
+            source: Source::Comet,
+            ..first.clone()
+        },
+        Request {
+            profile: "Profile 1".into(),
+            ..first.clone()
+        },
+        Request {
+            target: Target {
+                account: "different".into(),
+                ..first.target.clone()
+            },
+            ..first.clone()
+        },
+    ] {
+        assert!(!grant.allows(&repo, &changed));
+    }
+    app.web_summary.cancel();
+    key(&mut app, KeyCode::Char('S'));
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.web_summary.grant.as_ref(), Some(&grant));
+    assert!(app.web_summary.next.is_none());
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('s'));
+    assert_eq!(
+        app.web_summary.next.as_ref().unwrap().source,
+        Source::Chrome
+    );
+    app.web_summary.cancel();
+    app.account = "different".into();
+    key(&mut app, KeyCode::Char('s'));
+    assert!(app.web_summary.dialog.is_some());
+    assert!(app.web_summary.next.is_none());
+    assert!(
+        State::default().grant.is_none(),
+        "permission never survives process state"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn browser_inventory_uses_only_existing_roots_and_config_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let xdg = root.path().join("xdg");
+    let chrome = root.path().join("chrome-config");
+    assert_eq!(
+        detection::detect("linux", &home, &xdg, &chrome),
+        vec![Source::Environment]
+    );
+    for path in [
+        xdg.join("google-chrome"), // shadowed by the explicit Chrome override
+        xdg.join("comet"),
+        home.join(".var/app/org.chromium.Chromium/config/chromium"),
+        home.join("snap/brave/current/.config/BraveSoftware/Brave-Browser"),
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    assert_eq!(
+        detection::detect("linux", &home, &xdg, &chrome),
+        vec![
+            Source::Environment,
+            Source::Chromium,
+            Source::Comet,
+            Source::Brave
+        ]
+    );
+    std::fs::create_dir_all(chrome.join("google-chrome-beta")).unwrap();
+    assert!(detection::detect("linux", &home, &xdg, &chrome).contains(&Source::Chrome));
+    for path in [
+        "Library/Application Support/Comet",
+        "Library/Application Support/Google/Chrome Beta",
+        "Library/Application Support/Arc/User Data",
+        "Applications/Safari.app",
+    ] {
+        std::fs::create_dir_all(home.join(path)).unwrap();
+    }
+    assert_eq!(
+        detection::detect("macos", &home, &xdg, &chrome),
+        vec![
+            Source::Environment,
+            Source::Chrome,
+            Source::Comet,
+            Source::Arc,
+            Source::Safari
+        ]
+    );
+    assert_eq!(
+        detection::detect("unsupported", &home, &xdg, &chrome),
+        vec![Source::Environment]
+    );
 }
 
 #[test]
@@ -255,7 +469,7 @@ fn refreshing_cached_markdown_keeps_the_visible_text_and_other_target_error_is_n
     app.ci.revision += 1;
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
     render(&mut app, &mut terminal);
-    app.ci.view.as_mut().unwrap().scroll.top = 80;
+    app.ci.view.as_mut().unwrap().scroll.top = 81; // includes the authored s/S action row
     app.ci.view.as_mut().unwrap().tree_focus = false;
     let geometry = render(&mut app, &mut terminal);
     let top = |t: &ratatui::Terminal<ratatui::backend::TestBackend>| {
@@ -417,6 +631,141 @@ fn only_exact_unambiguous_unexpired_secure_github_session_is_selected() {
         ])
         .is_err()
     );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn inventory_and_comet_import_share_empty_relative_and_home_absent_semantics() {
+    use std::path::PathBuf;
+    let empty = PathBuf::new();
+    let locations = detection::Locations::new(
+        Some("/example/home".into()),
+        Some(empty.clone()),
+        Some(empty),
+    );
+    assert_eq!(
+        locations.comet_root("linux").unwrap(),
+        PathBuf::from("/example/home/.config/comet")
+    );
+    let relative = detection::Locations::new(
+        None,
+        Some("relative".into()),
+        Some("chrome-relative".into()),
+    );
+    assert_eq!(
+        relative.comet_root("linux").unwrap(),
+        PathBuf::from("relative/comet")
+    );
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("google-chrome")).unwrap();
+    std::fs::create_dir_all(root.path().join("comet")).unwrap();
+    let without_home = detection::Locations::new(None, Some(root.path().into()), None);
+    assert_eq!(
+        detection::detect_at("linux", &without_home),
+        vec![Source::Environment, Source::Chrome, Source::Comet]
+    );
+}
+
+#[test]
+fn all_browser_choices_fit_one_page_at_80_by_24_and_hover_is_not_selection() {
+    use crossterm::event::KeyCode;
+    let (_dir, mut app) = app();
+    app.web_summary.sources = Source::candidates("macos");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    for index in 0..app.web_summary.sources.len() {
+        app.select_web_summary_source(index);
+        let geometry = render(&mut app, &mut terminal);
+        assert!(
+            app.web_summary.dialog.as_ref().unwrap().fits,
+            "source {index}: {}",
+            rendered(&terminal)
+        );
+        assert_eq!(
+            geometry.web_summary_sources.iter().flatten().count(),
+            app.web_summary.sources.len()
+        );
+        let selected = geometry.web_summary_sources[index].unwrap();
+        let other =
+            geometry.web_summary_sources[(index + 1) % app.web_summary.sources.len()].unwrap();
+        app.pointer = Some((other.x, other.y));
+        render(&mut app, &mut terminal);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(selected.x, selected.y)].symbol(), "›");
+        assert_ne!(
+            buffer[(selected.x, selected.y)].bg,
+            buffer[(other.x, other.y)].bg
+        );
+    }
+}
+
+#[test]
+fn authored_summary_shortcut_is_keycapped_and_clickable_in_the_body() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (_dir, mut app) = app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
+    let geometry = render(&mut app, &mut terminal);
+    let hit = geometry
+        .shortcuts
+        .iter()
+        .flatten()
+        .find(|h| {
+            h.key.code == KeyCode::Char('s')
+                && geometry.ci_content.contains((h.area.x, h.area.y).into())
+        })
+        .unwrap();
+    let cell = &terminal.backend().buffer()[(hit.area.x, hit.area.y)];
+    assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+    assert_ne!(cell.bg, crate::theme::rgb(app.theme().bg));
+    let area = hit.area;
+    crate::ui::mouse(
+        &mut app,
+        geometry,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(app.web_summary.dialog.is_some());
+}
+
+#[test]
+fn worker_refuses_unapproved_or_retargeted_session_requests_before_effects() {
+    use crossterm::event::KeyCode;
+    let (_dir, mut app) = app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 32)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    render(&mut app, &mut terminal);
+    key(&mut app, KeyCode::Char('y'));
+    let mut forged = app.web_summary.next.clone().unwrap();
+    forged.source = Source::Comet;
+    app.web_summary.next = Some(forged.clone());
+    app.web_summary.pending = Some(forged.clone());
+    let mut worker = Worker::new(app.repo.clone(), "github.com".into(), Environment::absent());
+    worker.drive(&mut app);
+    assert!(
+        app.web_summary
+            .error
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("permission changed")
+    );
+    app.web_summary.grant = None;
+    app.web_summary.next = Some(forged.clone());
+    app.web_summary.pending = Some(forged);
+    worker.drive(&mut app);
+    assert!(
+        app.web_summary
+            .error
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("permission changed")
+    );
+    assert!(app.web_summary.pending.is_none());
 }
 
 #[test]

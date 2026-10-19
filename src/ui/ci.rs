@@ -15,6 +15,7 @@ pub(crate) struct Cache {
     markdown: bool,
     job: Option<crate::ci::JobKey>,
     pub(crate) log_rows: Vec<(crate::ci::GroupId, usize)>,
+    summary_controls: Option<usize>,
     boundaries: std::collections::BTreeMap<(OutputId, bool), usize>,
 }
 fn top_landmark(rows: &[(GroupId, usize)], top: usize) -> Option<(GroupId, isize)> {
@@ -410,6 +411,7 @@ fn lines(
     prose_width: usize,
     group_rows: &mut Vec<(crate::ci::GroupId, usize)>,
     log_rows: &mut Vec<(crate::ci::GroupId, usize)>,
+    summary_controls: &mut Option<usize>,
 ) -> Vec<Line<'static>> {
     let state = &app.ci;
     let view = state.view.as_ref().unwrap();
@@ -577,7 +579,11 @@ fn lines(
             }
         }
         // Append after existing Checks text: late web content must not move it.
-        lines.extend(super::web_summary::lines(app, theme, prose_width));
+        let summaries = super::web_summary::lines(app, theme, prose_width);
+        if !summaries.is_empty() {
+            *summary_controls = Some(lines.len() + 1);
+            lines.extend(summaries);
+        }
     } else if let Some(run) = view.run {
         lines.push(Line::raw(format!(
             "Run {} · attempt {}",
@@ -826,6 +832,10 @@ pub(super) fn draw(
             content_title
                 .spans
                 .extend(hints(theme, " · `Ctrl+g` cancel ").spans);
+        } else {
+            content_title
+                .spans
+                .extend(hints(theme, " · `S` cookie access ").spans);
         }
     }
     let content = block(content_title.clone(), !tree_focus, theme);
@@ -902,12 +912,14 @@ pub(super) fn draw(
         };
         let mut groups = Vec::new();
         let mut log_rows = Vec::new();
+        let mut summary_controls = None;
         let rows = lines(
             app,
             theme,
             content_area.width as usize,
             &mut groups,
             &mut log_rows,
+            &mut summary_controls,
         );
         let width = rows.iter().map(Line::width).max().unwrap_or(0);
         let view = app.ci.view.as_mut().unwrap();
@@ -988,6 +1000,7 @@ pub(super) fn draw(
                 })
                 .collect(),
             log_rows,
+            summary_controls,
         };
     }
     let rows = &app.ci_cache.rows;
@@ -1131,6 +1144,25 @@ pub(super) fn draw(
                 1,
             ),
         );
+    }
+    if controls_available
+        && let Some(row) = app.ci_cache.summary_controls
+        && let Some(view) = &app.ci.view
+        && view.scroll.contains(row)
+    {
+        let rect = Rect::new(
+            content_area.x,
+            content_area.y + (row - view.scroll.top) as u16,
+            content_area.width,
+            1,
+        );
+        let visible = viewport::window(
+            &app.ci_cache.rows[row],
+            view.horizontal,
+            rect.width as usize,
+            Style::default(),
+        );
+        pointer::shortcuts(frame, app, geometry, &visible, rect, 0, None);
     }
     if controls_available
         && let Some((x, y)) = app.pointer
