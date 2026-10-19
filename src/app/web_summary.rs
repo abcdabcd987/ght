@@ -1,10 +1,22 @@
 use crate::{
     app::App,
-    web_summary::{Consent, Grant, Source, Target},
+    web_summary::{Consent, Grant, ReadMode, Source, Target},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 impl App {
+    pub fn web_summary_display_target(&self) -> Option<Target> {
+        self.web_summary_target().or_else(|| {
+            self.web_summary
+                .visible_target()
+                .filter(|target| {
+                    self.ci.view.as_ref().and_then(|v| v.run) == Some(target.run)
+                        && self.ci_context().as_ref() == Some(&target.context)
+                        && self.account == target.account
+                })
+                .cloned()
+        })
+    }
     pub fn web_summary_target(&self) -> Option<Target> {
         let run = self.ci.view.as_ref()?.run?;
         let detail = self.ci.detail.as_ref().filter(|d| d.run.key == run)?;
@@ -29,11 +41,16 @@ impl App {
         self.web_summary_action(true);
     }
     fn web_summary_action(&mut self, configure: bool) {
-        if self.ci.view.as_ref().is_some_and(|view| view.job.is_some()) {
+        if !configure && self.ci.view.as_ref().is_some_and(|view| view.job.is_some()) {
             self.status = "Select the run's Summary to read runtime job summaries.".into();
             return;
         }
-        let Some(target) = self.web_summary_target() else {
+        let target = if configure {
+            self.web_summary_display_target()
+        } else {
+            self.web_summary_target()
+        };
+        let Some(target) = target else {
             self.status =
                 "Select a run and wait for its complete job list before reading web summaries."
                     .into();
@@ -133,7 +150,7 @@ impl App {
                 self.status = "Web-cookie permission revoked for this session.".into();
                 self.ci.revision += 1;
             }
-            KeyCode::Char('y') => {
+            KeyCode::Char('y' | 'Y') => {
                 if current.as_ref() != Some(&dialog.target) {
                     dialog.error =
                         Some("The selected run changed. Close and reopen this dialog.".into());
@@ -153,11 +170,16 @@ impl App {
                         account: dialog.target.account.clone(),
                         source: dialog.source(),
                         profile: dialog.profile.clone(),
+                        mode: if key.code == KeyCode::Char('Y') {
+                            ReadMode::Prefetch
+                        } else {
+                            ReadMode::OnDemand
+                        },
                     };
                     let target = dialog.target.clone();
+                    self.web_summary.authorize(grant.clone());
                     self.web_summary
                         .begin(target, grant.source, grant.profile.clone());
-                    self.web_summary.grant = Some(grant);
                     self.web_summary.dialog = None;
                     self.status = "Reading web summaries… Ctrl+g cancels.".into();
                     self.ci.revision += 1;

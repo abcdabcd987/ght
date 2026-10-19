@@ -155,7 +155,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `w` in CI | Focus the integrated runs/attempts/jobs tree for the loaded commit |
 | `Tab`, `j` / `k`, `Enter` in CI | Switch tree/content focus; select exact tree item; toggle run/attempt or focus job content |
 | `r` / `Ctrl+r` in CI | Retry the visible output failure, failed metadata, or selected check report; never refresh PR drafts |
-| `s` / `S` on a run Summary | Read runtime job summaries / review cookie access; initial approval lasts this session; `x` inside the dialog revokes |
+| `s` / `S` in CI | `s` reads runtime summaries on the run Summary; `S` reviews cookie access. Consent: `y` on demand, `Y` adds prefetch, `x` revokes |
 | `End` in CI content | Follow log tail; Up/Home/PageUp/wheel pauses, resize does not resume; in the tree, page/Home/End scroll only the tree |
 | `n` / `N`, `Space` / `Enter` in CI logs | Select next/previous visible group; toggle its fold (or click the header) |
 | `z` / `Z` in CI logs | Collapse / expand already loaded groups, without downloading every step |
@@ -349,7 +349,9 @@ On a **run Summary**, **s** opens a consent dialog for runtime job-summary
 Markdown. All detected browser sources appear together, with Left/Right or click
 selection: Chrome/Chromium browsers (including Comet), Safari's default profile
 on macOS, or `GHT_GITHUB_USER_SESSION`. Read the one-page explanation and press
-**y** to allow **this ght session**. Initial approval is required even with the
+**y** for on-demand reads or **Y** to also prefetch summaries as you visit runs
+(including while reading a job's logs), for **this ght session**.
+Initial approval is required even with the
 environment variable supplied; later **s** reads reuse permission. **S** reopens
 cookie access; **x** there revokes it. Changing source/profile/account requires
 approval again. Escape declines and Ctrl+g cancels the read. Native imports
@@ -358,11 +360,16 @@ macOS detection checks installed bundles in standard application folders, not
 leftover browser-data directories; Linux detection checks browser-data roots.
 The browser credential is account-wide, not read-only. Requests are GET-only to
 github.com with redirects disabled, and the session must match the `gh` account.
-No automatic polling, credential persistence or cross-run prefetch. Temporary
+Prefetch reads each visited run/attempt at most once per permission grant, with
+up to 64 distinct visits and eight in-memory snapshots. It does not crawl other
+runs, poll, or automatically retry failures/cancellations—even after cache
+eviction. **s** explicitly refreshes/retries; **S** then **y** disables prefetch,
+or **Y** renews its budget. No credential persistence. Temporary
 cookie-store snapshots are removed on normal completion/cancel, but a crash can
 leave private files behind.
 
 See [consent, manual extraction, platform limits, and Comet test instructions](docs/design/039-cookie-backed-summaries.md).
+See [prefetch scope and qualification](docs/design/040-summary-prefetch.md).
 Native Comet summary reading has a user-confirmed macOS success; other
 browser/OS combinations still need real-machine qualification. Automated tests
 do not read personal browser stores. Safari named profiles and nonstandard

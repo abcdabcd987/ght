@@ -31,6 +31,7 @@ fn worker_dispatches_before_github_and_never_echoes_bad_input() {
 #[test]
 fn environment_secret_is_pipe_only_and_validated_before_http() {
     let request = ght::web_summary::Request {
+        mode: ght::web_summary::ReadMode::OnDemand,
         target: ght::web_summary::Target {
             context: ght::ci::Context {
                 origin: ght::ci::Origin::Actions { run: 42 },

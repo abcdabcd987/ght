@@ -8,14 +8,23 @@ credential risk, the exact repository/run/attempt/account, OS permissions, the
 environment alternative, and the GET-only use. The disclosure fits on one page,
 with bold/background section labels. All detected browser sources are visible;
 Left/Right or a click selects a highlighted source. Optionally press **p** to edit
-the Chromium **directory name** (`Default`, `Profile 1`, etc.), then **y** authorizes
-summary reads for **this ght session**.
+the Chromium **directory name** (`Default`, `Profile 1`, etc.). **y** authorizes
+on-demand summary reads for **this ght session**; **Y** also authorizes prefetch
+as runs are visited, including while reading job logs.
 Enter never authorizes; Escape declines. Environment input does **not** bypass
 the initial dialog. Subsequent **s** reads/retries reuse permission for the same
 repository/account/source/profile, across selected runs and attempts. No automatic
 summary polling. **S** opens cookie-access settings; **x** there revokes permission
 and cancels any active read. A different source/profile/account needs approval.
 Permission is memory-only and disappears when ght exits.
+
+Prefetch is opt-in, not an implicit consequence of session permission.
+It reads once per visited run/attempt/head/account, up to 64 distinct visits per
+grant, with eight in-memory content snapshots. Failed/cancelled visits stay
+suppressed even after content eviction; `s` explicitly retries. `S` then `y`
+downgrades to on-demand; `S` then `Y` renews the prefetch budget. No other-run
+crawl, timer, live-log permission or persisted credential is introduced.
+See [prefetch design and acceptance](040-summary-prefetch.md).
 
 This session-scoped policy supersedes the original per-read approval requirement,
 at the user's explicit request. It remembers permission, **not imported cookies**:

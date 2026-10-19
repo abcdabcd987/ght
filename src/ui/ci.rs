@@ -751,6 +751,7 @@ pub(super) fn draw(
     let tree_area = tree.inner(columns[0]);
     frame.render_widget(tree, columns[0]);
     geometry.ci_tree = tree_area;
+    let summary_target = app.web_summary_display_target();
     let selected = app.ci.tree.selected;
     let rows = &app.ci.tree.rows;
     let view = app.ci.view.as_mut().unwrap();
@@ -808,19 +809,42 @@ pub(super) fn draw(
     } else {
         " Summary ".into()
     };
-    let mut content_title = Line::raw(name);
+    let mut content_title = Line::raw(name.clone());
+    if controls_available && view.job.is_some() && app.web_summary.grant.is_some() {
+        let pending = app
+            .web_summary
+            .pending
+            .as_ref()
+            .is_some_and(|r| summary_target.as_ref() == Some(&r.target));
+        let mut controls = hints(
+            theme,
+            if pending {
+                " · `Ctrl+g` cancel · `S` access · "
+            } else {
+                " · `S` access · "
+            },
+        );
+        content_title = Line::raw(format!(
+            " {}",
+            if view.follow { "FOLLOW" } else { "PAUSED" }
+        ));
+        content_title.spans.append(&mut controls.spans);
+        content_title.spans.push(Span::raw(
+            name.split_once('·').map_or("", |(_, job)| job).to_owned(),
+        ));
+    }
     if controls_available && view.run.is_some() && view.job.is_none() {
-        let target = app.web_summary_target();
+        let target = summary_target;
         let pending = app
             .web_summary
             .pending
             .as_ref()
             .is_some_and(|r| Some(&r.target) == target.as_ref());
-        let failed = app
-            .web_summary
-            .error
-            .as_ref()
-            .is_some_and(|(t, _)| Some(t) == target.as_ref());
+        let failed = app.web_summary.error.as_ref().is_some_and(|(t, _)| {
+            target
+                .as_ref()
+                .is_some_and(|current| t.matches_snapshot(current))
+        });
         content_title = if pending {
             Line::raw(" Reading… ")
         } else if failed {

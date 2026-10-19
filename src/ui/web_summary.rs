@@ -125,7 +125,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, th
         ),
         (
             "USE",
-            "This session, selected runs in this repo. github.com HTTPS GETs only: no writes, redirects or polling. New source/profile asks.",
+            "Session/repo. y: on demand; Y: once per visited run (max 64). github.com HTTPS GETs; no writes, redirects or polling.",
         ),
         (
             "RISK",
@@ -169,14 +169,19 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, th
                 "`←` `→` source"
             },
             if app.web_summary.grant.is_some() {
-                "`y` allow for this session · `x` revoke · `Esc` cancel"
+                "`y` on demand · `Y` + prefetch · `x` revoke · `Esc` cancel"
             } else {
-                "`y` allow for this session · `Esc` cancel"
+                "`y` on demand · `Y` + prefetch · `Esc` cancel"
             },
         ]
     };
     let required = rows.len() + 4 + error_rows.len().max(1);
-    let fits = required <= size.height as usize && inner_width >= 45;
+    let controls_width = controls
+        .iter()
+        .map(|text| hints(theme, text).width())
+        .max()
+        .unwrap_or(0);
+    let fits = required <= size.height as usize && inner_width >= 45.max(controls_width);
     app.web_summary.dialog.as_mut().unwrap().fits = fits;
     if fits
         && dialog.error.as_deref()
@@ -192,7 +197,17 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, th
         height,
     );
     frame.render_widget(Clear, area);
-    let panel = overlays::block(" Allow GitHub web cookie? ", theme)
+    let title = if app
+        .web_summary
+        .grant
+        .as_ref()
+        .is_some_and(|g| g.mode == crate::web_summary::ReadMode::Prefetch)
+    {
+        " Allow GitHub web cookie? · prefetch ON "
+    } else {
+        " Allow GitHub web cookie? "
+    };
+    let panel = overlays::block(title, theme)
         .style(Style::default().fg(rgb(theme.fg)).bg(rgb(theme.panel)));
     let inner = panel.inner(area);
     frame.render_widget(panel, area);
@@ -202,7 +217,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, th
         // layouts fit; smaller/long-identity layouts ask for sufficient space.
         let text = format!(
             "One-page permission needs more room.\nEnlarge to at least {} columns × {} rows.\n{}",
-            size.width.max(51),
+            size.width.max((controls_width + 6) as u16).max(51),
             required,
             dialog
                 .error
@@ -251,12 +266,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, geometry: &mut Geometry, th
 }
 
 pub(super) fn lines(app: &App, theme: &Theme, width: usize) -> Vec<Line<'static>> {
-    let Some(target) = app.web_summary_target() else {
+    let Some(target) = app.web_summary_display_target() else {
         return vec![];
     };
     let state = &app.web_summary;
     let pending = state.pending.as_ref().is_some_and(|r| r.target == target);
-    let error = state.error.as_ref().filter(|(t, _)| *t == target);
+    let error = state
+        .error
+        .as_ref()
+        .filter(|(t, _)| t.matches_snapshot(&target));
     let mut lines = vec![
         Line::styled(
             "RUNTIME JOB SUMMARIES",
@@ -264,7 +282,11 @@ pub(super) fn lines(app: &App, theme: &Theme, width: usize) -> Vec<Line<'static>
         ),
         hints(theme, "`s` read summaries · `S` cookie access"),
     ];
-    if let Some((_, summaries)) = state.result.as_ref().filter(|(t, _)| *t == target) {
+    if let Some((_, summaries)) = state
+        .result
+        .as_ref()
+        .filter(|(t, _)| t.matches_snapshot(&target))
+    {
         lines.push(Line::raw(format!(
             "Web snapshot · run {} / attempt {} · not live",
             target.run.id, target.run.attempt

@@ -36,14 +36,23 @@ impl Worker {
     }
     pub fn drive(&mut self, app: &mut App) {
         app.web_summary.environment_available = self.environment.available();
-        let target = app.web_summary_target();
-        if app
-            .web_summary
-            .pending
-            .as_ref()
-            .is_some_and(|r| Some(&r.target) != target.as_ref())
-        {
-            app.web_summary.cancel();
+        let ready = app.web_summary_target().is_some();
+        let target = app.web_summary_display_target();
+        if app.web_summary.plan(
+            &self.repo.to_string(),
+            target.as_ref(),
+            app.input_suspended || !ready,
+        ) {
+            app.ci.revision += 1;
+            if app
+                .web_summary
+                .pending
+                .as_ref()
+                .is_some_and(|r| r.mode == super::ReadMode::Prefetch)
+            {
+                app.status =
+                    "Prefetching this run's summaries… Ctrl+g cancels · S cookie access.".into();
+            }
         }
         if let Some(active) = &self.active
             && app.web_summary.pending.as_ref() != Some(&active.request)
@@ -54,19 +63,22 @@ impl Worker {
             let _ = self.active.take().unwrap().handle.join();
         }
         while let Ok((request, reply)) = self.rx.try_recv() {
-            let status = match &reply {
-                Ok(rows) => format!(
+            let on_job = app.ci.view.as_ref().is_some_and(|v| v.job.is_some());
+            let status = match (&reply, on_job) {
+                (Ok(rows), true) => format!("Read {} summaries · select the run's Summary to read them.", rows.len()),
+                (Err(_), true) => "Summary read failed · open the run's Summary for details/retry; S configures access.".into(),
+                (Ok(rows), false) => format!(
                     "Read {} runtime job summaries · s reads again · scroll down for the snapshot.",
                     rows.len()
                 ),
-                Err(_) => "Web summary read failed · s retries · scroll down for details.".into(),
+                (Err(_), false) => "Web summary read failed · s retries · scroll down for details.".into(),
             };
             if app.web_summary.receive(request, reply) {
                 app.status = status;
                 app.ci.revision += 1;
             }
         }
-        if self.active.is_some() {
+        if self.active.is_some() || !ready {
             return;
         }
         let Some(request) = app.web_summary.next.take() else {

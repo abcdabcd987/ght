@@ -83,6 +83,7 @@ fn invalid_cookies_are_redacted_and_late_results_ignored() {
         assert!(!err.contains("secret"));
     }
     let request = Request {
+        mode: ReadMode::OnDemand,
         target: target(),
         source: Source::Chrome,
         profile: "Default".into(),
@@ -214,7 +215,7 @@ fn one_page_disclosure_and_browser_selector_are_visible_styled_and_clickable() {
         "USE",
         "RISK",
         "ENV",
-        "allow for this session",
+        "on demand",
     ] {
         assert!(
             rendered(&terminal).contains(text),
@@ -271,6 +272,7 @@ fn small_terminal_cannot_approve_hidden_disclosure_and_resize_recovers() {
     key(&mut app, KeyCode::Char('s'));
     render(&mut app, &mut small);
     key(&mut app, KeyCode::Char('y'));
+    key(&mut app, KeyCode::Char('Y'));
     assert!(app.web_summary.grant.is_none());
     assert!(app.web_summary.next.is_none());
     assert!(rendered(&small).contains("One-page permission"));
@@ -528,6 +530,7 @@ fn refreshing_cached_markdown_keeps_the_visible_text_and_other_target_error_is_n
     let before = top(&terminal);
     assert!(before.contains("sentinel"), "{before}");
     let request = Request {
+        mode: ReadMode::OnDemand,
         target: target.clone(),
         source: Source::Chrome,
         profile: "Default".into(),
@@ -733,6 +736,20 @@ fn all_browser_choices_fit_one_page_at_80_by_24_and_hover_is_not_selection() {
             geometry.web_summary_sources.iter().flatten().count(),
             app.web_summary.sources.len()
         );
+        for key in ['y', 'Y'] {
+            let hit = geometry
+                .shortcuts
+                .iter()
+                .flatten()
+                .find(|h| h.key.code == KeyCode::Char(key))
+                .unwrap();
+            assert!(hit.area.right() < 80);
+            assert!(
+                terminal.backend().buffer()[(hit.area.x, hit.area.y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            );
+        }
         let selected = geometry.web_summary_sources[index].unwrap();
         let other =
             geometry.web_summary_sources[(index + 1) % app.web_summary.sources.len()].unwrap();
@@ -745,6 +762,388 @@ fn all_browser_choices_fit_one_page_at_80_by_24_and_hover_is_not_selection() {
             buffer[(other.x, other.y)].bg
         );
     }
+}
+
+fn prefetch_grant() -> Grant {
+    Grant {
+        repo: "owner/repo".into(),
+        account: "tester".into(),
+        source: Source::Comet,
+        profile: "Default".into(),
+        mode: ReadMode::Prefetch,
+    }
+}
+
+#[test]
+fn prefetch_is_explicit_once_per_cached_run_and_restores_snapshots() {
+    let mut state = State::default();
+    let a = target();
+    assert!(!state.plan("owner/repo", Some(&a), false));
+    state.authorize(Grant {
+        mode: ReadMode::OnDemand,
+        ..prefetch_grant()
+    });
+    assert!(!state.plan("owner/repo", Some(&a), false));
+    state.authorize(prefetch_grant());
+    assert!(!state.plan("owner/repo", Some(&a), true));
+    assert!(!state.plan("elsewhere/repo", Some(&a), false));
+    let wrong_account = Target {
+        account: "different".into(),
+        ..a.clone()
+    };
+    assert!(!state.plan("owner/repo", Some(&wrong_account), false));
+    assert!(state.plan("owner/repo", Some(&a), false));
+    let request = state.pending.clone().unwrap();
+    assert_eq!(request.mode, ReadMode::Prefetch);
+    assert!(state.grant.as_ref().unwrap().allows("owner/repo", &request));
+    let rows = vec![Summary {
+        check: 77,
+        name: "build".into(),
+        markdown: "snapshot A".into(),
+    }];
+    state.receive(request, Ok(rows.clone()));
+    let serial = state.serial;
+    for _ in 0..10 {
+        state.plan("owner/repo", Some(&a), false);
+    }
+    assert_eq!(serial, state.serial, "no summary polling");
+    let b = Target {
+        run: ci::RunKey { id: 43, attempt: 1 },
+        ..a.clone()
+    };
+    state.plan("owner/repo", Some(&b), false);
+    state.receive(state.pending.clone().unwrap(), Ok(vec![]));
+    state.plan("owner/repo", Some(&a), false);
+    assert!(state.pending.is_none());
+    assert_eq!(state.result, Some((a.clone(), rows)));
+    let mut updated_jobs = a;
+    updated_jobs.jobs.push((78, "newly enumerated job".into()));
+    state.plan("owner/repo", Some(&updated_jobs), false);
+    assert!(
+        state.pending.is_none(),
+        "metadata changes are not a cookie polling trigger"
+    );
+    assert!(
+        state.result.is_none(),
+        "changed job membership invalidates cached presentation"
+    );
+    assert!(state.error.as_ref().unwrap().1.contains("Job list changed"));
+}
+
+#[test]
+fn prefetch_failures_cancellation_revoke_and_mode_changes_do_not_retry() {
+    let mut state = State::default();
+    state.authorize(prefetch_grant());
+    let a = target();
+    state.plan("owner/repo", Some(&a), false);
+    let first = state.pending.clone().unwrap();
+    state.receive(first, Err("fixture error".into()));
+    let serial = state.serial;
+    state.plan("owner/repo", Some(&a), false);
+    assert_eq!(state.serial, serial);
+    // A different attempt is a distinct authorized visit.
+    let b = Target {
+        run: ci::RunKey {
+            attempt: 3,
+            ..a.run
+        },
+        ..a.clone()
+    };
+    state.plan("owner/repo", Some(&b), false);
+    let cancelled = state.pending.clone().unwrap();
+    state.cancel();
+    state.plan("owner/repo", Some(&b), false);
+    assert!(state.pending.is_none());
+    assert!(!state.receive(cancelled, Ok(vec![])));
+    state.plan("owner/repo", Some(&a), false);
+    assert_eq!(state.error, Some((a.clone(), "fixture error".into())));
+    state.authorize(Grant {
+        mode: ReadMode::OnDemand,
+        ..prefetch_grant()
+    });
+    state.plan("owner/repo", Some(&a), false);
+    assert!(state.pending.is_none());
+    let request = Request {
+        target: a.clone(),
+        source: Source::Comet,
+        profile: "Default".into(),
+        serial: 0,
+        mode: ReadMode::Prefetch,
+    };
+    assert!(!state.grant.as_ref().unwrap().allows("owner/repo", &request));
+    state.grant = None;
+    state.plan("owner/repo", Some(&a), false);
+    assert!(state.pending.is_none());
+}
+
+#[test]
+fn prefetch_history_is_bounded_and_lru_without_persistent_permission() {
+    let mut state = State::default();
+    state.authorize(prefetch_grant());
+    for id in 0..10 {
+        let t = Target {
+            run: ci::RunKey { id, attempt: 1 },
+            ..target()
+        };
+        state.plan("owner/repo", Some(&t), false);
+        state.receive(state.pending.clone().unwrap(), Ok(vec![]));
+        assert!(state.snapshots.len() <= 8);
+    }
+    assert_eq!(state.snapshots.front().unwrap().target.run.id, 2);
+    let t = Target {
+        run: ci::RunKey { id: 2, attempt: 1 },
+        ..target()
+    };
+    state.plan("owner/repo", Some(&t), false);
+    assert!(state.pending.is_none());
+    assert_eq!(state.snapshots.back().unwrap().target.run.id, 2);
+    let old = Target {
+        run: ci::RunKey { id: 0, attempt: 1 },
+        ..target()
+    };
+    state.plan("owner/repo", Some(&old), false);
+    assert!(
+        state.pending.is_none(),
+        "eviction must not retry a previously attempted run"
+    );
+    assert_eq!(state.snapshots.front().unwrap().target.run.id, 3);
+    assert!(State::default().grant.is_none());
+}
+
+#[test]
+fn prefetch_history_survives_generation_changes_eviction_and_has_a_hard_limit() {
+    let mut state = State::default();
+    state.authorize(prefetch_grant());
+    for id in 0..64 {
+        let t = Target {
+            run: ci::RunKey { id, attempt: 1 },
+            ..target()
+        };
+        state.plan("owner/repo", Some(&t), false);
+        if id == 0 {
+            state.cancel();
+        } else {
+            state.receive(state.pending.clone().unwrap(), Ok(vec![]));
+        }
+    }
+    let mut cancelled = target();
+    cancelled.run = ci::RunKey { id: 0, attempt: 1 };
+    cancelled.context.generation += 100;
+    state.plan("owner/repo", Some(&cancelled), false);
+    assert!(
+        state.pending.is_none(),
+        "refresh and content eviction cannot reimport after cancellation"
+    );
+    let mut new = cancelled.clone();
+    new.run.id = 64;
+    state.plan("owner/repo", Some(&new), false);
+    assert!(state.pending.is_none());
+    assert!(state.error.as_ref().unwrap().1.contains("paused after 64"));
+    assert_eq!(state.visits.len(), 64);
+    state.authorize(prefetch_grant());
+    state.plan("owner/repo", Some(&new), false);
+    assert!(
+        state.pending.is_some(),
+        "only renewed permission resets the automatic budget"
+    );
+}
+
+#[test]
+fn snapshot_keeps_original_provenance_across_ui_generation_changes() {
+    let mut state = State::default();
+    state.authorize(prefetch_grant());
+    let original = target();
+    state.plan("owner/repo", Some(&original), false);
+    state.receive(state.pending.clone().unwrap(), Ok(vec![]));
+    let mut current = original.clone();
+    current.context.generation += 1;
+    state.plan("owner/repo", Some(&current), false);
+    assert!(state.pending.is_none());
+    assert_eq!(state.result.as_ref().unwrap().0, original);
+    assert!(state.result.as_ref().unwrap().0.matches_snapshot(&current));
+    current.context.head = "different head".into();
+    state.plan("owner/repo", Some(&current), false);
+    assert!(state.pending.is_some());
+}
+
+#[test]
+fn incomplete_detail_refresh_holds_new_reads_without_cancelling_valid_permission() {
+    use crossterm::event::KeyCode;
+    let (_dir, mut app) = app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    render(&mut app, &mut terminal);
+    key(&mut app, KeyCode::Char('Y'));
+    let pending = app.web_summary.pending.clone().unwrap();
+    app.ci
+        .detail
+        .as_mut()
+        .unwrap()
+        .warnings
+        .push("Loading jobs; final attempt verification pending".into());
+    assert!(app.web_summary_target().is_none());
+    assert_eq!(
+        app.web_summary_display_target(),
+        Some(pending.target.clone())
+    );
+    let mut worker = Worker::new(app.repo.clone(), "github.com".into(), Environment::absent());
+    for _ in 0..3 {
+        worker.drive(&mut app);
+    }
+    assert_eq!(app.web_summary.pending.as_ref(), Some(&pending));
+    assert!(
+        app.web_summary.next.is_some(),
+        "new launches wait for final validated detail"
+    );
+    app.ci.detail.as_mut().unwrap().warnings.clear();
+    worker.drive(&mut app);
+    assert!(app.web_summary.pending.is_none());
+    assert!(
+        app.web_summary
+            .error
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("Demo mode")
+    );
+    // A real selection loss still cancels immediately.
+    app.web_summary
+        .begin(pending.target, pending.source, pending.profile);
+    app.ci.view = None;
+    worker.drive(&mut app);
+    assert!(app.web_summary.pending.is_none());
+    assert!(app.web_summary.next.is_none());
+}
+
+#[test]
+fn settings_can_revoke_during_partial_detail_but_cannot_approve_a_new_read() {
+    use crossterm::event::KeyCode;
+    let (_dir, mut app) = app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    render(&mut app, &mut terminal);
+    key(&mut app, KeyCode::Char('Y'));
+    let pending = app.web_summary.pending.clone().unwrap();
+    app.ci
+        .detail
+        .as_mut()
+        .unwrap()
+        .warnings
+        .push("Loading jobs".into());
+    key(&mut app, KeyCode::Char('S'));
+    render(&mut app, &mut terminal);
+    assert!(app.web_summary.dialog.is_some());
+    key(&mut app, KeyCode::Char('Y'));
+    assert_eq!(app.web_summary.pending.as_ref(), Some(&pending));
+    key(&mut app, KeyCode::Char('x'));
+    assert!(app.web_summary.grant.is_none());
+    assert!(app.web_summary.pending.is_none());
+    assert!(!app.web_summary.receive(pending, Ok(vec![])));
+}
+
+#[test]
+fn worker_rejects_automatic_request_under_on_demand_grant_before_credentials() {
+    use crossterm::event::KeyCode;
+    let (_dir, mut app) = app();
+    app.web_summary.environment_available = true;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    render(&mut app, &mut terminal);
+    key(&mut app, KeyCode::Char('y'));
+    let mut forged = app.web_summary.pending.clone().unwrap();
+    assert_eq!(forged.source, Source::Environment);
+    forged.mode = ReadMode::Prefetch;
+    app.web_summary.pending = Some(forged.clone());
+    app.web_summary.next = Some(forged);
+    // Even a broken gate can only obtain an absent synthetic ENV, never a store.
+    app.demo = false;
+    let mut worker = Worker::new(app.repo.clone(), "github.com".into(), Environment::absent());
+    worker.drive(&mut app);
+    assert!(
+        app.web_summary
+            .error
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("Session permission changed")
+    );
+    assert!(app.web_summary.pending.is_none());
+}
+
+#[test]
+fn uppercase_y_and_mouse_opt_in_prefetch_and_job_settings_can_downgrade() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (_dir, mut app) = app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    key(&mut app, KeyCode::Char('s'));
+    let geometry = render(&mut app, &mut terminal);
+    let hit = geometry
+        .shortcuts
+        .iter()
+        .flatten()
+        .find(|h| h.key.code == KeyCode::Char('Y'))
+        .unwrap()
+        .area;
+    crate::ui::mouse(
+        &mut app,
+        geometry,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.x,
+            row: hit.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert_eq!(
+        app.web_summary.grant.as_ref().unwrap().mode,
+        ReadMode::Prefetch
+    );
+    app.web_summary
+        .receive(app.web_summary.pending.clone().unwrap(), Ok(vec![]));
+    // Visit a different run while reading one of its jobs, without pressing s.
+    let detail = app.ci.detail.as_mut().unwrap();
+    detail.run.key.id += 100;
+    for job in &mut detail.jobs {
+        job.key.run = detail.run.key;
+    }
+    let job = detail.jobs[0].key;
+    let view = app.ci.view.as_mut().unwrap();
+    view.run = Some(detail.run.key);
+    view.job = Some(job);
+    view.scroll.top = 3;
+    view.tree_focus = false;
+    let target = app.web_summary_target().unwrap();
+    app.web_summary
+        .plan(&app.repo.to_string(), Some(&target), false);
+    assert_eq!(
+        app.web_summary.pending.as_ref().unwrap().mode,
+        ReadMode::Prefetch
+    );
+    assert_eq!(app.ci.view.as_ref().unwrap().job, Some(job));
+    assert_eq!(app.ci.view.as_ref().unwrap().scroll.top, 3);
+    key(&mut app, KeyCode::Char('S'));
+    render(&mut app, &mut terminal);
+    assert!(rendered(&terminal).contains("prefetch ON"));
+    let stale = app.web_summary.pending.clone().unwrap();
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        app.web_summary.grant.as_ref().unwrap().mode,
+        ReadMode::OnDemand
+    );
+    assert!(!app.web_summary.receive(stale, Ok(vec![])));
+    let mut worker = Worker::new(app.repo.clone(), "github.com".into(), Environment::absent());
+    worker.drive(&mut app);
+    assert!(
+        app.web_summary
+            .error
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("Demo mode")
+    );
+    let serial = app.web_summary.serial;
+    worker.drive(&mut app);
+    assert_eq!(app.web_summary.serial, serial);
 }
 
 #[test]

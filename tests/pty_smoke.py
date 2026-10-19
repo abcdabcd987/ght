@@ -82,11 +82,19 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         wait_for(master, b"Allow GitHub web cookie?")
         os.write(master, b"\r")  # Enter is never consent.
         wait_repainted(process, master, slave, b"Allow GitHub web cookie?")
-        wait_repainted(process, master, slave, b"allow for this session")
+        wait_repainted(process, master, slave, b"on demand")
         os.write(master, b"y")
         wait_for(master, b"Demo mode never reads browser cookies or the network.")
         os.write(master, b"s")
         wait_repainted(process, master, slave, b"Demo mode never reads browser cookies or the network.")
+        os.write(master, b"S")
+        wait_for(master, b"Allow GitHub web cookie?")
+        os.write(master, b"Y")  # Explicit session prefetch is distinct from y.
+        wait_for(master, b"Demo mode never reads browser cookies or the network.")
+        os.write(master, b"S")
+        wait_for(master, b"prefetch ON")
+        os.write(master, b"y")  # Downgrade back to on-demand only.
+        wait_for(master, b"Demo mode never reads browser cookies or the network.")
         os.write(master, b"S")
         wait_for(master, b"Allow GitHub web cookie?")
         os.write(master, b"x")  # Revoke the session grant; next read asks again.
