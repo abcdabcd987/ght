@@ -354,6 +354,8 @@ environment variable supplied; later **s** reads reuse permission. **S** reopens
 cookie access; **x** there revokes it. Changing source/profile/account requires
 approval again. Escape declines and Ctrl+g cancels the read. Native imports
 may require Keychain/keyring access; Safari may require Full Disk Access.
+macOS detection checks installed bundles in standard application folders, not
+leftover browser-data directories; Linux detection checks browser-data roots.
 The browser credential is account-wide, not read-only. Requests are GET-only to
 github.com with redirects disabled, and the session must match the `gh` account.
 No automatic polling, credential persistence or cross-run prefetch. Temporary
@@ -361,9 +363,10 @@ cookie-store snapshots are removed on normal completion/cancel, but a crash can
 leave private files behind.
 
 See [consent, manual extraction, platform limits, and Comet test instructions](docs/design/039-cookie-backed-summaries.md).
-Native browser/keychain sign-in behavior still needs real-machine qualification;
-automated tests do not read personal browser stores. Safari named profiles and
-nonstandard stores use the environment fallback.
+Native Comet summary reading has a user-confirmed macOS success; other
+browser/OS combinations still need real-machine qualification. Automated tests
+do not read personal browser stores. Safari named profiles and nonstandard
+stores use the environment fallback.
 
 Timestamp badges have a distinct background and show `[seconds.microseconds]`
 relative to the first valid timestamp in the qualified job-log prefix, before

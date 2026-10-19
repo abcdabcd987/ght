@@ -372,28 +372,76 @@ fn browser_inventory_uses_only_existing_roots_and_config_overrides() {
     );
     std::fs::create_dir_all(chrome.join("google-chrome-beta")).unwrap();
     assert!(detection::detect("linux", &home, &xdg, &chrome).contains(&Source::Chrome));
-    for path in [
-        "Library/Application Support/Comet",
-        "Library/Application Support/Google/Chrome Beta",
-        "Library/Application Support/Arc/User Data",
-        "Applications/Safari.app",
-    ] {
-        std::fs::create_dir_all(home.join(path)).unwrap();
-    }
-    assert_eq!(
-        detection::detect("macos", &home, &xdg, &chrome),
-        vec![
-            Source::Environment,
-            Source::Chrome,
-            Source::Comet,
-            Source::Arc,
-            Source::Safari
-        ]
-    );
     assert_eq!(
         detection::detect("unsupported", &home, &xdg, &chrome),
         vec![Source::Environment]
     );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn macos_inventory_requires_installed_apps_not_leftover_browser_data() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let system = root.path().join("system-applications");
+    let global = root.path().join("applications");
+    let user = home.join("Applications");
+    let locations = detection::Locations::new(Some(home.clone()), None, None)
+        .with_application_dirs(vec![global.clone(), system.clone(), user.clone()]);
+    let detect = || detection::detect_at("macos", &locations);
+    // Reproduce retained/placeholder data for browsers the user does not have.
+    for path in [
+        "Google/Chrome",
+        "Comet",
+        "Microsoft Edge",
+        "Microsoft Edge Beta",
+        "Vivaldi",
+        "Arc/User Data",
+    ] {
+        std::fs::create_dir_all(home.join("Library/Application Support").join(path)).unwrap();
+    }
+    assert_eq!(detect(), vec![Source::Environment]);
+    std::fs::create_dir_all(global.join("Microsoft Edge.app")).unwrap();
+    assert_eq!(
+        detect(),
+        vec![Source::Environment],
+        "empty .app is not enough"
+    );
+    let install = |directory: &std::path::Path, name: &str| {
+        let contents = directory.join(name).join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        // Detection only stats this fixture; it does not parse/read the plist.
+        std::fs::write(contents.join("Info.plist"), b"synthetic bundle metadata").unwrap();
+    };
+    install(&global, "Google Chrome Beta.app");
+    install(&user, "Comet.app");
+    install(&system, "Safari.app");
+    let expected = vec![
+        Source::Environment,
+        Source::Chrome,
+        Source::Comet,
+        Source::Safari,
+    ];
+    assert_eq!(detect(), expected);
+    install(&global, "Arc.app");
+    assert!(detect().contains(&Source::Arc));
+    std::fs::remove_dir_all(global.join("Arc.app")).unwrap();
+    assert_eq!(
+        detect(),
+        expected,
+        "uninstall leaves data but hides the source"
+    );
+    let (_dir, mut app) = app();
+    app.web_summary.sources = detect();
+    key(&mut app, crossterm::event::KeyCode::Char('s'));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let geometry = render(&mut app, &mut terminal);
+    assert_eq!(geometry.web_summary_sources.iter().flatten().count(), 4);
+    let text = rendered(&terminal);
+    for absent in ["Edge", "Vivaldi", "Arc"] {
+        assert!(!text.contains(absent), "{text}");
+    }
+    assert!(app.web_summary.dialog.as_ref().unwrap().fits);
 }
 
 #[test]

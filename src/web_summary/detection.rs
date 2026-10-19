@@ -11,6 +11,7 @@ pub(super) struct Locations {
     home: Option<PathBuf>,
     xdg: Option<PathBuf>,
     chrome: Option<PathBuf>,
+    applications: Vec<PathBuf>,
 }
 impl Locations {
     pub(super) fn new(
@@ -25,7 +26,19 @@ impl Locations {
         let chrome = chrome
             .filter(|p| !p.as_os_str().is_empty())
             .or_else(|| xdg.clone());
-        Self { home, xdg, chrome }
+        let mut applications = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+        ];
+        if let Some(home) = &home {
+            applications.push(home.join("Applications"));
+        }
+        Self {
+            home,
+            xdg,
+            chrome,
+            applications,
+        }
     }
     pub(super) fn environment() -> Self {
         let path = |name| std::env::var_os(name).map(PathBuf::from);
@@ -45,6 +58,11 @@ impl Locations {
             _ => None,
         }
     }
+    #[cfg(test)]
+    pub(super) fn with_application_dirs(mut self, directories: Vec<PathBuf>) -> Self {
+        self.applications = directories;
+        self
+    }
 }
 
 pub fn detected_sources() -> Vec<Source> {
@@ -55,7 +73,8 @@ pub fn detected_sources() -> Vec<Source> {
 pub(super) fn detect(platform: &str, home: &Path, xdg: &Path, chrome: &Path) -> Vec<Source> {
     detect_at(
         platform,
-        &Locations::new(Some(home.into()), Some(xdg.into()), Some(chrome.into())),
+        &Locations::new(Some(home.into()), Some(xdg.into()), Some(chrome.into()))
+            .with_application_dirs(vec![home.join("Applications")]),
     )
 }
 
@@ -66,10 +85,14 @@ pub(super) fn detect_at(platform: &str, locations: &Locations) -> Vec<Source> {
         .into_iter()
         .filter(|s| *s != Source::Environment)
     {
-        if roots(source, platform, locations)
-            .iter()
-            .any(|p| p.is_dir())
-        {
+        let present = if platform == "macos" {
+            macos_app_present(source, &locations.applications)
+        } else {
+            roots(source, platform, locations)
+                .iter()
+                .any(|p| p.is_dir())
+        };
+        if present {
             sources.push(source);
         }
     }
@@ -79,28 +102,51 @@ pub(super) fn detect_at(platform: &str, locations: &Locations) -> Vec<Source> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn macos_app_present(source: Source, directories: &[PathBuf]) -> bool {
+    // Data folders often survive uninstall (or exist without an installation).
+    // Inspect only public bundle metadata, not private browser/profile data.
+    // Standard system/user app folders and symlinked bundles are supported;
+    // renamed/nonstandard installations can use the Environment alternative.
+    let names: &[&str] = match source {
+        Source::Environment => &[],
+        Source::Chrome => &[
+            "Google Chrome.app",
+            "Google Chrome Beta.app",
+            "Google Chrome Dev.app",
+            "Google Chrome Canary.app",
+        ],
+        Source::Chromium => &["Chromium.app"],
+        Source::Comet => &["Comet.app"],
+        Source::Brave => &[
+            "Brave Browser.app",
+            "Brave Browser Beta.app",
+            "Brave Browser Dev.app",
+            "Brave Browser Nightly.app",
+        ],
+        Source::Edge => &[
+            "Microsoft Edge.app",
+            "Microsoft Edge Beta.app",
+            "Microsoft Edge Dev.app",
+            "Microsoft Edge Canary.app",
+        ],
+        Source::Vivaldi => &["Vivaldi.app"],
+        Source::Arc => &["Arc.app"],
+        Source::Opera => &["Opera.app", "Opera Next.app", "Opera Developer.app"],
+        Source::Safari => &["Safari.app"],
+    };
+    directories.iter().any(|directory| {
+        names.iter().any(|name| {
+            let contents = directory.join(name).join("Contents");
+            contents.join("Info.plist").is_file() && contents.join("MacOS").is_dir()
+        })
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(deprecated)]
 fn roots(source: Source, platform: &str, locations: &Locations) -> Vec<PathBuf> {
     if source == Source::Comet {
         return locations.comet_root(platform).into_iter().collect();
-    }
-    if source == Source::Safari {
-        // Public application bundles, never TCC-protected Safari data.
-        return if platform == "macos" {
-            [
-                Some(PathBuf::from("/Applications/Safari.app")),
-                Some(PathBuf::from("/System/Applications/Safari.app")),
-                locations
-                    .home
-                    .as_ref()
-                    .map(|h| h.join("Applications/Safari.app")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect()
-        } else {
-            vec![]
-        };
     }
     // Reuse the pinned library's immutable embedded registry projection:
     // all channels, Snap/Flatpak roots, no second path database or discovery.

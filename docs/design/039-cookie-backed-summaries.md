@@ -40,12 +40,19 @@ cannot update the new view. Successful content remains readable if a retry fails
 | Safari | Default-profile binarycookies only | Not offered; Safari has no Linux implementation |
 | Environment | Supported, initial approval | Supported, initial approval |
 
-The selector shows only detected local browser-data roots (or Safari's public
-application bundle), plus the environment alternative. Inventory uses directory
-metadata only: no profile enumeration, cookie database reads, or key access.
-It reuses the pinned library's embedded path definitions, including supported
-channels/Snap/Flatpak roots, and mirrors its nonempty XDG/Chrome config overrides.
-Nonstandard profile roots may need the environment fallback.
+On macOS the selector checks installed application bundles in `/Applications`,
+`/System/Applications`, and `~/Applications`, including supported channel names
+and symlinked bundles. It stats the bundle's `Contents/Info.plist` and
+`Contents/MacOS`; it does not read their contents. Browser-data directories alone
+are insufficient: they may remain after uninstall, and must not advertise an
+absent app. Renamed apps or installations outside these folders may need the
+environment fallback.
+
+On Linux inventory still checks browser-data roots using the pinned library's
+embedded definitions, including supported channels/Snap/Flatpak roots and its
+nonempty XDG/Chrome config overrides. The environment alternative is always
+offered. Both inventories use filesystem metadata only: no profile enumeration,
+cookie database reads, or key access. Detection is not proof of a usable login.
 
 Approved profile discovery/decryption uses pinned **rookie-cookies 0.6.0** (MIT), with
 default/app-bound features disabled. Registry adapters select the named profile,
@@ -57,8 +64,10 @@ not all profiles. Comet's explicit adapter uses:
 - macOS Keychain service `Comet Safe Storage`, account `Comet`;
 - Linux cryptographic identity `comet`, without probing Chrome's keys.
 
-Comet identity/path support is implemented but must be qualified on the user's
-actual installation. Selecting Comet on Linux does not establish that a Linux
+The user confirmed that native Comet summary reading works on their macOS
+installation after revision `a5ba202` (2026-10-18 Pacific). This is a user-reported
+live result; exact macOS/Comet versions were not supplied, and it does not qualify
+other installations. Selecting Comet on Linux does not establish that a Linux
 Comet release exists. Custom/nonstandard installations can use the environment
 fallback; this increment has no arbitrary cookie-file picker.
 
@@ -172,8 +181,9 @@ Renderer tests also preserve a visible sentinel when a refreshed snapshot
 inserts content above it. Native dark/light consent screenshots were inspected
 for wrapping, overflow, reachability and contrast.
 
-Real cookie-store/keychain/keyring imports have **not** been exercised against a
-signed-in personal browser on either OS in this implementation pass. The earlier
+The agent's tests have **not** exercised a signed-in personal browser store or
+OS keys. The user subsequently confirmed a successful native Comet/macOS read
+as noted above; other browsers and Linux imports remain unqualified. The earlier
 HTTP investigation used a separately exported cookie, not this Rust importer.
 The initial implementation's [hosted Linux and macOS checks](https://github.com/abcdabcd987/ght/actions/runs/39202278442)
 also passed.
@@ -205,6 +215,25 @@ The byte-stream smoke's revoke assertion explicitly repaints before matching
 the full status; unchanged terminal cells are not required to be re-emitted.
 Hosted results for this revision are recorded separately in the evidence bundle;
 the earlier green workflow is not evidence for these newer changes.
+The revision's own [hosted workflow](https://github.com/abcdabcd987/ght/actions/runs/39205135137)
+subsequently completed successfully.
+
+### Installed-macOS-app detection correction
+
+The user reported Edge, Vivaldi and Arc in the selector despite not having those
+apps. The previous directory-presence predicate could accept retained or
+placeholder data; the user's exact data directories were not inspected. macOS
+now uses public app-bundle metadata rather than private data-root presence.
+Linux detection and consent/import boundaries are unchanged.
+
+A hermetic fixture retains data for absent browsers, rejects an empty `.app`,
+detects installed Chrome Beta/Comet/Safari across the three application-folder
+classes, removes Arc while retaining its data, and verifies the actual 80×24
+consent renderer excludes Edge/Vivaldi/Arc. Local formatting, strict Clippy,
+all-target tests (**378 passed, 2 ignored, zero failures**), locked release build
+and all four PTY groups passed. Independent source review found no material
+issue. This is a standard-location/name installation heuristic, not bundle
+identity/signature verification or universal discovery of renamed applications.
 
 ### Comet macOS acceptance
 
