@@ -32,7 +32,7 @@ pub fn pull_request() -> PullRequest {
             }
         })
         .collect();
-    PullRequest {
+    let mut pr = PullRequest {
         ci: None,
         context:PrContext {state:PrState::Open,base_branch:Some("main".into()),head_branch:Some("fix/cache-expiry".into()),changed_files:Some(2),additions:Some(13),deletions:Some(1)},
         summary:PrSummary { number:42,title:"Expire cached entries before returning them".into(),
@@ -67,5 +67,18 @@ pub fn pull_request() -> PullRequest {
         ],
         discussion_state: DiscussionState::Complete,
         warnings:vec!["Offline demo · real draft persistence · publication disabled".into()],
+    };
+    // A later review's reply belongs to the original inline thread, not to a
+    // second detached comment card. Keep this visible in the offline demo.
+    let mut reply = pr.discussion[2].clone();
+    reply.id = Some(4);
+    reply.author = "octocat".into();
+    reply.posted_at = "2026-10-15T11:30:00Z".parse().ok();
+    reply.body = "Added the exact-boundary regression. The original check and this reply stay in the same thread.".into();
+    if let DiscussionKind::Inline(location) = &mut reply.kind {
+        location.review_id = Some(3);
+        location.in_reply_to = Some(2);
     }
+    pr.discussion.push(reply);
+    pr
 }

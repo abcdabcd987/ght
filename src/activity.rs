@@ -1,14 +1,113 @@
 //! Read-only activity presentation. Remote metadata is never a source anchor.
 use crate::{domain::*, theme::Theme};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Read-only projection. Indices always refer to the original discussion vector,
-/// including for transient keys; review membership never grants reply authority.
-pub struct Block {
-    pub entry: usize,
-    pub comments: Vec<usize>,
+/// Original indices/keys survive regrouping. Membership grants no source or
+/// publication authority; those remain with each comment's checked metadata.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Thread {
+    pub root: usize,
+    pub replies: Vec<usize>,
 }
-pub fn blocks(entries: &[DiscussionEntry]) -> Vec<Block> {
-    let mut reviews = std::collections::BTreeMap::new();
+impl Thread {
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.root).chain(self.replies.iter().copied())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Block {
+    Activity(usize),
+    Review { entry: usize, threads: Vec<Thread> },
+    Thread(Thread),
+}
+impl Block {
+    pub fn indices(&self) -> Vec<usize> {
+        match self {
+            Self::Activity(i) => vec![*i],
+            Self::Review { entry, threads } => std::iter::once(*entry)
+                .chain(threads.iter().flat_map(Thread::indices))
+                .collect(),
+            Self::Thread(thread) => thread.indices().collect(),
+        }
+    }
+}
+
+/// Only unique inline IDs establish ancestry. Missing, conflicting or cyclic
+/// relationships stay readable as separate threads, even on partial feeds.
+pub fn threads(entries: &[DiscussionEntry]) -> Vec<Thread> {
+    let mut ids = BTreeMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if matches!(entry.kind, DiscussionKind::Inline(_))
+            && let Some(id) = entry.id.filter(|&id| id > 0)
+        {
+            ids.entry(id)
+                .and_modify(|index| *index = None)
+                .or_insert(Some(i));
+        }
+    }
+    let resolve = |start: usize| -> Option<usize> {
+        let mut index = start;
+        let mut visited = BTreeSet::new();
+        loop {
+            if !visited.insert(index) {
+                return None;
+            }
+            let entry = &entries[index];
+            let DiscussionKind::Inline(location) = &entry.kind else {
+                return None;
+            };
+            if entry
+                .id
+                .is_some_and(|id| ids.get(&id) != Some(&Some(index)))
+            {
+                return None;
+            }
+            if let Some(parent) = location.in_reply_to {
+                index = ids.get(&parent).copied().flatten()?;
+                continue;
+            }
+            // REST ancestry and qualified thread metadata must agree.
+            for &member in &visited {
+                let DiscussionKind::Inline(link) = &entries[member].kind else {
+                    unreachable!()
+                };
+                if let Some(info) = &link.thread
+                    && (Some(info.root_id) != entry.id
+                        || location
+                            .thread
+                            .as_ref()
+                            .is_some_and(|root| root.node_id != info.node_id))
+                {
+                    return None;
+                }
+            }
+            return Some(index);
+        }
+    };
+    let mut replies = vec![Vec::new(); entries.len()];
+    let mut attached = vec![false; entries.len()];
+    for (i, entry) in entries.iter().enumerate() {
+        if matches!(entry.kind, DiscussionKind::Inline(_))
+            && let Some(root) = resolve(i).filter(|root| *root != i)
+        {
+            replies[root].push(i);
+            attached[i] = true;
+        }
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| !attached[*i] && matches!(e.kind, DiscussionKind::Inline(_)))
+        .map(|(i, _)| Thread {
+            root: i,
+            replies: std::mem::take(&mut replies[i]),
+        })
+        .collect()
+}
+
+pub fn blocks(entries: &[DiscussionEntry], completeness: DiscussionState) -> Vec<Block> {
+    let mut reviews = BTreeMap::new();
     for (i, entry) in entries.iter().enumerate() {
         if matches!(entry.kind, DiscussionKind::Review(_))
             && let Some(id) = entry.id.filter(|&id| id > 0)
@@ -19,29 +118,59 @@ pub fn blocks(entries: &[DiscussionEntry]) -> Vec<Block> {
                 .or_insert(Some(i));
         }
     }
-    let mut children = vec![Vec::new(); entries.len()];
-    let mut grouped = vec![false; entries.len()];
-    for (i, entry) in entries.iter().enumerate() {
-        if let DiscussionKind::Inline(location) = &entry.kind
-            && let Some(parent) = location
-                .review_id
-                .and_then(|id| reviews.get(&id))
-                .copied()
-                .flatten()
+    let mut children = (0..entries.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+    let mut standalone = BTreeMap::new();
+    let mut moved_replies = BTreeSet::new();
+    for thread in threads(entries) {
+        moved_replies.extend(thread.replies.iter().copied());
+        let DiscussionKind::Inline(location) = &entries[thread.root].kind else {
+            unreachable!()
+        };
+        if let Some(parent) = location
+            .review_id
+            .and_then(|id| reviews.get(&id))
+            .copied()
+            .flatten()
         {
-            children[parent].push(i);
-            grouped[i] = true;
+            children[parent].push(thread);
+        } else {
+            standalone.insert(thread.root, thread);
         }
     }
-    entries
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !grouped[*i])
-        .map(|(i, _)| Block {
-            entry: i,
-            comments: std::mem::take(&mut children[i]),
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        match &entry.kind {
+            DiscussionKind::Inline(_) => {
+                if let Some(thread) = standalone.remove(&i) {
+                    out.push(Block::Thread(thread));
+                }
+            }
+            DiscussionKind::Review(state) => {
+                let owned: Vec<_> = entries.iter().enumerate().filter_map(|(j, e)| {
+                    matches!(&e.kind, DiscussionKind::Inline(l) if l.review_id.is_some() && l.review_id == entry.id).then_some(j)
+                }).collect();
+                // A reply-only COMMENTED shell carries no additional message or
+                // decision. Preserve all other review events, including orphans.
+                let reply_only = completeness == DiscussionState::Complete
+                    && *state == PublishedReviewState::Commented
+                    && entry.body.trim().is_empty()
+                    && children[i].is_empty()
+                    && entry
+                        .id
+                        .is_some_and(|id| reviews.get(&id) == Some(&Some(i)))
+                    && !owned.is_empty()
+                    && owned.iter().all(|j| moved_replies.contains(j));
+                if !reply_only {
+                    out.push(Block::Review {
+                        entry: i,
+                        threads: std::mem::take(&mut children[i]),
+                    });
+                }
+            }
+            DiscussionKind::Conversation => out.push(Block::Activity(i)),
+        }
+    }
+    out
 }
 
 pub fn inline_location(location: &InlineLocation, compact: bool) -> String {

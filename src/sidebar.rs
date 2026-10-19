@@ -27,6 +27,8 @@ pub enum Content {
         line: String,
         location_bytes: usize,
         last_child: Option<bool>,
+        /// Attached replies occupy a second tree level, with an optional outer rail.
+        reply_rail: Option<bool>,
     },
 }
 impl Entry {
@@ -256,33 +258,72 @@ pub fn entries_with_ci(
         ),
         target: Target::Section(Section::Discussion),
     });
-    for block in crate::activity::blocks(&pr.discussion) {
-        let entry = &pr.discussion[block.entry];
-        out.push(activity_entry(
-            entry,
-            block.entry,
-            None,
-            block.comments.len(),
-        ));
-        for (i, &index) in block.comments.iter().enumerate() {
-            out.push(activity_entry(
-                &pr.discussion[index],
-                index,
-                Some(i + 1 == block.comments.len()),
-                0,
-            ));
+    for block in crate::activity::blocks(&pr.discussion, pr.discussion_state) {
+        match block {
+            crate::activity::Block::Activity(index) => {
+                out.push(activity_entry(
+                    &pr.discussion[index],
+                    index,
+                    None,
+                    false,
+                    None,
+                ));
+            }
+            crate::activity::Block::Review { entry, threads } => {
+                out.push(activity_entry(
+                    &pr.discussion[entry],
+                    entry,
+                    None,
+                    !threads.is_empty(),
+                    None,
+                ));
+                for (i, thread) in threads.iter().enumerate() {
+                    activity_thread(&mut out, pr, thread, Some(i + 1 == threads.len()));
+                }
+            }
+            crate::activity::Block::Thread(thread) => {
+                activity_thread(&mut out, pr, &thread, None);
+            }
         }
     }
     out
+}
+fn activity_thread(
+    out: &mut Vec<Entry>,
+    pr: &PullRequest,
+    thread: &crate::activity::Thread,
+    last_child: Option<bool>,
+) {
+    out.push(activity_entry(
+        &pr.discussion[thread.root],
+        thread.root,
+        last_child,
+        false,
+        None,
+    ));
+    for (i, &index) in thread.replies.iter().enumerate() {
+        out.push(activity_entry(
+            &pr.discussion[index],
+            index,
+            Some(i + 1 == thread.replies.len()),
+            false,
+            Some(last_child == Some(false)),
+        ));
+    }
 }
 fn activity_entry(
     entry: &DiscussionEntry,
     index: usize,
     last_child: Option<bool>,
-    children: usize,
+    children: bool,
+    reply_rail: Option<bool>,
 ) -> Entry {
     let content = if let DiscussionKind::Inline(location) = &entry.kind {
-        let location = crate::activity::inline_location(location, true);
+        let location = if reply_rail.is_some() {
+            format!("@{}", crate::activity::label(&entry.author))
+        } else {
+            crate::activity::inline_location(location, true)
+        };
         Content::Inline {
             location_bytes: location.len(),
             line: format!(
@@ -296,6 +337,7 @@ fn activity_entry(
                 crate::activity::preview(&entry.body)
             ),
             last_child,
+            reply_rail,
         }
     } else {
         Content::Activity {
@@ -304,7 +346,7 @@ fn activity_entry(
                 crate::activity::date(entry),
                 crate::activity::preview(&entry.body),
             ],
-            has_children: children > 0,
+            has_children: children,
         }
     };
     Entry {

@@ -14,6 +14,7 @@ use ratatui::{Terminal, backend::TestBackend};
 
 fn grouped() -> PullRequest {
     let mut pr = demo::pull_request();
+    pr.discussion.truncate(4);
     let DiscussionKind::Inline(l) = &mut pr.discussion[2].kind else {
         panic!()
     };
@@ -39,6 +40,7 @@ fn grouped() -> PullRequest {
     l.line = None;
     l.original_line = Some(17);
     l.thread = None;
+    l.in_reply_to = Some(9999);
     let mut transient = orphan.clone();
     transient.id = None;
     transient.body = "Transient comment".into();
@@ -46,6 +48,7 @@ fn grouped() -> PullRequest {
         panic!()
     };
     l.review_id = Some(1);
+    l.in_reply_to = Some(2);
     pr.discussion.extend([reply, orphan, transient]);
     pr
 }
@@ -105,17 +108,17 @@ fn area_text(t: &Terminal<TestBackend>, area: Rect) -> String {
 #[test]
 fn exact_review_membership_shared_projection_keeps_orphans_and_original_transient_keys() {
     let pr = grouped();
-    let blocks = activity::blocks(&pr.discussion);
+    let blocks = activity::blocks(&pr.discussion, pr.discussion_state);
     assert_eq!(
         blocks
             .iter()
-            .map(|b| (b.entry, b.comments.clone()))
+            .map(activity::Block::indices)
             .collect::<Vec<_>>(),
-        [(0, vec![]), (1, vec![2, 6]), (3, vec![4]), (5, vec![])]
+        [vec![0], vec![1, 2, 4, 6], vec![3], vec![5]]
     );
     let (_dir, mut app) = fixture(pr.clone());
     render(&mut app, 120, 40);
-    let expected = [0, 1, 2, 6, 3, 4, 5].map(|i| pr.discussion[i].key(i));
+    let expected = [0, 1, 2, 4, 6, 3, 5].map(|i| pr.discussion[i].key(i));
     assert_eq!(
         app.sidebar_entries
             .iter()
@@ -152,19 +155,12 @@ fn exact_review_membership_shared_projection_keeps_orphans_and_original_transien
 
     let mut duplicate = pr.discussion;
     duplicate.push(duplicate[1].clone());
-    let blocks = activity::blocks(&duplicate);
-    assert!(
-        blocks
-            .iter()
-            .find(|b| b.entry == 1)
-            .unwrap()
-            .comments
-            .is_empty()
-    );
-    assert!(blocks.iter().any(|b| b.entry == 2) && blocks.iter().any(|b| b.entry == 6));
+    let blocks = activity::blocks(&duplicate, DiscussionState::Complete);
+    assert!(blocks.iter().any(|b| b.indices() == vec![1]));
+    assert!(blocks.iter().any(|b| b.indices() == vec![2, 4, 6]));
     let mut indices = blocks
         .iter()
-        .flat_map(|b| std::iter::once(b.entry).chain(b.comments.iter().copied()))
+        .flat_map(activity::Block::indices)
         .collect::<Vec<_>>();
     indices.sort_unstable();
     assert_eq!(indices, (0..duplicate.len()).collect::<Vec<_>>());

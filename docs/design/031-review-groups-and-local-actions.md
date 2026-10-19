@@ -1,15 +1,19 @@
 # Review groups and local actions
 
 Status: implemented and locally qualified, October 17, 2026.
+Update, October 19: cross-review reply placement below is superseded by the
+thread-first requirement in the [UX contract](../spec/007-ux-principles.md).
 Requirements: [the ongoing prototype conversation](https://www.perplexity.ai/teammate/db3b5d21-e3d5-415d-8c7c-ad54637d9fa5)
 and [the standing UX contract](../spec/007-ux-principles.md).
 
 ## One submitted review, one group
 
-The shared, read-only projection joins positive inline `pull_request_review_id`
-to an actual review entry's ID. It does not infer membership from author, time,
-reply roots, or display order. The original discussion vector and indices remain
-unchanged, including load-local transient activity keys.
+The shared, read-only projection joins each original inline root's positive
+`pull_request_review_id` to an actual review entry's ID. Explicit reply ancestry
+now keeps later replies with that root; author, time and display order never
+establish membership. The original discussion vector and indices remain
+unchanged, including load-local transient activity keys. See
+[the thread-first update](042-inline-thread-grouping.md).
 
 The main Activity section contains a review's decision, overall message, and
 indented inline children with their recorded diff excerpts. The sidebar uses a
@@ -20,8 +24,10 @@ ungrouped. Source-anchored thread cards remain beside their qualified source.
 
 Every child owns its own activity band before context, body, and controls.
 Selection, reply roots, thread resolution, and current-source jumps remain
-independent of grouping. A later reply in another review belongs to its own
-review, not necessarily its thread root's review. Surviving typed sidebar-top
+independent of grouping. Replies now stay with their original thread, regardless
+of their own submission's review ID. Only a complete feed's empty COMMENTED
+wrapper whose known members all moved as replies is omitted; meaningful review
+messages and other decisions remain separate. Surviving typed sidebar-top
 identity is retained through regrouping; fresh transient/missing targets fall
 back to Activity, not another item at the same numeric position.
 

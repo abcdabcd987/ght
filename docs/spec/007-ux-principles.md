@@ -68,6 +68,11 @@ identities, not by treating a changed revision or removed target as the old one.
 Explain such changes and use an understandable fallback rather than silently
 retargeting source or discarding text.
 
+Published inline replies stay beneath their original comment, even when GitHub
+assigns them to a later review submission. Organize review → thread → replies,
+show recorded code context once per attached thread, and keep each reply's own
+identity/actions. The sidebar must show the same hierarchy.
+
 ### 5. Prefer an understandable hierarchy over new navigation modes
 
 Keep related navigation next to the document. The continuous PR page and sidebar

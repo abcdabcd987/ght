@@ -11,7 +11,11 @@ fn fixture() -> (tempfile::TempDir, App) {
         true,
         DraftStore::new(dir.path().join("state")).unwrap(),
     );
-    app.receive(0, Ok(Response::Loaded(demo::pull_request())));
+    // This fixture tests a single inline card immediately followed by source.
+    // Cross-review replies are covered by the composed thread-grouping tests.
+    let mut pr = demo::pull_request();
+    pr.discussion.truncate(4);
+    app.receive(0, Ok(Response::Loaded(pr)));
     (dir, app)
 }
 fn draw_at(app: &mut App, w: u16, h: u16) -> (Terminal<TestBackend>, Geometry) {

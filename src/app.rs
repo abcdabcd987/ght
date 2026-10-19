@@ -1460,15 +1460,20 @@ impl App {
             .position(|r| r.band == Some(document::Band::Section(document::Section::Discussion)))
             .unwrap_or(0);
         for index in [&mut self.cursor, &mut self.content_view.top] {
-            if self
-                .rows
-                .iter()
-                .take(index.saturating_add(1))
-                .rev()
-                .find_map(|r| r.band)
-                .is_some_and(|band| {
-                    matches!(band, document::Band::Activity(ActivityKey::Transient(_)))
-                })
+            if self.rows.get(*index).is_some_and(|row| row.file.is_none())
+                && self
+                    .rows
+                    .iter()
+                    .take(index.saturating_add(1))
+                    .rev()
+                    .find_map(|r| r.band)
+                    .is_some_and(|band| {
+                        matches!(
+                            band,
+                            document::Band::Activity(ActivityKey::Transient(_))
+                                | document::Band::Thread(ActivityKey::Transient(_))
+                        )
+                    })
             {
                 *index = section;
             }

@@ -59,14 +59,18 @@ ght OWNER/REPO --pr 123 --no-local-git
   expanded details/summary) uses an inert HTML parser. No CSS/JavaScript, image
   downloads or browser layout. Fenced/inline code stays literal; raw mode retains
   the original markup. CRLF prose is normalized without enabling terminal controls.
-- Activity groups each submitted review's decision, overall message, and inline
-  comments by GitHub's explicit review ID. Top-level entries retain posting-time
-  order; children remain inside their review. Unmatched comments stay visible.
+- Activity and the sidebar group review → original inline comment → replies.
+  Replies stay with their original thread even when posted in a later review;
+  recorded diff context appears once per attached thread. Thread roots use their
+  explicit review ID, and top-level entries retain feed order. Missing, duplicate,
+  or conflicting ancestry leaves comments independently readable.
   Dates use the machine's local
   timezone with its abbreviation (for example PDT/PST), on the same header line as the username
   and available location/ID metadata (horizontal scrolling reveals long headers).
-  Grouped inline children omit their individual timestamps. Review decisions are
-  bold and colored; empty review messages still retain their decision.
+  Every reply retains its author, timestamp, ID, and individual actions. Review
+  decisions are bold and colored. Empty reply-only COMMENTED wrappers are omitted
+  only for complete feeds; meaningful messages, other decisions, and uncertain
+  or unmatched reviews remain visible.
   Undated top-level entries are last, and failed/limited feeds remain visibly partial.
   This is not the complete GitHub event timeline or an aggregate review status.
 - `C` shows/hides loaded inline comments beside their qualified current diff

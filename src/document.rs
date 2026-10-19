@@ -556,25 +556,29 @@ pub fn build_folded(
     };
     // Index only loaded thread destinations, not every source line. Matching
     // actual source cells below qualifies coordinates without widening authority.
+    let thread_groups = crate::activity::threads(&pr.discussion);
     let mut threads = std::collections::BTreeMap::<
         &str,
-        std::collections::BTreeMap<(Side, u32), Vec<usize>>,
+        std::collections::BTreeMap<(Side, u32), Vec<&crate::activity::Thread>>,
     >::new();
     let mut seen = std::collections::BTreeSet::new();
     if prefs.show_comments {
-        for (index, entry) in pr.discussion.iter().enumerate() {
-            if let DiscussionKind::Inline(location) = &entry.kind
-                && let Some(id) = entry.id
+        for group in &thread_groups {
+            if let Some(id) = pr.discussion[group.root].id
                 && seen.insert(id)
-                && let Some(thread) = &location.thread
-                && let Some((path, side, line)) = thread.current_location(pr)
+                && let Some((path, side, line)) = group.indices().find_map(|i| {
+                    let DiscussionKind::Inline(location) = &pr.discussion[i].kind else {
+                        return None;
+                    };
+                    location.thread.as_ref()?.current_location(pr)
+                })
             {
                 threads
                     .entry(path)
                     .or_default()
                     .entry((side, line))
                     .or_default()
-                    .push(index);
+                    .push(group);
             }
         }
     }
@@ -718,21 +722,17 @@ pub fn build_folded(
                     .copied()
                     .collect();
                 rows.push(row);
-                for index in comments {
+                for group in comments {
                     let thread_start = rows.len();
-                    let entry = &pr.discussion[index];
-                    let header = activity_heading(entry, theme);
-                    let mut band =
-                        DocRow::divider(header.to_string(), None, Band::Thread(entry.key(index)));
-                    band.rich = Some(header);
-                    rows.push(band);
-                    if prefs.markdown {
-                        markdown(&mut rows, &entry.body, thread_width, theme);
-                    } else {
-                        prose(&mut rows, &entry.body, thread_width);
-                    }
-                    activity_actions(&mut rows, entry, pr, theme, thread_width);
-                    rows.push(DocRow::prose(Line::raw("")));
+                    activity_thread(
+                        &mut rows,
+                        group,
+                        pr,
+                        theme,
+                        thread_width,
+                        prefs.markdown,
+                        ThreadPresentation::Source,
+                    );
                     for row in &mut rows[thread_start..] {
                         row.placement = RowPlacement::SplitRight;
                     }
@@ -757,7 +757,7 @@ pub fn build_folded(
             DiscussionState::Loading => "Loading activity… Available entries appear below.",
             DiscussionState::Partial => "PARTIAL activity · some feeds are unavailable or limited.",
             DiscussionState::Complete => {
-                "Local time · reviews grouped by submission · not the complete GitHub event timeline."
+                "Local time · reviews and inline reply threads · not the complete GitHub event timeline."
             }
         },
         width,
@@ -772,8 +772,25 @@ pub fn build_folded(
             width,
         );
     }
-    for block in crate::activity::blocks(&pr.discussion) {
-        let index = block.entry;
+    for block in crate::activity::blocks(&pr.discussion, pr.discussion_state) {
+        if let crate::activity::Block::Thread(thread) = &block {
+            rows.push(DocRow::prose(Line::raw("")));
+            activity_thread(
+                &mut rows,
+                thread,
+                pr,
+                theme,
+                width,
+                prefs.markdown,
+                ThreadPresentation::Standalone,
+            );
+            continue;
+        }
+        let (index, threads) = match &block {
+            crate::activity::Block::Activity(index) => (*index, &[][..]),
+            crate::activity::Block::Review { entry, threads } => (*entry, threads.as_slice()),
+            crate::activity::Block::Thread(_) => unreachable!(),
+        };
         let entry = &pr.discussion[index];
         rows.push(DocRow::prose(Line::raw("")));
         let header = activity_heading(entry, theme);
@@ -781,57 +798,37 @@ pub fn build_folded(
         band.rich = Some(header);
         rows.push(band);
         let body_start = rows.len();
-        let body_width = if block.comments.is_empty() {
+        let body_width = if threads.is_empty() {
             width
         } else {
             width.saturating_sub(3)
         };
-        if !entry.body.trim().is_empty() || block.comments.is_empty() {
-            activity_body(&mut rows, entry, pr, theme, body_width, prefs.markdown);
+        if !entry.body.trim().is_empty() || threads.is_empty() {
+            activity_body(
+                &mut rows,
+                entry,
+                pr,
+                theme,
+                body_width,
+                prefs.markdown,
+                false,
+            );
         } else {
             activity_actions(&mut rows, entry, pr, theme, body_width);
         }
-        for index in &block.comments {
-            let child = &pr.discussion[*index];
+        for thread in threads {
             rows.push(DocRow::prose(Line::raw("")));
-            let DiscussionKind::Inline(location) = &child.kind else {
-                unreachable!()
-            };
-            let mut header = Line::from(vec![
-                Span::styled(
-                    crate::activity::inline_location(location, false),
-                    Style::default()
-                        .fg(rgb(theme.fg))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(" · @{}", crate::activity::label(&child.author)),
-                    Style::default().fg(rgb(theme.muted)),
-                ),
-            ]);
-            if let Some(thread) = &location.thread {
-                header.spans.push(Span::styled(
-                    match thread.resolved {
-                        Some(true) => " · Resolved",
-                        Some(false) => " · Unresolved",
-                        None => " · Resolution unknown",
-                    },
-                    Style::default().fg(rgb(theme.muted)),
-                ));
-            }
-            if location.in_reply_to.is_some() {
-                header.spans.push(Span::styled(
-                    " · Reply",
-                    Style::default().fg(rgb(theme.muted)),
-                ));
-            }
-            let mut row =
-                DocRow::divider(header.to_string(), None, Band::Activity(child.key(*index)));
-            row.rich = Some(header);
-            rows.push(row);
-            activity_body(&mut rows, child, pr, theme, body_width, prefs.markdown);
+            activity_thread(
+                &mut rows,
+                thread,
+                pr,
+                theme,
+                body_width,
+                prefs.markdown,
+                ThreadPresentation::Review,
+            );
         }
-        if !block.comments.is_empty() {
+        if !threads.is_empty() {
             for row in &mut rows[body_start..] {
                 row.review_rail = ReviewRail::Body;
             }
@@ -843,6 +840,99 @@ pub fn build_folded(
     rows
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadPresentation {
+    Review,
+    Standalone,
+    Source,
+}
+fn activity_thread(
+    rows: &mut Vec<DocRow>,
+    thread: &crate::activity::Thread,
+    pr: &PullRequest,
+    theme: &Theme,
+    width: usize,
+    rich: bool,
+    presentation: ThreadPresentation,
+) {
+    for (position, index) in thread.indices().enumerate() {
+        let entry = &pr.discussion[index];
+        let reply = position > 0;
+        let DiscussionKind::Inline(location) = &entry.kind else {
+            unreachable!()
+        };
+        let header = if reply {
+            Line::from(vec![
+                Span::styled(
+                    format!("↳ @{} · Reply", crate::activity::label(&entry.author)),
+                    Style::default()
+                        .fg(rgb(theme.fg))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " · {}{}",
+                        crate::activity::date(entry),
+                        entry.id.map_or_else(String::new, |id| format!(" · #{id}"))
+                    ),
+                    Style::default().fg(rgb(theme.muted)),
+                ),
+            ])
+        } else if presentation == ThreadPresentation::Review {
+            let mut header = Line::from(vec![
+                Span::styled(
+                    crate::activity::inline_location(location, false),
+                    Style::default()
+                        .fg(rgb(theme.fg))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · @{}", crate::activity::label(&entry.author)),
+                    Style::default().fg(rgb(theme.muted)),
+                ),
+            ]);
+            if let Some(info) = &location.thread {
+                header.spans.push(Span::styled(
+                    match info.resolved {
+                        Some(true) => " · Resolved",
+                        Some(false) => " · Unresolved",
+                        None => " · Resolution unknown",
+                    },
+                    Style::default().fg(rgb(theme.muted)),
+                ));
+            }
+            header
+        } else {
+            activity_heading(entry, theme)
+        };
+        let band = if presentation == ThreadPresentation::Source {
+            Band::Thread(entry.key(index))
+        } else {
+            Band::Activity(entry.key(index))
+        };
+        let mut row = DocRow::divider(header.to_string(), None, band);
+        row.rich = Some(header);
+        rows.push(row);
+        if !reply && location.in_reply_to.is_some() {
+            prose(
+                rows,
+                "Thread link unavailable or ambiguous; showing this reply separately.",
+                width,
+            );
+        }
+        activity_body(
+            rows,
+            entry,
+            pr,
+            theme,
+            width,
+            rich,
+            !reply && presentation != ThreadPresentation::Source,
+        );
+        rows.push(DocRow::prose(Line::raw("")));
+    }
+}
+
 fn activity_body(
     rows: &mut Vec<DocRow>,
     entry: &DiscussionEntry,
@@ -850,8 +940,9 @@ fn activity_body(
     theme: &Theme,
     width: usize,
     rich: bool,
+    context: bool,
 ) {
-    if let DiscussionKind::Inline(location) = &entry.kind {
+    if context && let DiscussionKind::Inline(location) = &entry.kind {
         recorded_context(rows, location, theme, width);
     }
     if entry.body.trim().is_empty() {

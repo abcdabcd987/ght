@@ -664,7 +664,11 @@ fn dividers_fill_the_view_separate_files_and_never_acquire_source_anchors() {
         .collect();
     assert_eq!(
         dividers.len(),
-        6 + crate::activity::blocks(&app.pr.as_ref().unwrap().discussion).len()
+        6 + crate::activity::blocks(
+            &app.pr.as_ref().unwrap().discussion,
+            app.pr.as_ref().unwrap().discussion_state
+        )
+        .len()
             + app
                 .rows
                 .iter()

@@ -1647,6 +1647,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                     line,
                     location_bytes,
                     last_child,
+                    reply_rail,
                 } = &entry.content
                 {
                     let cue = base.fg(rgb(if i == selected {
@@ -1654,6 +1655,13 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                     } else {
                         theme.separator()
                     }));
+                    let indent = if reply_rail.is_some() { 2 } else { 0 };
+                    if reply_rail == &Some(true) {
+                        frame.render_widget(
+                            Paragraph::new("│").style(cue),
+                            Rect::new(area.x + 1, y, 1, 1),
+                        );
+                    }
                     frame.render_widget(
                         Paragraph::new(match last_child {
                             Some(true) => "└",
@@ -1661,7 +1669,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                             None => "·",
                         })
                         .style(cue),
-                        Rect::new(area.x + 1, y, 1, 1),
+                        Rect::new(area.x + 1 + indent, y, 1, 1),
                     );
                     let (location, preview) = line.split_at(*location_bytes);
                     let text = Line::from(vec![
@@ -1672,11 +1680,16 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                         Paragraph::new(viewport::window(
                             &text,
                             app.sidebar_horizontal,
-                            area.width.saturating_sub(4) as usize,
+                            area.width.saturating_sub(4 + indent) as usize,
                             base,
                         ))
                         .style(base),
-                        Rect::new(area.x + 3, y, area.width.saturating_sub(4), 1),
+                        Rect::new(
+                            area.x + 3 + indent,
+                            y,
+                            area.width.saturating_sub(4 + indent),
+                            1,
+                        ),
                     );
                     continue;
                 }
@@ -2838,3 +2851,6 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/theme_picker.rs"]
 mod theme_picker_tests;
+#[cfg(test)]
+#[path = "../tests/unit/thread_grouping.rs"]
+mod thread_grouping_tests;
