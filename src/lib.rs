@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod ansi;
 pub mod app;
 pub mod ci;
 pub mod ci_worker;

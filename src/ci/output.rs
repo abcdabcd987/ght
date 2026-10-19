@@ -1,11 +1,12 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ContextLine {
     pub id: usize,
     pub text: Arc<str>,
     pub elapsed: Option<i64>,
+    pub styles: Arc<[crate::ansi::Run]>,
 }
 
 #[cfg(test)]
@@ -25,12 +26,35 @@ pub struct OutputBuffer {
     context_bytes: usize,
     pub stopped: Option<String>,
     pub seek: Option<(u64, GroupId)>,
+    charge: usize,
 }
 impl OutputBuffer {
+    pub fn resident_bytes(&self) -> usize {
+        self.charge
+    }
+    fn recount(&mut self) {
+        // Include a conservative allowance for the current rendered projection
+        // (text, spans and row identities), not just network payload bytes.
+        self.charge = self.composed.0.resident_bytes() * 3
+            + self.composed.1.capacity() * std::mem::size_of::<usize>()
+            + self
+                .pages
+                .iter()
+                .map(|p| p.log.resident_bytes())
+                .sum::<usize>()
+            + self
+                .prefetched
+                .as_ref()
+                .map_or(0, |p| p.log.resident_bytes())
+            + self.context_bytes
+            + self.before.capacity() * 8
+            + (self.boundaries.len() + self.prefixes.len()) * 96
+            + 1024;
+    }
     pub fn new(page: OutputPage) -> Self {
         let boundaries = BTreeMap::from([(page.start, page.next.unwrap_or(page.total))]);
         let composed = Log::compose(std::iter::once(&page));
-        Self {
+        let mut buffer = Self {
             pages: VecDeque::from([page]),
             before: Vec::new(),
             prefetched: None,
@@ -41,7 +65,10 @@ impl OutputBuffer {
             context_bytes: 0,
             stopped: None,
             seek: None,
-        }
+            charge: 0,
+        };
+        buffer.recount();
+        buffer
     }
     pub fn first(&self) -> &OutputPage {
         self.pages.front().unwrap()
@@ -97,11 +124,13 @@ impl OutputBuffer {
             self.composed = Log::compose_context(self.pages.iter(), &self.context);
             self.stopped = None;
             self.seek = None;
+            self.recount();
             return true;
         }
         if self.next() == Some(page.start) || self.previous() == Some(page.start) {
             self.boundaries.insert(page.start, end);
             self.prefetched = Some(page);
+            self.recount();
             true
         } else {
             false
@@ -202,11 +231,13 @@ impl OutputBuffer {
                             .find(|c| c.id == ids[index])
                             .cloned()
                             .unwrap_or_else(|| {
-                                added += log.lines[index].len();
+                                added += log.lines[index].len()
+                                    + std::mem::size_of_val(log.styles[index].as_ref());
                                 ContextLine {
                                     id: ids[index],
                                     text: Arc::from(log.lines[index].as_str()),
                                     elapsed: log.elapsed[index],
+                                    styles: log.styles[index].clone(),
                                 }
                             })
                     })
@@ -223,6 +254,7 @@ impl OutputBuffer {
                     added += carried.len() * std::mem::size_of::<ContextLine>();
                     if self.context_bytes.saturating_add(added) > 16 * 1024 * 1024 {
                         self.stopped=Some("Grouping context limit reached; retained output is not the end of the log".into());
+                        self.recount();
                         return false;
                     }
                     self.context_bytes += added;
@@ -252,6 +284,145 @@ impl OutputBuffer {
         if earlier {
             self.stopped = None;
         }
+        self.recount();
         true
+    }
+}
+
+/// Only immutable reading data is spilled. View folds/cursor/scroll are never
+/// serialized, so a delayed restoration cannot roll back later input.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Snapshot {
+    pages: VecDeque<OutputPage>,
+    before: Vec<u64>,
+    prefetched: Option<OutputPage>,
+    boundaries: BTreeMap<u64, u64>,
+    lines: BTreeMap<usize, ContextLine>,
+    contexts: Vec<Vec<usize>>,
+    prefixes: BTreeMap<u64, usize>,
+    context: usize,
+    context_bytes: usize,
+    stopped: Option<String>,
+    seek: Option<(u64, GroupId)>,
+}
+impl OutputBuffer {
+    pub(super) fn snapshot(&mut self) -> Snapshot {
+        let mut lines = BTreeMap::new();
+        let mut contexts = Vec::new();
+        let mut known = BTreeMap::new();
+        let mut intern = |context: &Arc<Vec<ContextLine>>| {
+            let address = Arc::as_ptr(context) as usize;
+            *known.entry(address).or_insert_with(|| {
+                let index = contexts.len();
+                contexts.push(
+                    context
+                        .iter()
+                        .map(|line| {
+                            lines.entry(line.id).or_insert_with(|| line.clone());
+                            line.id
+                        })
+                        .collect(),
+                );
+                index
+            })
+        };
+        let context = intern(&self.context);
+        let prefixes = self.prefixes.iter().map(|(k, v)| (*k, intern(v))).collect();
+        Snapshot {
+            pages: std::mem::take(&mut self.pages),
+            before: std::mem::take(&mut self.before),
+            prefetched: self.prefetched.take(),
+            boundaries: std::mem::take(&mut self.boundaries),
+            lines,
+            contexts,
+            prefixes,
+            context,
+            context_bytes: self.context_bytes,
+            stopped: self.stopped.take(),
+            seek: self.seek,
+        }
+    }
+}
+impl Snapshot {
+    pub(super) fn restore(self) -> anyhow::Result<OutputBuffer> {
+        // Visible pins may keep more than the nominal three tiny segments.
+        // Match promote's actual byte/line bounds, not its eviction preference.
+        anyhow::ensure!(
+            !self.pages.is_empty()
+                && self.pages.iter().fold(0u64, |n, p| n
+                    .saturating_add(p.next.unwrap_or(p.total).saturating_sub(p.start)))
+                    <= 768 * 1024
+                && self
+                    .pages
+                    .iter()
+                    .fold(0usize, |n, p| n.saturating_add(p.log.lines.len()))
+                    <= 24000,
+            "Invalid reading snapshot"
+        );
+        let first = self.pages.front().unwrap();
+        for page in self.pages.iter().chain(self.prefetched.iter()) {
+            page.log.validate()?;
+            anyhow::ensure!(
+                page.output == first.output
+                    && page.token == first.token
+                    && page.source == first.source
+                    && page.start <= page.total
+                    && usize::try_from(page.start)
+                        .ok()
+                        .and_then(|s| s.checked_add(page.log.lines.len()))
+                        .is_some()
+                    && page.next.is_none_or(|n| n > page.start && n <= page.total),
+                "Invalid cached page identity"
+            );
+        }
+        for line in self.lines.values() {
+            validate_line(&line.text, &line.styles)?;
+        }
+        let contexts = self
+            .contexts
+            .iter()
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| {
+                        self.lines
+                            .get(id)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("Missing reading context"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()
+                    .map(Arc::new)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let context = contexts
+            .get(self.context)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Missing current reading context"))?;
+        let prefixes = self
+            .prefixes
+            .into_iter()
+            .map(|(k, v)| {
+                contexts
+                    .get(v)
+                    .cloned()
+                    .map(|v| (k, v))
+                    .ok_or_else(|| anyhow::anyhow!("Missing prefix reading context"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let composed = Log::compose_context(self.pages.iter(), &context);
+        let mut buffer = OutputBuffer {
+            pages: self.pages,
+            before: self.before,
+            prefetched: self.prefetched,
+            boundaries: self.boundaries,
+            composed,
+            context,
+            prefixes,
+            context_bytes: self.context_bytes,
+            stopped: self.stopped,
+            seek: self.seek,
+            charge: 0,
+        };
+        buffer.recount();
+        Ok(buffer)
     }
 }

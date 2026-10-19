@@ -324,9 +324,19 @@ ETag. Changed objects restart visibly rather than mixing bytes; missing/poisoned
 spools replay from the origin under the same validator. This adapter is not a
 per-step UI fallback. Archives require a
 bounded full download and selected-member CRC check, not streaming ZIP extraction.
-Raw acquisition and each spool are capped at 480 MiB. Four output neighborhoods
-per reading view, four cached reading views and eight run details are retained;
-bounded parser/context limits stop with a notice instead of inventing groups.
+Raw acquisition and each spool are capped at 480 MiB. Expanded steps have no
+four-output limit. Parsed reading data across active and cached views targets
+64 MiB, with a 320 MiB accounted working ceiling including pending responses and
+local-task scratch space (not an RSS guarantee). Offscreen data spills to a
+process-private temporary cache capped at 512 MiB and restores automatically on
+reading interest, preserving folds and typed reading bookmarks. A local failure
+retains the last readable copy; `r` explicitly retries. Four cached reading views
+and eight run details remain bounded, as do parser/context limits.
+
+Original ANSI SGR colors and supported text styles survive decoding, paging and
+backscroll. Standard palette colors use readable light/dark inks; explicit
+indexed/RGB colors retain their values. Only typed styles reach the renderer:
+OSC, cursor movement and other terminal-control commands are suppressed.
 
 The selected job's exact **Check report** is fetched independently and rendered
 as Markdown. Job/check/head/suite identity is validated; empty, unavailable,

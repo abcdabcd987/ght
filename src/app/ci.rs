@@ -488,31 +488,9 @@ impl App {
                             view.selected_group = Some(actual.group());
                         }
                     }
-                    // Bounded parsed retention, independent of disk spools.
-                    if view.output_pages.len() >= 4 && !view.output_pages.contains_key(&actual) {
-                        let old = view.output_pages.keys().copied().find(|o| {
-                            !view.output_ranges.get(o).is_some_and(|(a, b)| {
-                                view.scroll.top <= *b && view.scroll.top + view.scroll.height >= *a
-                            })
-                        });
-                        let Some(old) = old else {
-                            view.output_errors.insert(actual,"Reading-window limit reached; fold an earlier output to free its view".into());
-                            view.output_failed.insert(actual, 0);
-                            return;
-                        };
-                        view.output_pages.remove(&old);
-                        view.output_errors.remove(&old);
-                        view.output_failed.remove(&old);
-                        view.groups.insert(old.group(), false);
-                        view.groups.retain(|id, _| match (old, id) {
-                            (OutputId::Job, GroupId::Line(_)) => false,
-                            (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => {
-                                number != *n
-                            }
-                            _ => true,
-                        });
-                        view.output_notice=Some("An off-screen output view was released to bound memory; expand it to reload.".into());
-                    }
+                    // Expansion is not residency. Aggregate pressure is handled
+                    // asynchronously without changing logical folds or source.
+                    view.output_cold.remove(&actual);
                     if let Some(buffer) = view.output_pages.get_mut(&actual) {
                         let seek = buffer.seek.filter(|(start, _)| *start == page.start);
                         if seek.is_some() && view.requested_reveal != Some(actual) {
@@ -552,6 +530,7 @@ impl App {
         }
     }
     pub fn ci_next(&mut self) -> Option<Request> {
+        self.ci.maintain_reading_cache();
         let context = self.ci_context()?;
         if self.ci.context.as_ref() != Some(&context) {
             let expanded =
@@ -585,14 +564,25 @@ impl App {
             return None;
         }
         // Explicit run/job switching preempts old work. Polling never does.
-        let read = if let Some(read) = self.ci.next.take() {
+        let defer_output = self
+            .ci
+            .next
+            .is_some_and(|r| matches!(r,Read::Output(p) if !self.ci.can_request_output(p.output)));
+        let immediate = if defer_output {
+            None
+        } else {
+            self.ci.next.take()
+        };
+        let read = if let Some(read) = immediate {
             read
         } else {
             if self.ci.pending.is_some() {
                 return None;
             }
             let revision = self.ci.revision;
-            if let Some(read) = self.ci.output_read() {
+            if let Some(read) = self.ci.output_read()
+                && !matches!(read,Read::Output(p) if !self.ci.can_request_output(p.output))
+            {
                 return self.ci_request(context, read);
             }
             if self.ci.revision != revision {
@@ -647,7 +637,9 @@ impl App {
                     for output in outputs {
                         if view.groups.get(&output.group()).copied().unwrap_or(false)
                             && !view.output_pages.contains_key(&output)
+                            && !view.output_cold.contains_key(&output)
                             && !view.output_errors.contains_key(&output)
+                            && self.ci.can_request_output(output)
                         {
                             return self.ci_request(
                                 context,
@@ -832,6 +824,9 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.ci.revision += 1;
+                if self.ci.retry_reading_cache() {
+                    return Ok(());
+                }
                 if let Some(view) = &mut self.ci.view
                     && !view.tree_focus
                     && let Some(job) = view.job
@@ -960,6 +955,7 @@ impl App {
             }
             KeyCode::Char('n' | 'N') => {
                 if let Some(view) = &mut self.ci.view {
+                    view.reading_input();
                     let i = view
                         .selected_group
                         .and_then(|id| view.group_rows.iter().position(|(g, _)| *g == id));
@@ -975,6 +971,7 @@ impl App {
                         .get(next.min(view.group_rows.len().saturating_sub(1)))
                     {
                         view.selected_group = Some(id);
+                        view.cache_demand = view.output_cold.keys().find(|o| o.owns(id)).copied();
                         view.tree_focus = false;
                         view.follow = false;
                         view.requested_reveal = None;

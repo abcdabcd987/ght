@@ -36,6 +36,7 @@ fn text(bytes: &[u8]) -> Vec<String> {
     let file = super::super::ci_logs::decode(bytes, &AtomicBool::new(false)).unwrap();
     let mut text = String::new();
     file.reopen().unwrap().read_to_string(&mut text).unwrap();
+    let text = crate::ansi::Text::parse(text.as_bytes(), Default::default()).text;
     text.trim_start_matches('\u{feff}')
         .lines()
         .map(|line| {

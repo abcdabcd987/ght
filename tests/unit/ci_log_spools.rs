@@ -82,6 +82,65 @@ fn sanitizer_and_page_boundaries_preserve_unicode_tabs_controls_and_elapsed_orig
     };
     assert!(read.read(&mut [0; 1]).is_err());
 }
+
+#[test]
+fn sgr_survives_spool_page_boundaries_giant_lines_timestamp_clipping_and_backscroll() {
+    let raw = format!(
+        "\u{feff}\x1b[1;38;2;12;34;56m2026-10-18T00:00:00Z {}\n2026-10-18T00:00:01Z colored\x1b[0m plain\n",
+        "界".repeat(PAGE_BYTES)
+    );
+    let cancel = AtomicBool::new(false);
+    let file = decode(raw.as_bytes(), &cancel).unwrap();
+    let token = fingerprint(&file, None, &cancel).unwrap();
+    let mut request = OutputRequest {
+        job: JobKey {
+            run: RunKey { id: 1, attempt: 1 },
+            id: 1,
+        },
+        output: OutputId::Step {
+            number: 5,
+            position: 4,
+        },
+        start: 0,
+        expected: None,
+        end: None,
+        refresh: false,
+    };
+    let origin = Log::first_timestamp(raw.as_bytes());
+    let first = page(&file, request, origin, false, "sgr".into(), token).unwrap();
+    assert!(first.log.lines[0].starts_with("界"));
+    assert_eq!(first.log.styles[0][0].start, 0);
+    assert_eq!(
+        first.log.styles[0][0].style.fg,
+        Some(crate::ansi::Color::Rgb(12, 34, 56))
+    );
+    request.expected = Some(token);
+    request.start = first.next.unwrap();
+    let second = page(&file, request, origin, false, "sgr".into(), token).unwrap();
+    assert_eq!(second.log.styles[0][0].style, first.log.styles[0][0].style);
+    assert!(second.log.lines[0].starts_with("界"));
+    let mut last = second;
+    while let Some(next) = last.next {
+        request.start = next;
+        last = page(&file, request, origin, false, "sgr".into(), token).unwrap();
+    }
+    let tail = last
+        .log
+        .lines
+        .iter()
+        .position(|l| l == "colored plain")
+        .unwrap();
+    assert_eq!(last.log.styles[tail][0].end, "colored".len());
+    assert_eq!(last.log.elapsed[tail], Some(1_000_000));
+    request.start = 0;
+    request.end = first.next;
+    assert_eq!(
+        page(&file, request, origin, false, "sgr".into(), token).unwrap(),
+        first
+    );
+    let changed = decode(raw.replace("12;34;56", "12;34;57").as_bytes(), &cancel).unwrap();
+    assert_ne!(fingerprint(&changed, None, &cancel).unwrap(), token);
+}
 #[test]
 fn real_download_spools_more_than_64mib_and_redacts_capability_errors() {
     let cancel = AtomicBool::new(false);

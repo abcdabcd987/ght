@@ -7,6 +7,11 @@ takes precedence over historical proposals or shipped experiments.
 
 ## Core philosophy
 
+CI step expansion is not a cache reservation. Multiple small steps must remain
+open and readable together; the reader must not fold earlier steps to open the
+next one. Resource pressure is the application's responsibility. Preserve source
+ANSI colors/styles safely as typed rendering, not executable terminal controls.
+
 ### 1. The app owns acquisition; the user owns the reading task
 
 The interface should expose files, comments, runs, jobs and steps—not the backend

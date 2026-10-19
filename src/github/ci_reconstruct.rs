@@ -70,10 +70,12 @@ fn starts_in(mut reader: impl BufRead, cancel: &AtomicBool) -> Result<Vec<Start>
             }
             continue; // A fragment cannot manufacture a structural marker.
         }
-        let Ok(line) = std::str::from_utf8(&bytes) else {
+        let Ok(_) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let line = line
+        // Recognition uses plain text; offsets still name canonical spool bytes.
+        let plain = crate::ansi::Text::parse(&bytes, Default::default()).text;
+        let line = plain
             .trim_end_matches(['\n', '\r'])
             .trim_start_matches('\u{feff}');
         let Some((stamp, text)) = line.split_once(' ') else {

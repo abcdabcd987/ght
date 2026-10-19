@@ -76,19 +76,58 @@ fn main() -> anyhow::Result<()> {
         })),
     );
     app.ci.view.as_mut().unwrap().groups = groups;
+    let outputs = if std::env::args().any(|a| a == "--eleven-steps") {
+        11
+    } else {
+        1
+    };
+    if outputs > 1 {
+        let first = OutputId::Step {
+            number,
+            position: 0,
+        };
+        let page = app.ci.view.as_ref().unwrap().output_pages[&first]
+            .first()
+            .clone();
+        let step = app.ci.detail.as_ref().unwrap().jobs[0].steps[0].clone();
+        app.ci.detail.as_mut().unwrap().jobs[0].steps.truncate(1);
+        for position in 1..outputs {
+            let number = number + position as u64;
+            app.ci.detail.as_mut().unwrap().jobs[0].steps.push(Step {
+                number,
+                name: format!("Synthetic step {number}"),
+                ..step.clone()
+            });
+            let output = OutputId::Step { number, position };
+            let view = app.ci.view.as_mut().unwrap();
+            view.groups.insert(output.group(), true);
+            for group in &page.log.groups {
+                view.groups.insert(output.line(group.start), true);
+            }
+            view.output_pages.insert(
+                output,
+                OutputBuffer::new(OutputPage {
+                    output,
+                    ..page.clone()
+                }),
+            );
+        }
+        app.ci.revision += 1;
+    }
     app.ci.follow_tail();
     let first = Instant::now();
     terminal.draw(|f| {
         ui::draw(f, &mut app);
     })?;
     println!(
-        "{lines}-line synthetic CI log (grouped={grouped}), first 120x36 projection+draw: {:.2}ms",
+        "{outputs} × {lines}-line synthetic CI logs (grouped={grouped}), first 120x36 projection+draw: {:.2}ms",
         first.elapsed().as_secs_f64() * 1000.
     );
     let mut samples = Vec::new();
     for i in 0..1000 {
         let start = Instant::now();
         app.ci.scroll(if i % 2 == 0 { -1 } else { 1 });
+        app.ci.maintain_reading_cache();
         terminal.draw(|f| {
             ui::draw(f, &mut app);
         })?;
@@ -96,7 +135,7 @@ fn main() -> anyhow::Result<()> {
     }
     samples.sort_by(f64::total_cmp);
     println!(
-        "1000 cached viewport scroll+draw frames: p50={:.1}us p95={:.1}us p99={:.1}us",
+        "1000 cached scroll+cache-maintenance+draw frames: p50={:.1}us p95={:.1}us p99={:.1}us",
         samples[500], samples[950], samples[990]
     );
     let mut reopen = Vec::new();

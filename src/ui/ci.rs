@@ -1,6 +1,6 @@
 use super::*;
 use crate::ci::Status;
-use crate::ci::{GroupId, OutputId, Read};
+use crate::ci::{GroupId, Log, OutputId, Read};
 use crate::document;
 
 #[derive(Default)]
@@ -86,6 +86,94 @@ struct OutputLabel {
     title: String,
     status: Status,
 }
+fn log_style(style: crate::ansi::Style, theme: &Theme) -> Style {
+    use crate::ansi::Color;
+    // ANSI's first sixteen colors are palette entries, not literal RGB. Use
+    // readable light/dark inks; explicit indexed/RGB colors remain unchanged.
+    let palette = if theme.appearance == "light" {
+        [
+            [36, 41, 47],
+            [164, 14, 38],
+            [17, 99, 41],
+            [99, 57, 0],
+            [9, 105, 218],
+            [130, 80, 223],
+            [27, 124, 131],
+            [110, 119, 129],
+            [87, 96, 106],
+            [207, 34, 46],
+            [26, 127, 55],
+            [125, 78, 0],
+            [5, 80, 174],
+            [102, 57, 186],
+            [15, 99, 111],
+            [66, 74, 83],
+        ]
+    } else {
+        [
+            [110, 118, 129],
+            [255, 123, 114],
+            [63, 185, 80],
+            [210, 153, 34],
+            [88, 166, 255],
+            [188, 140, 255],
+            [57, 197, 207],
+            [177, 186, 196],
+            [139, 148, 158],
+            [255, 161, 152],
+            [86, 211, 100],
+            [227, 179, 65],
+            [121, 192, 255],
+            [210, 168, 255],
+            [86, 212, 221],
+            [240, 246, 252],
+        ]
+    };
+    let color = |c| match c {
+        Color::Indexed(n @ 0..=15) => rgb(palette[n as usize]),
+        Color::Indexed(n) => ratatui::style::Color::Indexed(n),
+        Color::Rgb(r, g, b) => ratatui::style::Color::Rgb(r, g, b),
+    };
+    let mut out = Style::default();
+    if let Some(c) = style.fg {
+        out = out.fg(color(c));
+    }
+    if let Some(c) = style.bg {
+        out = out.bg(color(c));
+    }
+    for (enabled, modifier) in [
+        (style.bold, Modifier::BOLD),
+        (style.dim, Modifier::DIM),
+        (style.italic, Modifier::ITALIC),
+        (style.underline, Modifier::UNDERLINED),
+        (style.strike, Modifier::CROSSED_OUT),
+    ] {
+        if enabled {
+            out = out.add_modifier(modifier);
+        }
+    }
+    out
+}
+fn log_spans(log: &Log, index: usize, text: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let offset = log.lines[index].find(text).unwrap_or(0);
+    let styles = crate::ansi::slice(&log.styles[index], offset, offset + text.len());
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for run in styles {
+        if run.start > at {
+            spans.push(Span::raw(text[at..run.start].to_owned()));
+        }
+        spans.push(Span::styled(
+            text[run.start..run.end].to_owned(),
+            log_style(run.style, theme),
+        ));
+        at = run.end;
+    }
+    if at < text.len() {
+        spans.push(Span::raw(text[at..].to_owned()));
+    }
+    spans
+}
 fn output_lines(
     app: &App,
     theme: &Theme,
@@ -154,7 +242,15 @@ fn output_lines(
         .map(|(l, _)| l)
         .or_else(|| legacy.map(|(_, l)| l));
     let Some(log) = log else {
-        if let Some(error) = view.output_errors.get(&output) {
+        if let Some(cold) = view.output_cold.get(&output) {
+            lines.push(Line::raw(if let Some(error) = &cold.error {
+                format!("  {error}")
+            } else if cold.restoring {
+                "  Loading retained output…".into()
+            } else {
+                "  Output loads as you scroll".into()
+            }));
+        } else if let Some(error) = view.output_errors.get(&output) {
             lines.push(Line::styled(
                 format!("  Unavailable: {error}"),
                 Style::default().fg(rgb(theme.removed)),
@@ -249,14 +345,15 @@ fn output_lines(
                 .unwrap_or(view.groups_default_open);
             spans.push(Span::raw("  ".repeat(group.depth.min(20))));
             spans.push(key(theme, if open { " − " } else { " + " }));
-            spans.push(Span::styled(
-                format!(
-                    " {}{}",
-                    group.title,
-                    if group.complete { "" } else { " · open group" }
-                ),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
+            spans.push(Span::raw(" "));
+            spans.extend(
+                log_spans(log, i, &group.title, theme)
+                    .into_iter()
+                    .map(|s| s.patch_style(Style::default().add_modifier(Modifier::BOLD))),
+            );
+            if !group.complete {
+                spans.push(Span::raw(" · open group"));
+            }
             if buffer.is_some_and(|b| line_id(i) < b.first().start as usize) {
                 spans.push(Span::raw(if open {
                     if buffer.and_then(|b| b.seek).is_some_and(|(start, seek)| {
@@ -271,7 +368,7 @@ fn output_lines(
                 }));
             }
         } else {
-            spans.push(Span::raw(log.display_line(i).to_owned()));
+            spans.extend(log_spans(log, i, log.display_line(i), theme));
         }
         lines.push(Line::from(spans));
     }
@@ -717,7 +814,13 @@ pub(super) fn draw(
         || app.ci_cache.rows.is_empty()
     {
         let view = app.ci.view.as_ref().unwrap();
-        let landmark = if !view.follow
+        let saved_anchor = view
+            .restore_anchor
+            .filter(|(epoch, _)| *epoch == view.reading_epoch)
+            .map(|(_, anchor)| anchor);
+        let landmark = if saved_anchor.is_some() {
+            saved_anchor
+        } else if !view.follow
             && app.ci_cache.context == app.ci.context
             && app.ci_cache.job == view.job
         {
@@ -736,6 +839,7 @@ pub(super) fn draw(
         );
         let width = rows.iter().map(Line::width).max().unwrap_or(0);
         let view = app.ci.view.as_mut().unwrap();
+        view.restore_anchor = None;
         view.output_ranges.clear();
         let outputs = log_rows
             .iter()
@@ -747,19 +851,28 @@ pub(super) fn draw(
                 }
             })
             .collect::<std::collections::BTreeSet<_>>();
-        for output in &outputs {
-            let body = log_rows
-                .iter()
-                .filter(|(id, _)| match (output, id) {
-                    (OutputId::Job, GroupId::Line(_)) => true,
-                    (OutputId::Step { number, .. }, GroupId::StepLine(n, _)) => number == n,
-                    (o, GroupId::Boundary(b, _)) => o == b,
-                    _ => false,
-                })
-                .map(|(_, row)| *row)
-                .collect::<Vec<_>>();
-            if let (Some(first), Some(last)) = (body.first(), body.last()) {
-                view.output_ranges.insert(*output, (*first, *last + 1));
+        let steps: std::collections::BTreeMap<_, _> = outputs
+            .iter()
+            .filter_map(|o| {
+                if let OutputId::Step { number, .. } = o {
+                    Some((*number, *o))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, row) in &log_rows {
+            let output = match id {
+                GroupId::Line(_) => Some(OutputId::Job),
+                GroupId::StepLine(number, _) => steps.get(number).copied(),
+                GroupId::Boundary(o, _) => Some(*o),
+                _ => None,
+            };
+            if let Some(output) = output {
+                view.output_ranges
+                    .entry(output)
+                    .and_modify(|r| r.1 = *row + 1)
+                    .or_insert((*row, *row + 1));
             }
         }
         if let Some((id, offset)) = landmark
@@ -818,10 +931,15 @@ pub(super) fn draw(
             view.scroll.scroll(isize::MAX, view.len);
         }
     }
-    view.horizontal_limit = app
+    let width_limit = app
         .ci_cache
         .width
         .saturating_sub(content_area.width.saturating_sub(2) as usize);
+    view.horizontal_limit = if view.output_cold.is_empty() {
+        width_limit
+    } else {
+        width_limit.max(view.horizontal_limit)
+    };
     view.horizontal = view.horizontal.min(view.horizontal_limit);
     view.visible_lines = app
         .ci_cache
@@ -832,6 +950,7 @@ pub(super) fn draw(
         .collect();
     view.top_landmark =
         top_landmark(&app.ci_cache.log_rows, view.scroll.top).filter(|_| !view.follow);
+    view.geometry_revision = app.ci.revision;
     geometry.ci_content_start = view.scroll.top;
     let live = app.ci.pending.as_ref().and_then(|request| {
         let Read::Output(p) = request.read else {
@@ -974,7 +1093,7 @@ pub(super) fn draw(
                 .iter()
                 .position(|(id, _)| Some(*id) == view.selected_group);
             if selected.is_some() {
-                if view.retry_output().is_some() {
+                if view.retry_output().is_some() || app.ci.reading_cache_retry_available() {
                     actions.push("`r` retry");
                 }
                 actions.push("`Space` toggle");
@@ -1056,6 +1175,7 @@ pub(super) fn mouse(app: &mut App, geometry: Geometry, mouse: crossterm::event::
                     return;
                 }
                 view.tree_focus = false;
+                view.reading_input();
                 view.read_direction = 0;
                 view.follow = false;
                 view.requested_reveal = None;
@@ -1071,6 +1191,11 @@ pub(super) fn mouse(app: &mut App, geometry: Geometry, mouse: crossterm::event::
                         GroupId::Boundary(output, _) => output.group(),
                         id => id,
                     });
+                    view.cache_demand = view
+                        .output_cold
+                        .keys()
+                        .find(|o| view.selected_group.is_some_and(|g| o.owns(g)))
+                        .copied();
                     view.requested_reveal = None;
                     view.follow = false;
                 }

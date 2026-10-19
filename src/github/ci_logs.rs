@@ -259,7 +259,7 @@ fn expanded(bytes: &[u8]) -> Vec<u8> {
 }
 pub(super) fn decode(mut read: impl Read, cancel: &AtomicBool) -> Result<NamedTempFile> {
     let file = NamedTempFile::new()?;
-    let mut writer = strip_ansi_escapes::Writer::new(LimitedFile {
+    let mut writer = crate::ansi::Writer::new(LimitedFile {
         file: file.reopen()?,
         written: 0,
         failed: false,
@@ -287,7 +287,7 @@ pub(super) fn decode(mut read: impl Read, cancel: &AtomicBool) -> Result<NamedTe
 struct Whole {
     job: JobKey,
     file: NamedTempFile,
-    writer: strip_ansi_escapes::Writer<LimitedFile>,
+    writer: crate::ansi::Writer<LimitedFile>,
     raw_end: u64,
     total: u64,
     etag: String,
@@ -422,6 +422,18 @@ fn page(
     } else {
         false
     };
+    let style = if continuation {
+        // Canonical checkpoints bound giant-line style look-behind. Normal
+        // physical lines are independently styled by the streaming sanitizer.
+        let before = start.saturating_sub(8192);
+        read.seek(SeekFrom::Start(before))?;
+        let mut prefix = vec![0; (start - before) as usize];
+        read.read_exact(&mut prefix)?;
+        let at = prefix.windows(3).rposition(|w| w == b"\x1b[0").unwrap_or(0);
+        crate::ansi::Text::parse(&prefix[at..], Default::default()).style
+    } else {
+        Default::default()
+    };
     read.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     let limit = end.map_or(PAGE_BYTES as u64, |end| end.saturating_sub(start));
@@ -449,6 +461,12 @@ fn page(
     {
         bytes.truncate(error.valid_up_to());
     }
+    // A giant-line page must not split a canonical SGR control.
+    if let Some(escape) = bytes.iter().rposition(|b| *b == 0x1b)
+        && !bytes[escape..].contains(&b'm')
+    {
+        bytes.truncate(escape);
+    }
     // Keep every retained line pageable instead of silently dropping lines >30k.
     if let Some((i, _)) = bytes
         .iter()
@@ -464,7 +482,7 @@ fn page(
         next.is_none() || end > start,
         "No readable log text in this download; retry to continue"
     );
-    let mut log = Log::parse_fragment(&bytes, origin, continuation);
+    let mut log = Log::parse_styled_fragment(&bytes, origin, continuation, style);
     if next.is_some() && bytes.last() != Some(&b'\n') {
         log.truncated = true;
     }
@@ -485,6 +503,7 @@ pub(super) fn fingerprint(
 ) -> Result<[u8; 32]> {
     let mut read = file.reopen()?;
     let mut hash = Sha256::new();
+    hash.update(b"ght-safe-sgr-spool-v1");
     hash.update(format!("{origin:?}").as_bytes());
     let mut bytes = [0; 65536];
     let started = Instant::now();
@@ -681,7 +700,7 @@ impl<A: Api> GitHub<A> {
             {
                 store.whole = None;
                 let file = NamedTempFile::new()?;
-                let writer = strip_ansi_escapes::Writer::new(LimitedFile {
+                let writer = crate::ansi::Writer::new(LimitedFile {
                     file: file.reopen()?,
                     written: 0,
                     failed: false,
@@ -806,6 +825,7 @@ impl<A: Api> GitHub<A> {
                     whole.origin = Log::first_timestamp(&prefix);
                 }
                 let mut hash = Sha256::new();
+                hash.update(b"ght-safe-sgr-spool-v1");
                 hash.update(whole.etag.as_bytes());
                 hash.update(whole.total.to_le_bytes());
                 hash.update(format!("{:?}", whole.origin).as_bytes());
