@@ -261,12 +261,20 @@ fn ci_direct_entry_freezes_job_attempt_without_loading_or_inventing_pr() {
     ));
     let (text, _) = frame(&mut app, 120, 36);
     assert!(text.contains("Actions") && !text.contains("saved locally"));
-    for key in ['c', 'r', 'R', 'T', 'U', 's', 'V', 'A', 'y', 'w'] {
+    for key in ['c', 'r', 'R', 'T', 'U', 'V', 'A', 'y', 'w'] {
         press(&mut app, KeyCode::Char(key));
     }
     app.paste("not a draft");
     assert!(app.editor.is_none() && !app.conversation.active());
     assert!(app.pr.is_none() && app.draft.is_none());
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.web_summary.dialog.is_some());
+    assert!(app.web_summary.pending.is_none());
+    press(&mut app, KeyCode::Esc);
+    assert!(
+        !app.quit,
+        "First Escape declines consent, rather than exiting CI"
+    );
     press(&mut app, KeyCode::Esc);
     assert!(app.quit);
     drop(worker);

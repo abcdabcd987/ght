@@ -36,6 +36,8 @@ use std::{
     about = "Read and review GitHub pull requests in your terminal"
 )]
 struct Args {
+    #[arg(long, hide = true)]
+    internal_web_summary_worker: bool,
     /// OWNER/REPO, a GitHub PR URL, or an Actions run/job URL.
     repository: Option<Target>,
     #[arg(long)]
@@ -120,7 +122,12 @@ impl Drop for Job {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: first operation in main; no application/library worker exists yet.
+    let web_environment = unsafe { ght::web_summary::take_environment() };
     let args = Args::parse();
+    if args.internal_web_summary_worker {
+        return ght::web_summary::run_child();
+    }
     if args.list_themes {
         for theme in theme::catalog() {
             println!("{}\t{}", theme.id, theme.appearance);
@@ -369,6 +376,7 @@ fn main() -> Result<()> {
     let mut pending = first;
     let mut job: Option<Job> = None;
     let mut ci_worker = ght::ci_worker::Worker::new(repo.clone(), host.clone());
+    let mut web_worker = ght::web_summary::Worker::new(repo.clone(), host.clone(), web_environment);
     let mut local_worker = if app.local.enabled {
         match ght::local_worker::Worker::new(profile, repo.clone(), host.clone()) {
             Ok(worker) => Some(worker),
@@ -441,6 +449,7 @@ fn main() -> Result<()> {
             }
             app.poll_syntax();
             ci_worker.drive(&mut app);
+            web_worker.drive(&mut app);
             if let Some(worker) = &mut local_worker {
                 drive_local(&mut app, worker);
             }
@@ -467,6 +476,7 @@ fn main() -> Result<()> {
     }
     drop(local_worker);
     drop(ci_worker);
+    drop(web_worker);
     terminal.show_cursor()?;
     drop(_guard);
     if args.timings {

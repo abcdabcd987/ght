@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn github_web_cookie_is_removed_from_all_native_child_environments() {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("test -z \"${GHT_GITHUB_USER_SESSION+x}\"")
+        .env(crate::web_summary::ENV, "synthetic-test-value");
+    run(
+        command,
+        None,
+        &AtomicBool::new(false),
+        Duration::from_secs(3),
+        None,
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
 fn fast_commands_observe_cache_budget_before_and_after_exit() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");

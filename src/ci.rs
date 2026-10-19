@@ -725,12 +725,12 @@ pub fn text(value: &str) -> String {
     safe_text(&value.chars().take(512).collect::<String>()).replace(['\n', '\t'], " ")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Origin {
     PullRequest { number: u64, base: String },
     Actions { run: u64 },
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
     pub origin: Origin,
     pub head: String,

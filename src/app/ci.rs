@@ -1,6 +1,8 @@
 use super::*;
 use crate::ci::{CheckId, Context as CiContext, Read, Reply, Request, Summary, View};
 use std::time::{Duration, Instant};
+#[path = "web_summary.rs"]
+mod web_summary;
 
 impl App {
     fn ci_clear_error(&mut self, read: Read) {
@@ -769,6 +771,16 @@ impl App {
             return Ok(());
         }
         if self.input_suspended {
+            return Ok(());
+        }
+        if key.code == KeyCode::Char('s') && !ctrl {
+            self.open_web_summary();
+            return Ok(());
+        }
+        if ctrl && key.code == KeyCode::Char('g') {
+            self.web_summary.cancel();
+            self.status = "Web summary read cancelled.".into();
+            self.ci.revision += 1;
             return Ok(());
         }
         if !matches!(

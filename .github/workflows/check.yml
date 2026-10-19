@@ -6,6 +6,15 @@ on:
 permissions:
   contents: read
 jobs:
+  macos-cookie-reader:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked
+      - run: cargo test --locked --lib web_summary
+      - run: cargo test --locked --test web_summary_worker
+      # Fixtures only: CI never reads a real browser store or Keychain.
   summary-probe:
     runs-on: ubuntu-latest
     steps:

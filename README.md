@@ -342,7 +342,24 @@ The selected job's exact **Check report** is fetched independently and rendered
 as Markdown. Job/check/head/suite identity is validated; empty, unavailable,
 refreshing and truncated states differ. Metadata transitions trigger a bounded
 report refresh while keeping old content visible. These Checks fields are **not**
-runtime `GITHUB_STEP_SUMMARY`; runtime-summary retrieval remains unimplemented.
+runtime `GITHUB_STEP_SUMMARY`.
+
+On a **run Summary**, **s** opens a consent dialog for runtime job-summary
+Markdown. Choose Chrome/a supported Chromium browser (including Comet), Safari's
+default profile on macOS, or `GHT_GITHUB_USER_SESSION`. Read the explanation and
+press **y** for one exact run/attempt read. **Every read asks**, even with the
+environment variable supplied; Escape declines and Ctrl+g cancels. Native imports
+may require Keychain/keyring access; Safari may require Full Disk Access.
+The browser credential is account-wide, not read-only. Requests are GET-only to
+github.com with redirects disabled, and the session must match the `gh` account.
+No automatic polling, credential persistence or cross-run prefetch. Temporary
+cookie-store snapshots are removed on normal completion/cancel, but a crash can
+leave private files behind.
+
+See [consent, manual extraction, platform limits, and Comet test instructions](docs/design/039-cookie-backed-summaries.md).
+Native browser/keychain sign-in behavior still needs real-machine qualification;
+automated tests do not read personal browser stores. Safari named profiles and
+nonstandard stores use the environment fallback.
 
 Timestamp badges have a distinct background and show `[seconds.microseconds]`
 relative to the first valid timestamp in the qualified job-log prefix, before
@@ -361,9 +378,9 @@ read-only run/job/log diagnostics without opening the terminal. PR/archive/demo
 and `--check-local` flags are rejected with Actions URLs. Missing/denied logs and
 requested jobs absent from the bounded list remain explicit errors.
 
-Summary uses run/job/step metadata and separately labeled check output.
-GitHub-uploaded `GITHUB_STEP_SUMMARY`, artifacts and parsed test reports are not
-retrieved. Logs require a `gh` version supporting `api --allow-escape-sequences`
+Summary uses run/job/step metadata, separately labeled check output, and optional
+explicitly authorized runtime job-summary snapshots. Artifacts and parsed test
+reports are not retrieved. Logs require a `gh` version supporting `api --allow-escape-sequences`
 (qualified with 2.99); raw bytes remain captured in a child pipe and terminal
 controls are removed before rendering. Reads cap runs/checks/jobs at 300 per
 feed, check-output fields at 16,384 characters, and output windows at 1 MiB /

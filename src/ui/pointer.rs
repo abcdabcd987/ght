@@ -49,6 +49,7 @@ pub(super) fn input_owner(app: &App) -> InputOwner {
     } else if let Some(editor) = &app.conversation.editor {
         InputOwner::Reply(editor.id)
     } else if app.review_dialog.is_some()
+        || app.web_summary.dialog.is_some()
         || app.theme_picker.is_some()
         || app.menu.is_some()
         || app.help
@@ -86,6 +87,7 @@ fn event(label: &str) -> Option<KeyEvent> {
     let key = match label {
         "Esc" => KeyCode::Esc,
         "Enter" => KeyCode::Enter,
+        "Backspace" => KeyCode::Backspace,
         "Tab" => KeyCode::Tab,
         "Space" => KeyCode::Char(' '),
         "↑" => KeyCode::Up,

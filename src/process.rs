@@ -263,6 +263,7 @@ fn run_captured(
         command.process_group(0);
     }
     let mut child = command
+        .env_remove(crate::web_summary::ENV)
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -352,9 +353,9 @@ fn run_captured(
         }
         Ok(bytes)
     });
-    let input = input.map(Vec::from);
+    let input = input.map(|bytes| zeroize::Zeroizing::new(bytes.to_vec()));
     let writer = child.stdin.take().map(|mut stdin| {
-        thread::spawn(move || stdin.write_all(input.as_deref().unwrap_or_default()))
+        thread::spawn(move || stdin.write_all(input.as_ref().map_or(&[], |bytes| bytes.as_slice())))
     });
     let start = Instant::now();
     let mut last_disk = Instant::now();

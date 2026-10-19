@@ -5,6 +5,7 @@ mod overlays;
 mod pointer;
 mod review;
 mod review_composer;
+mod web_summary;
 use crate::{
     app::*,
     domain::{LineKind, Side, safe_text},
@@ -1060,6 +1061,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     if app.local.pane.is_some() {
         geometry.local = draw_local(frame, app, layout[1], &theme, &mut colors);
     }
+    web_summary::draw(frame, app, &mut geometry, &theme);
     app.paint_colors = colors;
     geometry.projection_generation = app.projection_generation;
     geometry
@@ -2398,6 +2400,18 @@ pub fn mouse(
     }
     if app.ci.view.is_some() && pointer::input_owner(app) == pointer::InputOwner::Ci {
         ci::mouse(app, geometry, mouse);
+        return None;
+    }
+    if app.web_summary.dialog.is_some() {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            MouseEventKind::ScrollUp => {
+                app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            }
+            _ => {}
+        }
         return None;
     }
     if app.conversation.active() {

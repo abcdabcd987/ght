@@ -25,3 +25,4 @@ pub mod theme;
 pub mod transfer;
 pub mod ui;
 pub mod viewport;
+pub mod web_summary;

@@ -6,6 +6,7 @@ use crate::document;
 #[derive(Default)]
 pub(crate) struct Cache {
     context: Option<crate::ci::Context>,
+    run: Option<crate::ci::RunKey>,
     revision: u64,
     theme: usize,
     rows: Vec<Line<'static>>,
@@ -558,9 +559,6 @@ fn lines(
         lines.push(Line::raw(
             "Status and steps refresh while running. Select a job for steps and logs.",
         ));
-        lines.push(Line::raw(
-            "Runtime job summaries (GitHub's Markdown reports) are not yet loaded in this view.",
-        ));
         if let Some(summary) = app.ci_summary() {
             for warning in &summary.warnings {
                 lines.push(Line::raw(format!("CURRENT HEAD NOTICE: {warning}")));
@@ -578,6 +576,8 @@ fn lines(
                 lines.extend(document::prose_lines(&check.output,prose_width,app.prefs.markdown,theme));
             }
         }
+        // Append after existing Checks text: late web content must not move it.
+        lines.extend(super::web_summary::lines(app, theme, prose_width));
     } else if let Some(run) = view.run {
         lines.push(Line::raw(format!(
             "Run {} · attempt {}",
@@ -802,9 +802,51 @@ pub(super) fn draw(
     } else {
         " Summary ".into()
     };
-    let content = block(name, !tree_focus, theme);
+    let mut content_title = Line::raw(name);
+    if controls_available && view.run.is_some() && view.job.is_none() {
+        let target = app.web_summary_target();
+        let pending = app
+            .web_summary
+            .pending
+            .as_ref()
+            .is_some_and(|r| Some(&r.target) == target.as_ref());
+        let failed = app
+            .web_summary
+            .error
+            .as_ref()
+            .is_some_and(|(t, _)| Some(t) == target.as_ref());
+        content_title = if pending {
+            Line::raw(" Reading… ")
+        } else if failed {
+            hints(theme, " `s` retry summary ")
+        } else {
+            hints(theme, " `s` Summary ")
+        };
+        if pending {
+            content_title
+                .spans
+                .extend(hints(theme, " · `Ctrl+g` cancel ").spans);
+        }
+    }
+    let content = block(content_title.clone(), !tree_focus, theme);
     let content_area = content.inner(columns[1]);
     frame.render_widget(content, columns[1]);
+    if controls_available {
+        pointer::shortcuts(
+            frame,
+            app,
+            geometry,
+            &content_title,
+            Rect::new(
+                columns[1].x + 1,
+                columns[1].y,
+                columns[1].width.saturating_sub(2),
+                1,
+            ),
+            0,
+            None,
+        );
+    }
     geometry.ci_content = content_area;
     if app.ci_cache.context != app.ci.context
         || app.ci_cache.revision != app.ci.revision
@@ -814,6 +856,36 @@ pub(super) fn draw(
         || app.ci_cache.rows.is_empty()
     {
         let view = app.ci.view.as_ref().unwrap();
+        // Run summaries have no log coordinates. Anchor a surviving rendered
+        // line (including its duplicate occurrence) when refreshed Markdown
+        // inserts/removes rows above the reader. Do not transfer across runs.
+        let prose_anchor = if view.job.is_none()
+            && app.ci_cache.job.is_none()
+            && app.ci_cache.run == view.run
+            && app.ci_cache.context == app.ci.context
+            && view.scroll.top > 0
+        {
+            app.ci_cache
+                .rows
+                .iter()
+                .skip(view.scroll.top)
+                .take(4)
+                .enumerate()
+                .find(|(_, line)| !line.to_string().trim().is_empty())
+                .map(|(offset, line)| {
+                    let text = line.to_string();
+                    let occurrence = app
+                        .ci_cache
+                        .rows
+                        .iter()
+                        .take(view.scroll.top + offset)
+                        .filter(|l| l.to_string() == text)
+                        .count();
+                    (text, occurrence, offset)
+                })
+        } else {
+            None
+        };
         let saved_anchor = view
             .restore_anchor
             .filter(|(epoch, _)| *epoch == view.reading_epoch)
@@ -839,6 +911,15 @@ pub(super) fn draw(
         );
         let width = rows.iter().map(Line::width).max().unwrap_or(0);
         let view = app.ci.view.as_mut().unwrap();
+        if let Some((text, occurrence, offset)) = prose_anchor
+            && let Some((row, _)) = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.to_string() == text)
+                .nth(occurrence)
+        {
+            view.scroll.top = row.saturating_sub(offset);
+        }
         view.restore_anchor = None;
         view.output_ranges.clear();
         let outputs = log_rows
@@ -888,6 +969,7 @@ pub(super) fn draw(
         }
         app.ci_cache = Cache {
             context: app.ci.context.clone(),
+            run: view.run,
             revision: app.ci.revision,
             theme: app.theme_index,
             rows,

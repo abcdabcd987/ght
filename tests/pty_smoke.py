@@ -77,6 +77,17 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         drain(master, 0.2)
         os.write(master, b"w")
         wait_for(master, b"Summary")
+        os.write(master, b"s")
+        wait_for(master, b"Allow GitHub web cookie?")
+        os.write(master, b"\r")  # Enter is never consent.
+        wait_repainted(process, master, slave, b"Allow GitHub web cookie?")
+        os.write(master, b"\x1b[F")  # End exposes the full disclosure's end.
+        wait_repainted(process, master, slave, b"allow this read")
+        os.write(master, b"y")
+        wait_for(master, b"Demo mode never reads browser cookies or the network.")
+        os.write(master, b"s")
+        wait_for(master, b"Allow GitHub web cookie?")
+        os.write(master, b"\x1b")  # Fresh consent each time; declining has no effect.
         drain(master, 0.2)
         os.write(master, b"j")
         wait_for(master, b"Run checks")
@@ -103,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
         assert termios.tcgetattr(slave) == before
         assert not list(pathlib.Path(root).rglob("42.json"))
         assert not list(pathlib.Path(root).rglob("42.conversation.json"))
-        print("CI-PTY PASS: Summary, folded step selection/lazy output, nested folds/follow/pause, sidebar width, no draft writes and terminal restoration")
+        print("CI-PTY PASS: Summary, explicit/repeated web-cookie consent, demo effect gate, folded step selection/lazy output, nested folds/follow/pause, sidebar width, no draft writes and terminal restoration")
     finally:
         if process.poll() is None:
             process.kill()

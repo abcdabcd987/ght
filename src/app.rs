@@ -75,6 +75,7 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub web_summary: crate::web_summary::State,
     pub ci: crate::ci::State,
     pub ci_standalone: Option<crate::ci::Standalone>,
     pub(crate) ci_cache: crate::ui::ci::Cache,
@@ -162,6 +163,7 @@ impl App {
         };
         Self {
             ci: Default::default(),
+            web_summary: Default::default(),
             ci_standalone: None,
             ci_cache: Default::default(),
             conversation: Default::default(),
@@ -1851,6 +1853,11 @@ impl App {
         Ok(())
     }
     pub fn paste(&mut self, text: &str) {
+        // No secret paste field is offered by the consent dialog. In particular,
+        // never deliver a paste to an editor behind this modal.
+        if self.web_summary.dialog.is_some() {
+            return;
+        }
         if self.input_suspended || self.ci.view.is_some() {
             return;
         }
@@ -1887,6 +1894,10 @@ impl App {
         }
     }
     fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Effect>> {
+        if self.web_summary.dialog.is_some() {
+            self.web_summary_key(key);
+            return Ok(None);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.ci.view.is_some()
             && !self.help
