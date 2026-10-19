@@ -5,6 +5,7 @@ mod overlays;
 mod pointer;
 mod review;
 mod review_composer;
+mod theme_picker;
 mod web_summary;
 use crate::{
     app::*,
@@ -39,6 +40,8 @@ pub struct Geometry {
     pub local: Rect,
     pub editor: Rect,
     pub theme_picker: Rect,
+    pub theme_tabs: [Rect; 2],
+    pub theme_items: [Option<(Rect, usize)>; 12],
     pub help: Rect,
     pub help_tabs: [Rect; 4],
     pub draft_overview: bool,
@@ -842,34 +845,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
             body_area,
         );
     }
-    if let Some(picker) = &app.theme_picker {
-        let area = Rect::new(
-            layout[1].x + 1,
-            layout[1].y,
-            43.min(layout[1].width.saturating_sub(2)),
-            14.min(layout[1].height),
-        );
-        geometry.theme_picker = area;
-        overlays::surface(frame, layout[1], area, &theme, false);
-        let items: Vec<_> = app
-            .themes
-            .iter()
-            .map(|t| ListItem::new(format!("{}  ({})", t.id, t.appearance)))
-            .collect();
-        let mut state = ListState::default().with_selected(Some(picker.selected));
-        frame.render_stateful_widget(
-            List::new(items)
-                .block(
-                    overlays::block(" Themes ", &theme)
-                        .title_bottom(hints(&theme, "`↑↓` preview · `Enter` save · `Esc` back")),
-                )
-                .style(Style::default().fg(fg).bg(rgb(theme.panel)))
-                .highlight_style(Style::default().bg(select))
-                .highlight_symbol("› "),
-            area,
-            &mut state,
-        );
-    }
+    theme_picker::draw(frame, app, layout[1], &mut geometry, &theme);
     if app.conversation.editor.is_some() {
         conversation::draw_editor(frame, app, &mut geometry, &theme);
     } else if app.conversation.active() {
@@ -2416,6 +2392,48 @@ pub fn mouse(
         }
         return None;
     }
+    if app.theme_picker.is_some() {
+        let point = (mouse.column, mouse.row).into();
+        if !app.input_suspended
+            && geometry.projection_generation == app.projection_generation
+            && geometry.theme_picker.contains(point)
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                    return app.key(KeyEvent::new(
+                        if mouse.kind == MouseEventKind::ScrollDown {
+                            KeyCode::Down
+                        } else {
+                            KeyCode::Up
+                        },
+                        KeyModifiers::NONE,
+                    ));
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(tab) = geometry.theme_tabs.iter().position(|r| r.contains(point)) {
+                        return app.key(KeyEvent::new(
+                            if tab == 0 {
+                                KeyCode::Left
+                            } else {
+                                KeyCode::Right
+                            },
+                            KeyModifiers::NONE,
+                        ));
+                    }
+                    if let Some((_, index)) = geometry
+                        .theme_items
+                        .iter()
+                        .flatten()
+                        .find(|(r, _)| r.contains(point))
+                    {
+                        app.preview_theme(*index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
     if app.conversation.active() {
         if !app.input_suspended
             && !app.conversation.sending(app.busy)
@@ -2817,3 +2835,6 @@ mod review_grouping_tests;
 #[cfg(test)]
 #[path = "../tests/unit/ui.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "../tests/unit/theme_picker.rs"]
+mod theme_picker_tests;

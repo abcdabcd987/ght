@@ -108,6 +108,11 @@ Activity uses local timezone names rather than raw offsets. Log timestamps use
 elapsed time from the first timestamp, with a distinct background. These are
 examples of information made useful for the current task, not extra decoration.
 
+Theme previews separate Light and Dark. Open in the current brightness group;
+vertical browsing and mouse-wheel navigation must not cross between them, even
+at list boundaries. Switching brightness is an explicit section action, not a
+side effect of browsing interleaved theme names.
+
 ### 8. A usable journey is the acceptance criterion
 
 Prototype small, useful increments and learn from actual reading. Keep UX

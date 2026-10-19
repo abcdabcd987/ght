@@ -14,6 +14,8 @@ use std::io::Write;
 use tui_textarea::TextArea;
 mod ci;
 pub mod conversation;
+mod theme_picker;
+pub use theme_picker::{ThemePicker, ThemeSection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -46,10 +48,6 @@ pub enum ReviewFocus {
     Decision,
     Preview,
     Cancel,
-}
-pub struct ThemePicker {
-    pub initial: usize,
-    pub selected: usize,
 }
 pub enum Effect {
     List,
@@ -2056,12 +2054,29 @@ impl App {
                     self.save_preferences()?;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    picker.selected = (picker.selected + 1) % self.themes.len();
+                    picker.move_by(&self.themes, 1);
                     self.theme_index = picker.selected;
                     self.rebuild_rows();
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    picker.selected = (picker.selected + self.themes.len() - 1) % self.themes.len();
+                    picker.move_by(&self.themes, -1);
+                    self.theme_index = picker.selected;
+                    self.rebuild_rows();
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    picker.switch(
+                        &self.themes,
+                        if key.code == KeyCode::Left {
+                            ThemeSection::Light
+                        } else {
+                            ThemeSection::Dark
+                        },
+                    );
+                    self.theme_index = picker.selected;
+                    self.rebuild_rows();
+                }
+                KeyCode::Home | KeyCode::End => {
+                    picker.edge(&self.themes, key.code == KeyCode::End);
                     self.theme_index = picker.selected;
                     self.rebuild_rows();
                 }
@@ -2219,10 +2234,7 @@ impl App {
             KeyCode::Char('w') if self.page == Page::Review => self.open_ci(None)?,
             KeyCode::Char('i') => self.diagnostics = Some(0),
             KeyCode::Char('t') => {
-                self.theme_picker = Some(ThemePicker {
-                    initial: self.theme_index,
-                    selected: self.theme_index,
-                })
+                self.theme_picker = Some(ThemePicker::new(&self.themes, self.theme_index))
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),

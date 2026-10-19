@@ -141,9 +141,16 @@ fn compact_theme_picker_scrolls_and_cancel_retains_source_and_initial_theme() {
         let anchor = app.current_anchor().cloned();
         let theme = app.theme_index;
         press(&mut app, 't');
-        while app.theme_picker.as_ref().unwrap().selected != app.themes.len() - 1 {
-            press(&mut app, 'j');
-        }
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(
+            app.theme_picker.as_ref().unwrap().selected,
+            *app.theme_picker
+                .as_ref()
+                .unwrap()
+                .indices(&app.themes)
+                .last()
+                .unwrap()
+        );
         let g = render(&mut t, &mut app);
         assert!(!app.input_suspended);
         assert!(g.theme_picker.width <= 43 && g.theme_picker.height <= 14);

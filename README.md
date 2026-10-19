@@ -173,7 +173,7 @@ ght OWNER/REPO --pr 123 --no-local-git
 | `f` | Tree / flat file sidebar |
 | `Enter` / `Space` on folder | Collapse / expand |
 | `[` / `]`; drag divider | Shrink / grow sidebar |
-| `t` | Theme picker: `j`/`k` preview, `Enter` save, `Esc` cancel |
+| `t` | Theme picker: `←` Light / `→` Dark; `↑`/`↓` or `j`/`k` preview within section; `Enter` save, `Esc` cancel |
 | `/`, `n` / `N` | Search the loaded PR page (all files when enabled, not draft text); next/previous match |
 | `o` / `O` | Local comparison with 30 context lines; again for full-file context; again or Esc returns |
 | `Ctrl+f` | Literal repository search at the exact PR head, including unchanged files; Enter opens a hit |
@@ -407,6 +407,11 @@ which ref a workflow executed.
 ### Themes
 
 `--list-themes` lists the 65 named palettes; `--theme NAME` selects and remembers one.
+The picker opens in the current theme's Light or Dark section. Vertical navigation
+and the mouse wheel stay within that brightness group, including at the ends.
+Use the left/right arrows or click a section tab to switch explicitly; each section
+remembers its last preview while the picker is open. Clicking a theme previews it;
+Enter saves and Escape restores the theme from before opening the picker.
 These are Hunk's bundled Shiki-derived UI/diff palettes, including dark and light
 variants. All 65 also have their named syntax palette from the pinned
 `@shikijs/themes` **3.23.0** data, rather than a generic light/dark fallback.
