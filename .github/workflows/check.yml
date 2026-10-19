@@ -6,6 +6,21 @@ on:
 permissions:
   contents: read
 jobs:
+  summary-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write a recognizable job summary
+        run: |
+          {
+            printf '# ght step-summary probe\n\n'
+            printf 'Marker: `ght-summary-probe-v1`\n\n'
+            printf 'This content is written to `GITHUB_STEP_SUMMARY`, not Checks output.\n\n'
+            printf '| Identity | Value |\n| --- | --- |\n'
+            printf '| Repository | `%s` |\n' "$GITHUB_REPOSITORY"
+            printf '| Run | `%s` |\n' "$GITHUB_RUN_ID"
+            printf '| Attempt | `%s` |\n' "$GITHUB_RUN_ATTEMPT"
+            printf '| Commit | `%s` |\n' "$GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
   rust:
     runs-on: ubuntu-latest
     steps:
