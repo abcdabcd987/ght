@@ -99,6 +99,107 @@ fn selected(map: Map, a: (u16, u16), b: (u16, u16)) -> Result<String, &'static s
     drag(&mut app, g, a, b);
     app.selection.selected_text()
 }
+
+fn click(app: &mut App, g: Geometry, x: u16, y: u16) {
+    event(app, g, MouseEventKind::Down(MouseButton::Left), x, y);
+    event(app, g, MouseEventKind::Up(MouseButton::Left), x, y);
+}
+
+#[test]
+fn click_away_dismisses_logical_selection_without_activating_underlying_content() {
+    for location in 0..3 {
+        let (_dir, mut app) = fixture();
+        let (_, g) = render(&mut app, 100, 30);
+        let area = hit(&app, "new();", Owner::Source(0, Side::Right));
+        drag(&mut app, g, (area.x, area.y), (area.x + 2, area.y));
+        let before = (
+            app.cursor,
+            app.content_view.top,
+            app.side,
+            serde_json::to_value(&app.draft).unwrap(),
+        );
+        let (x, y) = match location {
+            0 => (area.x + 5, area.y), // Unselected text in the same logical line.
+            1 => (g.content.right() - 2, g.content.bottom() - 2), // Empty space.
+            _ => (g.menus[0].x, g.menus[0].y), // Would ordinarily open a menu.
+        };
+        click(&mut app, g, x, y);
+        assert!(!app.selection.active());
+        assert!(app.menu.is_none() && app.editor.is_none() && app.selection.clipboard.is_none());
+        assert_eq!(
+            before,
+            (
+                app.cursor,
+                app.content_view.top,
+                app.side,
+                serde_json::to_value(&app.draft).unwrap()
+            )
+        );
+        render(&mut app, 100, 30);
+        assert!(!app.selection.active());
+    }
+}
+
+#[test]
+fn inside_click_preserves_highlight_but_dragging_elsewhere_reselects() {
+    let (_dir, mut app) = fixture();
+    let (_, g) = render(&mut app, 100, 30);
+    let a = hit(&app, "new();", Owner::Source(0, Side::Right));
+    let b = hit(&app, "tail();", Owner::Source(0, Side::Right));
+    drag(&mut app, g, (a.x + 5, a.y), (a.x, a.y)); // Reverse selection.
+    assert_eq!(app.selection.selected_text().unwrap(), "new();");
+    click(&mut app, g, a.x + 2, a.y);
+    assert_eq!(app.selection.selected_text().unwrap(), "new();");
+    drag(&mut app, g, (b.x, b.y), (b.x + 6, b.y));
+    assert!(app.selection.active());
+    assert_eq!(app.selection.selected_text().unwrap(), "tail();");
+}
+
+#[test]
+fn literal_screen_selection_and_empty_screen_mode_exit_on_click_away() {
+    for selected in [false, true] {
+        let (_dir, mut app) = fixture();
+        let (_, g) = render(&mut app, 80, 24);
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        if selected {
+            drag(&mut app, g, (2, 0), (5, 0));
+            let text = app.selection.selected_text().unwrap();
+            click(&mut app, g, 3, 0);
+            assert_eq!(app.selection.selected_text().unwrap(), text);
+        }
+        click(&mut app, g, 20, 1);
+        assert!(!app.selection.active());
+        assert!(app.menu.is_none() && app.selection.clipboard.is_none());
+    }
+}
+
+#[test]
+fn click_away_after_background_replacement_only_dismisses() {
+    let (_dir, mut app) = fixture();
+    let (_, g) = render(&mut app, 100, 30);
+    let a = hit(&app, "new();", Owner::Source(0, Side::Right));
+    drag(&mut app, g, (a.x, a.y), (a.x + 5, a.y));
+    event(
+        &mut app,
+        g,
+        MouseEventKind::Down(MouseButton::Left),
+        g.menus[0].x,
+        g.menus[0].y,
+    );
+    let mut updated = app.pr.as_ref().unwrap().clone();
+    updated.summary.head_sha = "replacement".into();
+    app.receive(app.generation, Ok(Response::Loaded(updated)));
+    event(
+        &mut app,
+        g,
+        MouseEventKind::Up(MouseButton::Left),
+        g.menus[0].x,
+        g.menus[0].y,
+    );
+    assert!(!app.selection.active());
+    assert!(app.menu.is_none() && app.selection.clipboard.is_none());
+    assert_eq!(app.pr.as_ref().unwrap().summary.head_sha, "replacement");
+}
 #[test]
 fn logical_wrap_retains_whitespace_and_hard_breaks_in_both_directions() {
     for reverse in [false, true] {

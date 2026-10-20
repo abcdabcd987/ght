@@ -19,6 +19,9 @@ Requirement: [prototype conversation](https://www.perplexity.ai/teammate/db3b5d2
 - Both modes freeze displayed pixels and immutable copy text. Background work
   continues, but cannot retarget the selection. Escape resumes the current view;
   resizing visibly clears selection rather than reinterpreting coordinates.
+- A stationary click outside the highlighted selection also exits either mode.
+  The dismissal click is consumed, not replayed against underlying controls.
+  Clicking inside the highlight preserves it; dragging elsewhere reselects.
 - Editors keep their own key handling. Selection cannot publish or authorize
   cookie access. Confirmation clicks commit only on a stationary release against
   unchanged geometry; dragging over an approval button does not approve it.
@@ -72,7 +75,7 @@ owns the wrapping; third-party preformatted HTML output does not acquire missing
 upstream source ranges. This is native-terminal clipboard support, not a browser
 clipboard implementation or a guarantee for every terminal/SSH/multiplexer policy.
 
-## Qualification
+## Initial qualification
 
 Twenty-three focused selection tests and a native permission-click regression
 cover raw tabs/Unicode, source sides, wrap whitespace, clipping, full paths,
@@ -95,5 +98,21 @@ exact five selected right-side source lines (156 bytes, no gutters/opposite
 pane), SHA-256 `d6d11cfbeb05028743d2487cab3ef350734ca05393bd891b8c72aed1e733381c`.
 The qualified release SHA-256 is
 `f60d78f91cc7ed7703888938bddda0ecfc32e9769ca3bab1e8b874c9ef338d64`.
+
+### Click-away follow-up
+
+The user's subsequent correction adds click-away dismissal in both modes. Four
+new composed regressions cover outside text/blank/control clicks, inside-highlight
+preservation, drag reselection, an empty screen-mode range, and background source
+replacement. All 27 selection tests passed. Full formatting, locked all-target
+Clippy, all-target tests (433 passed, two existing latency tests ignored), release
+build and general PTY gates passed again.
+
+Independent fresh-release PTY checks at 55×12 and 80×24 verified both modes,
+exact retained/reselected clipboard payloads, no click-through or copy on
+dismissal, a working next ordinary click, and preserved position/termios. Native
+Alacritty also visibly cleared a logical highlight on a View-menu click without
+opening the menu. Follow-up release SHA-256:
+`dcdc252e1aad4ced7f62f124015cb3ffed7d2274298628a8fe11b754b3710ba6`.
 All acceptance uses offline demo data and temporary draft state, not live
 publication, credential import or CI requests.

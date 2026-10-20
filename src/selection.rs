@@ -223,6 +223,43 @@ struct Frozen {
     press: Option<MouseEvent>,
     notice: String,
     side_locked: bool,
+    /// A new press in an established selection; true when outside its highlight.
+    /// A drag consumes this candidate and starts a fresh selection instead.
+    click_away: Option<bool>,
+}
+impl Frozen {
+    fn selected_at(&self, x: u16, y: u16) -> bool {
+        let Some((a, b)) = self.anchor.as_ref().zip(self.end.as_ref()) else {
+            return false;
+        };
+        let (a, b) = if (a.hit, a.bytes.start) <= (b.hit, b.bytes.start) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let owner = self.snapshot.map.hits[a.hit].owner;
+        self.snapshot
+            .map
+            .hits
+            .iter()
+            .enumerate()
+            .take(b.hit + 1)
+            .skip(a.hit)
+            .any(|(i, hit)| {
+                if hit.owner != owner || !hit.area.contains((x, y).into()) {
+                    return false;
+                }
+                let start = if i == a.hit { a.bytes.start } else { 0 };
+                let end = if i == b.hit {
+                    b.bytes.end
+                } else {
+                    hit.text.len()
+                };
+                hit.cells[(x - hit.area.x) as usize]
+                    .as_ref()
+                    .is_some_and(|r| hit.whole || (r.start < end && r.end > start))
+            })
+    }
 }
 struct ControlPress {
     event: MouseEvent,
@@ -297,6 +334,7 @@ impl State {
             press: None,
             notice: String::new(),
             side_locked: false,
+            click_away: None,
         });
     }
     pub fn selected_text(&self) -> Result<String, &'static str> {
@@ -572,13 +610,18 @@ pub fn mouse(app: &mut App, geometry: Geometry, event: MouseEvent) -> Option<cra
     if let Some(f) = &mut app.selection.frozen {
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) if f.screen || f.dragged => {
-                f.anchor = f.snapshot.map.point(event.column, event.row, None);
-                f.end = f.anchor.clone();
+                f.click_away = Some(!f.selected_at(event.column, event.row));
                 f.press = Some(event);
                 f.notice.clear();
                 f.side_locked = false;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if f.click_away.take().is_some()
+                    && let Some(press) = f.press
+                {
+                    f.anchor = f.snapshot.map.point(press.column, press.row, None);
+                    f.end = f.anchor.clone();
+                }
                 f.dragged = true;
                 if f.anchor.is_none() {
                     f.notice = if f.press.is_some_and(|p| {
@@ -633,6 +676,15 @@ pub fn mouse(app: &mut App, geometry: Geometry, event: MouseEvent) -> Option<cra
                     }
                 }
             }
+            MouseEventKind::Up(MouseButton::Left)
+                if f.click_away == Some(true)
+                    && f.press
+                        .is_some_and(|p| p.column == event.column && p.row == event.row) =>
+            {
+                // Dismiss only. Never replay a click against a frozen or now
+                // replaced control, even when background work changed the view.
+                app.selection.clear();
+            }
             MouseEventKind::Up(MouseButton::Left) if !f.screen && !f.dragged => {
                 let f = app.selection.frozen.take().unwrap();
                 if !available(app) || f.snapshot.stamp != click_stamp(app) {
@@ -650,6 +702,7 @@ pub fn mouse(app: &mut App, geometry: Geometry, event: MouseEvent) -> Option<cra
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 f.press = None;
+                f.click_away = None;
             }
             _ => {}
         }
@@ -682,6 +735,7 @@ pub fn mouse(app: &mut App, geometry: Geometry, event: MouseEvent) -> Option<cra
             press: Some(event),
             notice: String::new(),
             side_locked: false,
+            click_away: None,
         });
         return None;
     }
