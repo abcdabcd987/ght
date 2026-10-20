@@ -1,4 +1,27 @@
 use crate::ci::*;
+pub fn entry(target: crate::domain::ActionsTarget) -> anyhow::Result<(Run, Option<JobKey>)> {
+    anyhow::ensure!(
+        (81..=100).contains(&target.run),
+        "Demo Actions runs are 81–100"
+    );
+    let key = RunKey {
+        id: target.run,
+        attempt: target
+            .attempt
+            .unwrap_or(if target.run == 100 { 2 } else { 1 }),
+    };
+    let job = target
+        .job
+        .map(|id| {
+            jobs(key)
+                .into_iter()
+                .find(|j| j.key.id == id)
+                .map(|j| j.key)
+                .ok_or_else(|| anyhow::anyhow!("Unknown demo job"))
+        })
+        .transpose()?;
+    Ok((run(key, &crate::demo::pull_request().summary.head_sha), job))
+}
 
 fn run(key: RunKey, head: &str) -> Run {
     Run {

@@ -145,6 +145,9 @@ ght OWNER/REPO --pr 123 --no-local-git
 | Key | Action |
 |---|---|
 | `Ctrl+p` or click a menu label | File / View / Navigate / Review / Help; arrows select, Enter runs the existing action, Esc closes |
+| `Ctrl+o` / File → Open | Open `#42`, `owner/repo#42`, a repository, PR URL, or Actions run/job URL without restarting. Other HTTP(S) URLs and anchored deep links are explicitly labelled for your browser before Enter. |
+| `Ctrl+k` / Navigate → PR stack | Native GitHub stack in authoritative order, current marker, and OPEN / DRAFT / MERGED / CLOSED status; arrows/wheel select, Enter/click opens any member, Ctrl+r refreshes, Esc closes |
+| `Alt+Left` | Return to the previous qualified destination. Saved drafts survive; this is destination history, not a file/viewport bookmark. |
 | `i` | Diagnostics, full profile/recovery details; arrows/PageUp/PageDown scroll, Esc returns |
 | `Enter` | Open selected PR; edit selected draft |
 | `j` / `k`, arrows | Move in focused pane |

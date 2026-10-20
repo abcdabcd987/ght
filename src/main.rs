@@ -104,6 +104,7 @@ impl Drop for TerminalGuard {
     }
 }
 struct Job {
+    generation: u64,
     cancel: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -269,6 +270,16 @@ fn main() -> Result<()> {
     }
     let profile = store.root().to_path_buf();
     let mut app = App::new(repo.clone(), account, args.demo, store);
+    app.navigation.current = Some(Target {
+        repo: repo.clone(),
+        pr: pr_number,
+        actions,
+    });
+    app.navigation.local_git_enabled = !args.demo && !args.no_local_git;
+    app.navigation.url_transport = matches!(
+        host.as_str(),
+        "github.com" | "git-agent-proxy.perplexity.ai"
+    );
     app.local.enabled = !args.demo && !args.no_local_git && actions.is_none();
     if let Some(id) = &args.theme {
         app.set_theme(id)?;
@@ -377,9 +388,10 @@ fn main() -> Result<()> {
     let mut pending = first;
     let mut job: Option<Job> = None;
     let mut ci_worker = ght::ci_worker::Worker::new(repo.clone(), host.clone());
+    let mut stack_worker = ght::stack_worker::Worker::new(host.clone());
     let mut web_worker = ght::web_summary::Worker::new(repo.clone(), host.clone(), web_environment);
     let mut local_worker = if app.local.enabled {
-        match ght::local_worker::Worker::new(profile, repo.clone(), host.clone()) {
+        match ght::local_worker::Worker::new(profile.clone(), repo.clone(), host.clone()) {
             Ok(worker) => Some(worker),
             Err(e) => {
                 app.local.status = format!("Git unavailable: {e}");
@@ -389,8 +401,19 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let mut navigation_epoch = app.navigation.epoch;
     let outcome = (|| -> Result<()> {
         loop {
+            if job.as_ref().is_some_and(|j| j.generation != app.generation) {
+                job.take().unwrap().stop();
+            }
+            // Browser launch is independent of API jobs and publication.
+            if let Some(url) = app.navigation.browser.take() {
+                app.status = match open::that_detached(url) {
+                    Ok(()) => "Browser open requested".into(),
+                    Err(e) => format!("Could not open browser: {e}"),
+                };
+            }
             // Independent terminal output: never cancel API work or advance its generation.
             if let Some(text) = app.selection.clipboard.take() {
                 let result = ght::selection::write_clipboard(terminal.backend_mut(), &text);
@@ -406,11 +429,26 @@ fn main() -> Result<()> {
                     app.receive(generation, response);
                 } else {
                     let cancel = Arc::new(AtomicBool::new(false));
-                    let github = GitHub::new(repo.clone(), host.clone(), cancel.clone());
+                    let request_repo = match &effect {
+                        Effect::Navigate(target) => target.repo.clone(),
+                        _ => app.repo.clone(),
+                    };
+                    let github = GitHub::new(request_repo, host.clone(), cancel.clone());
+                    let web_host = if host == "git-agent-proxy.perplexity.ai" {
+                        "github.com".to_owned()
+                    } else {
+                        host.clone()
+                    };
                     let account = app.account.clone();
                     let tx = tx.clone();
                     let seed = seed.take();
                     let handle = thread::spawn(move || {
+                        if let Effect::Navigate(target) = effect {
+                            read_destination(&github, target, &web_host, |result| {
+                                let _ = tx.send((generation, result));
+                            });
+                            return;
+                        }
                         if let Effect::Load(n) = effect {
                             read_pr(&github, n, seed, |result| {
                                 let _ = tx.send((generation, result));
@@ -418,6 +456,7 @@ fn main() -> Result<()> {
                             return;
                         }
                         let result = match effect {
+                            Effect::Navigate(_) => unreachable!(),
                             Effect::List => github.list_pull_requests().map(Response::List),
                             Effect::Load(_) => unreachable!(),
                             Effect::Submit(request) => github
@@ -433,6 +472,7 @@ fn main() -> Result<()> {
                         let _ = tx.send((generation, result));
                     });
                     job = Some(Job {
+                        generation,
                         cancel,
                         handle: Some(handle),
                     });
@@ -453,7 +493,27 @@ fn main() -> Result<()> {
                 }
                 app.receive(generation, response);
             }
+            if navigation_epoch != app.navigation.epoch {
+                navigation_epoch = app.navigation.epoch;
+                ci_worker = ght::ci_worker::Worker::new(app.repo.clone(), host.clone());
+                web_worker.rebind(app.repo.clone());
+                drop(local_worker.take());
+                if app.local.enabled {
+                    match ght::local_worker::Worker::new(
+                        profile.clone(),
+                        app.repo.clone(),
+                        host.clone(),
+                    ) {
+                        Ok(worker) => local_worker = Some(worker),
+                        Err(e) => {
+                            app.local.enabled = false;
+                            app.local.status = format!("Git unavailable: {e}");
+                        }
+                    }
+                }
+            }
             app.poll_syntax();
+            stack_worker.drive(&mut app);
             ci_worker.drive(&mut app);
             web_worker.drive(&mut app);
             if let Some(worker) = &mut local_worker {
@@ -485,6 +545,7 @@ fn main() -> Result<()> {
     drop(local_worker);
     drop(ci_worker);
     drop(web_worker);
+    drop(stack_worker);
     terminal.show_cursor()?;
     drop(_guard);
     if args.timings {
@@ -573,6 +634,7 @@ fn perform(app: &App, effect: &Effect, host: &str, cancel: Arc<AtomicBool>) -> R
     }
     let github = GitHub::new(app.repo.clone(), host.into(), cancel);
     match effect {
+        Effect::Navigate(_) => anyhow::bail!("headless check does not navigate"),
         Effect::List => github.list_pull_requests().map(Response::List),
         Effect::Load(n) => github.load_pull_request(*n).map(Response::Loaded),
         Effect::Submit(_) | Effect::Conversation(_) => {
@@ -601,3 +663,6 @@ fn validated_host(value: Option<&str>) -> Result<String> {
 #[cfg(test)]
 #[path = "../tests/unit/cli.rs"]
 mod tests;
+
+mod destination;
+use destination::read_destination;

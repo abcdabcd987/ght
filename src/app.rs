@@ -14,6 +14,7 @@ use std::io::Write;
 use tui_textarea::{TextArea, WrapMode};
 mod ci;
 pub mod conversation;
+mod navigation;
 mod theme_picker;
 pub use theme_picker::{ThemePicker, ThemeSection};
 
@@ -57,12 +58,17 @@ pub enum ReviewFocus {
     Cancel,
 }
 pub enum Effect {
+    Navigate(Target),
     List,
     Load(u64),
     Submit(ReviewRequest),
     Conversation(crate::conversation::Operation),
 }
 pub enum Response {
+    Navigated {
+        target: Target,
+        opened: crate::navigation::Opened,
+    },
     List(Vec<PrSummary>),
     Header(PullRequest),
     Loaded(PullRequest),
@@ -80,6 +86,8 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub navigation: crate::navigation::State,
+    pub stack: crate::stack::State,
     pub selection: crate::selection::State,
     pub web_summary: crate::web_summary::State,
     pub ci: crate::ci::State,
@@ -168,6 +176,11 @@ impl App {
             }
         };
         Self {
+            navigation: crate::navigation::State {
+                url_transport: true,
+                ..Default::default()
+            },
+            stack: Default::default(),
             ci: Default::default(),
             selection: Default::default(),
             web_summary: Default::default(),
@@ -250,11 +263,13 @@ impl App {
         self.generation += 1;
         self.busy = true;
         match effect {
+            Effect::Navigate(_) => self.interrupt_pr_read(),
             Effect::List => self.retry_load = None,
             Effect::Load(n) => self.retry_load = Some(*n),
             Effect::Submit(_) | Effect::Conversation(_) => {}
         }
         self.status = match effect {
+            Effect::Navigate(target) => format!("Opening {}… Esc cancels", target.repo),
             Effect::List => "Loading open PRs… q quits".into(),
             Effect::Load(n) => format!("Loading PR #{n}… discussion follows the diff · q quits"),
             Effect::Submit(_) => {
@@ -268,8 +283,24 @@ impl App {
     }
     pub fn demo_response(&self, effect: &Effect) -> Result<Response> {
         Ok(match effect {
-            Effect::List => Response::List(vec![demo::pull_request().summary]),
-            Effect::Load(_) => Response::Loaded(demo::pull_request()),
+            Effect::Navigate(target) => Response::Navigated {
+                target: target.clone(),
+                opened: if let Some(actions) = target.actions {
+                    let (run, job) = demo::ci_entry(actions)?;
+                    crate::navigation::Opened::Actions(Box::new(run), job)
+                } else if let Some(number) = target.pr {
+                    crate::navigation::Opened::Pr(Box::new(demo::pull_request_at(
+                        &target.repo,
+                        number,
+                    )))
+                } else {
+                    crate::navigation::Opened::List(vec![
+                        demo::pull_request_at(&target.repo, 42).summary,
+                    ])
+                },
+            },
+            Effect::List => Response::List(vec![demo::pull_request_at(&self.repo, 42).summary]),
+            Effect::Load(number) => Response::Loaded(demo::pull_request_at(&self.repo, *number)),
             Effect::Submit(_) | Effect::Conversation(_) => anyhow::bail!("demo cannot publish"),
         })
     }
@@ -279,10 +310,31 @@ impl App {
         }
         self.busy = false;
         match response {
+            Ok(Response::Navigated { target, opened }) => {
+                if let Err(e) = self.install_destination(target, opened) {
+                    // The staged reader may already have queued diff/discussion.
+                    // Reject those too if the transactional context switch fails.
+                    self.generation += 1;
+                    self.busy = false;
+                    self.navigation.pending = None;
+                    if let Some(dialog) = &mut self.navigation.dialog {
+                        dialog.error = Some(e.to_string());
+                    }
+                    self.status = e.to_string();
+                }
+            }
             Ok(Response::ConversationSubmitted { operation, receipt }) => {
                 self.conversation_received(operation, receipt)
             }
             Err(e) => {
+                if self.navigation.pending.take().is_some() {
+                    if let Some(dialog) = &mut self.navigation.dialog {
+                        dialog.error = Some(e.clone());
+                    }
+                    self.navigation.returning = false;
+                    self.status = format!("Could not open destination: {e}");
+                    return;
+                }
                 if self.diff_pending
                     && let Some(pr) = &mut self.pr
                     && pr.discussion_state == DiscussionState::Loading
@@ -1868,6 +1920,13 @@ impl App {
         if self.selection.active() {
             return;
         }
+        if self.navigation.dialog.is_some() && !self.input_suspended {
+            self.navigation_paste(text);
+            return;
+        }
+        if self.stack.popup {
+            return;
+        }
         // No secret paste field is offered by the consent dialog. In particular,
         // never deliver a paste to an editor behind this modal.
         if self.web_summary.dialog.is_some() {
@@ -1912,6 +1971,34 @@ impl App {
         }
     }
     fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Effect>> {
+        if (self.navigation.dialog.is_some() || self.stack.popup) && !self.input_suspended {
+            return self.navigation_key(key);
+        }
+        if crate::navigation::available(self) && key.kind == crossterm::event::KeyEventKind::Press {
+            if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o') {
+                self.navigation.dialog = Some(Default::default());
+                return Ok(None);
+            }
+            if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('k') {
+                ensure!(
+                    self.pr.is_some() && self.page == Page::Review && self.ci_standalone.is_none(),
+                    "Open a PR to navigate its stack"
+                );
+                self.stack.popup = true;
+                return Ok(None);
+            }
+            if key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Left {
+                let target = self
+                    .navigation
+                    .history
+                    .last()
+                    .cloned()
+                    .context("No earlier destination")?;
+                let result = self.open_target(target)?;
+                self.navigation.returning = true;
+                return Ok(result);
+            }
+        }
         if self.web_summary.dialog.is_some() {
             self.web_summary_key(key);
             return Ok(None);

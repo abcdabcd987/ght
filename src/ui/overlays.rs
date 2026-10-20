@@ -136,6 +136,18 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
                 "Shift+wheel",
                 "Horizontal scroll. ‹/› indicates hidden content.",
             ),
+            (
+                "Ctrl+o",
+                "Open a PR, repository, Actions log URL, or browser URL.",
+            ),
+            (
+                "Ctrl+k",
+                "Native PR stack: status, ordered members, Enter opens.",
+            ),
+            (
+                "Alt+Left",
+                "Previous destination (not a viewport bookmark).",
+            ),
             ("Ctrl+p", "Open the command menus."),
         ],
     ),

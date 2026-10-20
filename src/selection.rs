@@ -183,6 +183,7 @@ struct Point {
 }
 #[derive(PartialEq, Eq)]
 pub(crate) struct ClickStamp {
+    stack: u64,
     generation: u64,
     projection: u64,
     ci: u64,
@@ -192,6 +193,7 @@ pub(crate) struct ClickStamp {
 }
 pub(crate) fn click_stamp(app: &App) -> ClickStamp {
     ClickStamp {
+        stack: app.stack.serial,
         generation: app.generation,
         projection: app.projection_generation,
         ci: app.ci.revision,
@@ -498,6 +500,8 @@ impl State {
 }
 pub(crate) fn available(app: &App) -> bool {
     !app.input_suspended
+        && app.navigation.dialog.is_none()
+        && !app.stack.popup
         && app.editor.is_none()
         && !app.conversation.active()
         && app.review_dialog.is_none()
@@ -596,6 +600,8 @@ pub fn mouse(app: &mut App, geometry: Geometry, event: MouseEvent) -> Option<cra
         return None;
     }
     let confirmation = app.review_dialog.is_some()
+        || app.navigation.dialog.is_some()
+        || app.stack.popup
         || app.conversation.dialog.is_some()
         || app.web_summary.dialog.is_some();
     if confirmation && event.kind == MouseEventKind::Down(MouseButton::Left) {

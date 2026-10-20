@@ -12,6 +12,7 @@ mod ci;
 pub(crate) mod ci_logs;
 mod ci_reconstruct;
 mod conversation;
+mod stack;
 mod threads;
 
 /// A narrow effect boundary; the real adapter uses a fixed gh subprocess.
@@ -123,7 +124,15 @@ impl Api for GhApi {
             "-H".into(),
             "Accept: application/vnd.github+json".into(),
             "-H".into(),
-            "X-GitHub-Api-Version: 2022-11-28".into(),
+            if endpoint
+                .split('/')
+                .nth(3)
+                .is_some_and(|p| p == "stacks" || p.starts_with("stacks?"))
+            {
+                "X-GitHub-Api-Version: 2026-03-10".into()
+            } else {
+                "X-GitHub-Api-Version: 2022-11-28".into()
+            },
             endpoint.into(),
         ];
         if payload.is_some() {

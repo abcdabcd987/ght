@@ -1,6 +1,7 @@
 //! Ratatui paints only visible document rows. Source mapping lives in App.
 pub(crate) mod ci;
 mod conversation;
+mod navigation;
 mod overlays;
 mod pointer;
 mod review;
@@ -27,6 +28,8 @@ use ratatui::{
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
+    pub navigation: Rect,
+    pub stack_items: [Option<(Rect, u64)>; 20],
     pub ci_tree: Rect,
     pub ci_content: Rect,
     pub sidebar: Rect,
@@ -92,6 +95,8 @@ fn pane<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme, sidebar: b
 }
 fn canonical_keys_available(app: &App) -> bool {
     app.ci.view.is_none()
+        && app.navigation.dialog.is_none()
+        && !app.stack.popup
         && !app.conversation.active()
         && app.editor.is_none()
         && app.review_dialog.is_none()
@@ -291,6 +296,8 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
         {
             "Unsaved work · recovery controls in editor"
         } else if app.conversation.active()
+            || app.navigation.dialog.is_some()
+            || app.stack.popup
             || app.review_dialog.is_some()
             || app.editor.is_some()
             || app.theme_picker.is_some()
@@ -872,6 +879,7 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
         );
     }
     theme_picker::draw(frame, app, layout[1], &mut geometry, &theme);
+    navigation::draw(frame, app, layout[1], &mut geometry, &theme);
     if app.conversation.editor.is_some() {
         conversation::draw_editor(frame, app, &mut geometry, &theme);
     } else if app.conversation.active() {
@@ -1293,7 +1301,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         );
         x += rect.width + 1;
     }
-    if area.width > 85 {
+    if area.width > 85 && !crate::navigation::available(app) {
         let mut label = if canonical_keys_available(app) {
             hints(theme, "`Ctrl+p` menus · ")
         } else {
@@ -1309,6 +1317,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
             Rect::new(x + 2, area.y, area.width.saturating_sub(x + 2), 1),
         );
     }
+    navigation::header(frame, app, area, geometry, theme, x);
     if let Some(entry) = &app.ci_standalone {
         let selected = app.ci.view.as_ref().and_then(|v| v.run);
         let run = app
@@ -1383,7 +1392,11 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
                 || context.additions.is_none()
                 || context.deletions.is_none())
         {
-            totals = Line::raw("Loading diff… · local progress pending");
+            totals = Line::raw(if app.busy {
+                "Loading diff… · local progress pending"
+            } else {
+                "Diff incomplete · Ctrl+r retry"
+            });
         }
         let stats_width = (totals.width() as u16).min(area.width.saturating_sub(10));
         let state_color = match context.state {
@@ -1422,7 +1435,14 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         );
         // Auxiliary documents do not own the canonical layout shortcuts.
         let mut modes = if canonical_keys_available(app) {
-            let mut line = hints(theme, "`1` Unified · `2` Split");
+            let mut line = hints(
+                theme,
+                if area.width < 90 {
+                    "`1` U · `2` S"
+                } else {
+                    "`1` Unified · `2` Split"
+                },
+            );
             let active = if app.prefs.layout == DiffLayout::Unified {
                 1
             } else {
@@ -1436,6 +1456,15 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
         } else {
             Line::raw(format!("{:?}", app.prefs.layout))
         };
+        if area.width < 90 && canonical_keys_available(app) {
+            let label = if app.stack.data.is_some() {
+                app.stack.label(pr.summary.number)
+            } else {
+                "Stack".into()
+            };
+            modes.spans.extend(hints(theme, " · `Ctrl+k` ").spans);
+            modes.spans.push(Span::raw(label));
+        }
         if area.width >= 110 {
             modes.spans.push(Span::raw(format!(
                 " · {} · {}",
@@ -1474,10 +1503,9 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, geometry: &mut Geometry
                 1,
             ),
         );
-        frame.render_widget(
-            Paragraph::new(modes).style(muted),
-            Rect::new(area.right() - mode_width, area.y + 2, mode_width, 1),
-        );
+        let mode_area = Rect::new(area.right() - mode_width, area.y + 2, mode_width, 1);
+        frame.render_widget(Paragraph::new(modes.clone()).style(muted), mode_area);
+        pointer::shortcuts(frame, app, geometry, &modes, mode_area, 0, None);
     } else {
         frame.render_widget(
             Paragraph::new(vec![
@@ -2410,6 +2438,8 @@ pub fn mouse(
             .iter()
             .flatten()
             .find(|h| h.area.contains(point))
+            && (!(app.navigation.dialog.is_some() || app.stack.popup)
+                || geometry.navigation.contains(point))
             && hit.input == pointer::input_owner(app)
             && (hit.input != pointer::InputOwner::Ci || geometry.ci_owner == pointer::ci_owner(app))
             && hit
@@ -2418,6 +2448,9 @@ pub fn mouse(
         {
             return app.key(hit.key);
         }
+    }
+    if app.navigation.dialog.is_some() || app.stack.popup {
+        return navigation::mouse(app, geometry, mouse);
     }
     if app.ci.view.is_some() && pointer::input_owner(app) == pointer::InputOwner::Ci {
         ci::mouse(app, geometry, mouse);

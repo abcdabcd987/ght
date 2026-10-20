@@ -30,6 +30,12 @@ pub fn items(category: usize) -> &'static [Item] {
     const ITEMS: [&[Item]; 5] = [
         &[
             Item {
+                label: "Open PR / log / URL…",
+                shortcut: "Ctrl+o",
+                code: Char('o'),
+                modifiers: KeyModifiers::CONTROL,
+            },
+            Item {
                 label: "Refresh",
                 shortcut: "Ctrl+r",
                 code: Char('r'),
@@ -60,6 +66,18 @@ pub fn items(category: usize) -> &'static [Item] {
         ],
         &[
             item("Files / diff focus", "Tab", Tab),
+            Item {
+                label: "PR stack",
+                shortcut: "Ctrl+k",
+                code: Char('k'),
+                modifiers: KeyModifiers::CONTROL,
+            },
+            Item {
+                label: "Previous destination",
+                shortcut: "Alt+Left",
+                code: Left,
+                modifiers: KeyModifiers::ALT,
+            },
             item("Selected file changes", "d", Char('d')),
             item("PR description", "p", Char('p')),
             item("Activity / discussion", "P", Char('P')),

@@ -23,6 +23,18 @@ pub struct Worker {
     rx: mpsc::Receiver<(Request, Result<Vec<Summary>, String>)>,
 }
 impl Worker {
+    /// A destination switch ends prior scoped work. App transfers same-repo
+    /// session permission, but a different repository still needs new consent.
+    pub fn rebind(&mut self, repo: Repo) {
+        if let Some(active) = self.active.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            let _ = active.handle.join();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.repo = repo;
+        self.tx = tx;
+        self.rx = rx;
+    }
     pub fn new(repo: Repo, host: String, environment: Environment) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {

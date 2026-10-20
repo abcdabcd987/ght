@@ -217,6 +217,27 @@ impl Default for State {
     }
 }
 impl State {
+    /// Preserve session policy, bounded snapshots and visit suppression only in
+    /// the same repository. No queued request or old visible target is transferred.
+    pub(crate) fn take_for_navigation(
+        &mut self,
+        previous: &crate::domain::Repo,
+        next: &crate::domain::Repo,
+    ) -> Self {
+        self.cancel();
+        let mut state = Self {
+            sources: self.sources.clone(),
+            environment_available: self.environment_available,
+            serial: self.serial,
+            ..Default::default()
+        };
+        if previous == next {
+            state.grant = self.grant.take();
+            state.snapshots = std::mem::take(&mut self.snapshots);
+            state.visits = std::mem::take(&mut self.visits);
+        }
+        state
+    }
     pub fn begin(&mut self, target: Target, source: Source, profile: String) {
         self.begin_read(target, source, profile, ReadMode::OnDemand);
     }

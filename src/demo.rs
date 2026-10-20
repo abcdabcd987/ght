@@ -1,7 +1,27 @@
 //! An offline fixture exercising the same document and review path as GitHub.
 use crate::domain::*;
 mod ci;
+pub use ci::entry as ci_entry;
 pub use ci::reply as ci_reply;
+pub fn pull_request_at(repo: &Repo, number: u64) -> PullRequest {
+    let mut pr = pull_request();
+    pr.summary.number = number;
+    pr.summary.url = format!("https://github.com/{repo}/pull/{number}");
+    if number != 42 {
+        pr.summary.head_sha = format!("{number:040x}");
+        pr.summary.title = format!("Cache layer {number}: independent stack change");
+        pr.discussion.clear();
+    }
+    if let Some(stack) = crate::stack::demo(number) {
+        pr.context.state = stack
+            .members
+            .into_iter()
+            .find(|m| m.number == number)
+            .unwrap()
+            .state;
+    }
+    pr
+}
 pub fn pull_request() -> PullRequest {
     let patches = [
         (

@@ -49,6 +49,8 @@ pub(super) fn input_owner(app: &App) -> InputOwner {
     } else if let Some(editor) = &app.conversation.editor {
         InputOwner::Reply(editor.id)
     } else if app.review_dialog.is_some()
+        || app.navigation.dialog.is_some()
+        || app.stack.popup
         || app.web_summary.dialog.is_some()
         || app.theme_picker.is_some()
         || app.menu.is_some()

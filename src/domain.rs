@@ -44,6 +44,17 @@ impl FromStr for Target {
             "expected a canonical https://github.com PR or Actions URL"
         );
         let parts: Vec<_> = url.path_segments().into_iter().flatten().collect();
+        if parts.len() == 2 || (parts.len() == 3 && parts[2].is_empty()) {
+            ensure!(
+                url.query().is_none() && url.fragment().is_none(),
+                "Repository URL cannot contain query or fragment"
+            );
+            return Ok(Self {
+                repo: format!("{}/{}", parts[0], parts[1]).parse()?,
+                pr: None,
+                actions: None,
+            });
+        }
         fn positive(value: &str) -> anyhow::Result<u64> {
             ensure!(
                 !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),

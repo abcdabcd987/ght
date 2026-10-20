@@ -1296,3 +1296,46 @@ fn missing_duplicate_and_wrong_job_markup_is_not_reported_as_empty() {
         assert!(reader::discover(&repo, &target(), &wrap(body)).is_err());
     }
 }
+
+#[test]
+fn destination_transfer_preserves_session_budget_and_cache_without_old_requests() {
+    let repo = "owner/repo".parse().unwrap();
+    let mut state = State::default();
+    state.authorize(Grant {
+        repo: "owner/repo".into(),
+        account: "tester".into(),
+        source: Source::Environment,
+        profile: String::new(),
+        mode: ReadMode::Prefetch,
+    });
+    let mut visible = target();
+    for run in 1..=64 {
+        visible.run.id = run;
+        state.plan("owner/repo", Some(&visible), false);
+        let request = state.next.take().unwrap();
+        assert!(state.receive(request, Ok(vec![])));
+    }
+    let old_serial = state.serial;
+    let mut next = state.take_for_navigation(&repo, &repo);
+    assert_eq!(next.visits.len(), 64);
+    assert_eq!(next.snapshots.len(), 8);
+    assert!(next.grant.is_some() && next.pending.is_none() && next.next.is_none());
+    assert!(next.serial > old_serial);
+    visible.context.generation += 1;
+    next.plan("owner/repo", Some(&visible), false);
+    assert!(next.result.is_some(), "qualified snapshot remains readable");
+    visible.run.id = 1000;
+    next.plan("owner/repo", Some(&visible), false);
+    assert!(next.next.is_none() && next.pending.is_none());
+    assert!(next.error.as_ref().unwrap().1.contains("64 run visits"));
+    let other = next.take_for_navigation(&repo, &"owner/other".parse().unwrap());
+    assert!(other.grant.is_none() && other.visits.is_empty() && other.snapshots.is_empty());
+
+    let mut pending = State::default();
+    pending.begin(target(), Source::Environment, String::new());
+    let late = pending.next.take().unwrap();
+    let mut transferred = pending.take_for_navigation(&repo, &repo);
+    assert!(transferred.pending.is_none() && transferred.next.is_none());
+    assert!(!transferred.receive(late, Ok(vec![])));
+    assert!(transferred.result.is_none());
+}
