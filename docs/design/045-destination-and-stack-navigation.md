@@ -16,8 +16,10 @@ Embedded credentials, controls and non-HTTP schemes are rejected. The mature
 Demo mode never launches the browser.
 
 `Ctrl+k`, the header Stack control and Navigate → PR stack open an ordered
-picker. Current PR and keyboard selection are distinct; number and textual
-OPEN / DRAFT / MERGED / CLOSED / UNKNOWN status precede the possibly clipped title.
+picker with exactly one PR per line. Current PR and keyboard selection are distinct;
+number and textual OPEN / DRAFT / MERGED / CLOSED / UNKNOWN status precede the
+title on that same line. Long titles use the shared grapheme-aware clipping marker,
+and the popup shrinks to its member count within the available height.
 All states are openable through the same navigation boundary. The picker scrolls
 with arrows or wheel. Enter and a deliberate click open; a drag does not.
 Ctrl+r refreshes without dropping cached members or moving a surviving selected

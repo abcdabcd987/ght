@@ -46,7 +46,13 @@ pub(super) fn draw(
     }
     geometry.shortcuts = [None; 32];
     let width = bounds.width.saturating_sub(2).min(86);
-    let height = bounds.height.min(if app.stack.popup { 22 } else { 8 });
+    let height = bounds.height.min(if app.stack.popup {
+        app.stack.data.as_ref().map_or(8, |stack| {
+            (stack.members.len().min(19) as u16 + 3 + u16::from(app.stack.error.is_some())).min(22)
+        })
+    } else {
+        8
+    });
     let area = Rect::new(
         bounds.x + (bounds.width - width) / 2,
         bounds.y + (bounds.height - height) / 2,
@@ -173,7 +179,7 @@ pub(super) fn draw(
         content.y += 1;
         content.height = content.height.saturating_sub(1);
     }
-    let count = (content.height as usize / 2).max(1);
+    let count = content.height as usize;
     app.stack.selected = app
         .stack
         .selected
@@ -194,15 +200,10 @@ pub(super) fn draw(
         .iter()
         .enumerate()
         .skip(app.stack.offset)
-        .take(count.min(20))
+        .take(count.min(geometry.stack_items.len()))
         .enumerate()
     {
-        let rect = Rect::new(
-            content.x,
-            content.y + row as u16 * 2,
-            content.width,
-            2.min(content.bottom().saturating_sub(content.y + row as u16 * 2)),
-        );
+        let rect = Rect::new(content.x, content.y + row as u16, content.width, 1);
         geometry.stack_items[row] = Some((rect, member.number));
         let selected = index == app.stack.selected;
         let background = if selected {
@@ -224,7 +225,7 @@ pub(super) fn draw(
                 member.number
             )),
             Span::styled(
-                state.0,
+                format!("{:<7}", state.0),
                 Style::default()
                     .fg(rgb(state.1))
                     .add_modifier(Modifier::BOLD),
@@ -234,10 +235,16 @@ pub(super) fn draw(
             } else {
                 ""
             }),
+            Span::raw(format!(" · {}", member.title)),
         ]);
-        let lines = vec![title, Line::raw(format!("  {}", member.title))];
+        let line = viewport::window(
+            &title,
+            0,
+            rect.width as usize,
+            Style::default().fg(rgb(theme.muted)),
+        );
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().fg(rgb(theme.fg)).bg(rgb(background))),
+            Paragraph::new(line).style(Style::default().fg(rgb(theme.fg)).bg(rgb(background))),
             rect,
         );
         pointer::highlight(frame, app, rect, true);

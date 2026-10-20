@@ -550,6 +550,155 @@ fn stack_background_lane_is_independent_and_every_status_can_navigate() {
     }
 }
 #[test]
+fn stack_members_use_one_line_with_metadata_title_and_exact_mouse_hits() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+    for (width, height) in [(55, 12), (80, 24)] {
+        let (_dir, mut app) = fixture();
+        let mut worker = crate::stack_worker::Worker::new("github.com".into());
+        worker.drive(&mut app);
+        for member in &mut app.stack.data.as_mut().unwrap().members {
+            member.title = format!("界e\u{301} title{}", member.number);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        for selected in 0..12 {
+            let mut geometry = crate::ui::Geometry::default();
+            terminal
+                .draw(|f| geometry = crate::ui::draw(f, &mut app))
+                .unwrap();
+            assert_eq!(app.stack.selected, selected);
+            let rows: Vec<_> = geometry.stack_items.iter().flatten().copied().collect();
+            assert_eq!(
+                rows.len(),
+                12.min(geometry.navigation.height.saturating_sub(3) as usize)
+            );
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1].0.y, pair[0].0.y + 1);
+            }
+            for (rect, number) in &rows {
+                assert_eq!(rect.height, 1);
+                let text: String = (rect.x..rect.right())
+                    .map(|x| terminal.backend().buffer()[(x, rect.y)].symbol())
+                    .collect();
+                let state = match number {
+                    35..=39 => "MERGED",
+                    40 => "CLOSED",
+                    44..=46 => "DRAFT",
+                    _ => "OPEN",
+                };
+                assert!(text.contains(&format!("#{number}")), "{text}");
+                assert!(text.contains(state), "{text}");
+                assert!(text.contains('界') && text.contains("e\u{301}"), "{text}");
+                assert!(text.contains(&format!("title{number}")), "{text}");
+                assert_eq!(text.contains("current"), *number == 42, "{text}");
+                assert_eq!(text.starts_with('›'), *number == 35 + selected as u64);
+            }
+            if selected < 11 {
+                key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            }
+        }
+        // Every visible one-cell row commits its own identity, including its title.
+        let mut geometry = crate::ui::Geometry::default();
+        terminal
+            .draw(|f| geometry = crate::ui::draw(f, &mut app))
+            .unwrap();
+        let numbers: Vec<_> = geometry.stack_items.iter().flatten().map(|r| r.1).collect();
+        for number in numbers {
+            app.stack.selected = 11;
+            terminal
+                .draw(|f| geometry = crate::ui::draw(f, &mut app))
+                .unwrap();
+            let (rect, _) = geometry
+                .stack_items
+                .iter()
+                .flatten()
+                .find(|r| r.1 == number)
+                .unwrap();
+            let event = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.right() - 2,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(crate::selection::mouse(&mut app, geometry, event).is_none());
+            let effect = crate::selection::mouse(
+                &mut app,
+                geometry,
+                MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    ..event
+                },
+            );
+            assert!(matches!(effect, Some(Effect::Navigate(target)) if target.pr == Some(number)));
+            key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        }
+    }
+}
+
+#[test]
+fn stack_single_rows_clip_long_titles_and_scroll_large_cached_stacks() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for (width, height) in [(55, 12), (80, 24)] {
+        let (_dir, mut app) = fixture();
+        let mut worker = crate::stack_worker::Worker::new("github.com".into());
+        worker.drive(&mut app);
+        let stack = app.stack.data.as_mut().unwrap();
+        let mut member = stack.members[7].clone();
+        member.title = "界e\u{301}👩‍💻".repeat(80);
+        stack.members[7] = member.clone();
+        for number in 100..124 {
+            member.number = number;
+            stack.members.push(member.clone());
+        }
+        app.stack.error = Some("offline; cached members retained".into());
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        for selected in [7, 0, 35] {
+            app.stack.selected = selected;
+            let mut geometry = crate::ui::Geometry::default();
+            terminal
+                .draw(|f| geometry = crate::ui::draw(f, &mut app))
+                .unwrap();
+            let number = app.stack.data.as_ref().unwrap().members[selected].number;
+            let (rect, _) = geometry
+                .stack_items
+                .iter()
+                .flatten()
+                .find(|r| r.1 == number)
+                .unwrap();
+            assert_eq!(rect.height, 1);
+            let text: String = (rect.x..rect.right())
+                .map(|x| terminal.backend().buffer()[(x, rect.y)].symbol())
+                .collect();
+            assert!(
+                text.starts_with('›') && text.contains(&format!("#{number}")),
+                "{text}"
+            );
+            if selected != 0 {
+                assert!(
+                    text.contains("OPEN") && text.contains('界') && text.contains("e\u{301}👩‍💻"),
+                    "{text}"
+                );
+                assert!(text.ends_with('›'), "{text}");
+            }
+            assert_eq!(text.contains("current"), number == 42, "{text}");
+            let all: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(all.contains("Refresh failed:") && all.contains("Esc"));
+        }
+        assert!(app.stack.offset > 0);
+    }
+}
+
+#[test]
 fn native_dialog_and_stack_render_in_compact_and_normal_terminals() {
     use ratatui::{Terminal, backend::TestBackend};
     for (width, height) in [(55, 12), (80, 24)] {
