@@ -19,7 +19,12 @@ pub(super) fn draw(
     } else {
         bounds
     };
-    let area = overlays::area(bounds, 78, 20);
+    let mut area = overlays::area(bounds, 78, 20);
+    if area.height < 8 && bounds.height >= 8 {
+        // Keep two message rows without hiding decisions/actions or the footer.
+        area.y = bounds.y;
+        area.height = 8;
+    }
     geometry.review_composer = area;
     overlays::surface(frame, bounds, area, theme, true);
     let invalid = if app.unsaved {

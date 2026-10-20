@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
-use tui_textarea::TextArea;
+use tui_textarea::{TextArea, WrapMode};
 mod ci;
 pub mod conversation;
 mod theme_picker;
@@ -41,6 +41,13 @@ pub struct Editor {
     pub row: Option<usize>,
     pub decision: ReviewDecision,
     pub review_focus: ReviewFocus,
+}
+
+/// All comment composers keep logical text intact and share soft-wrap behavior.
+pub(crate) fn editor_text(body: &str) -> TextArea<'static> {
+    let mut text = TextArea::from(body.split('\n').map(str::to_owned).collect::<Vec<_>>());
+    text.set_wrap_mode(WrapMode::WordOrGlyph);
+    text
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewFocus {
@@ -614,7 +621,7 @@ impl App {
                 self.content_view.reveal(row, self.rows.len());
             }
         }
-        let text = TextArea::from(body.split('\n').map(str::to_string).collect::<Vec<_>>());
+        let text = editor_text(&body);
         self.editor = Some(Editor {
             target,
             text,

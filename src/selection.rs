@@ -749,9 +749,9 @@ pub fn write_clipboard(writer: &mut impl std::io::Write, text: &str) -> std::io:
             "clipboard payload outside 1..=64 KiB",
         ));
     }
-    crossterm_clipboard::execute!(
+    crossterm::execute!(
         writer,
-        crossterm_clipboard::clipboard::CopyToClipboard::to_clipboard_from(text)
+        crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
     )
 }
 

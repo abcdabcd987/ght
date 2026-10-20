@@ -120,13 +120,7 @@ impl App {
         let owner = display_owner.unwrap_or(owner);
         self.conversation.editor = Some(Composer {
             id,
-            text: TextArea::from(
-                draft
-                    .body
-                    .split('\n')
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-            ),
+            text: editor_text(&draft.body),
             owner,
         });
         self.conversation.list = false;

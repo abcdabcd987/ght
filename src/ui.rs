@@ -2871,6 +2871,9 @@ mod context_composition_tests;
 #[path = "../tests/unit/discoverability.rs"]
 mod discoverability_tests;
 #[cfg(test)]
+#[path = "../tests/unit/editor_wrap.rs"]
+mod editor_wrap_tests;
+#[cfg(test)]
 #[path = "../tests/unit/inline_editor.rs"]
 mod inline_editor_tests;
 #[cfg(test)]
