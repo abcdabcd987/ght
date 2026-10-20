@@ -17,6 +17,7 @@ pub mod process;
 pub mod progress;
 pub mod projection;
 pub mod reading;
+pub mod selection;
 pub mod shortcuts;
 pub mod sidebar;
 mod state;

@@ -336,16 +336,27 @@ pub struct Log {
     pub elapsed: Vec<Option<i64>>,
     pub groups: Vec<LogGroup>,
     pub group_ends: BTreeSet<usize>,
+    /// Per-row parser provenance. None means an older cache/carried context did
+    /// not preserve whether its visible suffix was generated or authored.
+    #[serde(default)]
+    pub(crate) clipped: Vec<Option<bool>>,
     /// Fragments of oversized physical lines may not create structural markers.
-    continuations: BTreeSet<usize>,
+    pub(crate) continuations: BTreeSet<usize>,
     pub(crate) structure_limited: bool,
 }
 impl Log {
+    pub(crate) fn clipped_line(&self, index: usize) -> Option<bool> {
+        self.clipped
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| (!self.truncated).then_some(false))
+    }
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.lines.len() <= LOG_LINES
                 && self.styles.len() == self.lines.len()
-                && self.elapsed.len() == self.lines.len(),
+                && self.elapsed.len() == self.lines.len()
+                && (self.clipped.is_empty() || self.clipped.len() == self.lines.len()),
             "Invalid cached log shape"
         );
         for (text, runs) in self.lines.iter().zip(&self.styles) {
@@ -377,6 +388,7 @@ impl Log {
                 .map(|s| std::mem::size_of_val(s.as_ref()))
                 .sum::<usize>()
             + self.elapsed.capacity() * std::mem::size_of::<Option<i64>>()
+            + self.clipped.capacity() * std::mem::size_of::<Option<bool>>()
             + self.groups.capacity() * std::mem::size_of::<LogGroup>()
             + self
                 .groups
@@ -431,6 +443,7 @@ impl Log {
         let styled = crate::ansi::Text::parse(&bytes[..bytes.len().min(LOG_BYTES)], initial);
         let mut lines = Vec::new();
         let mut styles = Vec::new();
+        let mut clipped_rows = Vec::new();
         let mut offset = 0;
         for line in styled.text.split_inclusive('\n') {
             if lines.len() == LOG_LINES {
@@ -441,6 +454,7 @@ impl Log {
             let mut chars = raw.chars();
             let clipped: String = chars.by_ref().take(LOG_LINE_CHARS).collect();
             let overflow = chars.next().is_some();
+            clipped_rows.push(Some(overflow));
             truncated |= overflow;
             let mut line = clipped;
             styles.push(std::sync::Arc::from(crate::ansi::slice(
@@ -499,6 +513,7 @@ impl Log {
             Self {
                 lines,
                 styles,
+                clipped: clipped_rows,
                 truncated,
                 elapsed,
                 groups,
@@ -524,10 +539,12 @@ impl Log {
             .collect::<Vec<_>>();
         let mut elapsed = context.iter().map(|c| c.elapsed).collect::<Vec<_>>();
         let mut styles = context.iter().map(|c| c.styles.clone()).collect::<Vec<_>>();
+        let mut clipped = vec![None; context.len()];
         let mut identities = context.iter().map(|c| c.id).collect::<Vec<_>>();
         let mut truncated = false;
         let mut continuations = BTreeSet::new();
         for page in pages {
+            clipped.extend((0..page.log.lines.len()).map(|i| page.log.clipped_line(i)));
             continuations.extend(page.log.continuations.iter().map(|i| lines.len() + i));
             identities.extend((0..page.log.lines.len()).map(|i| page.start as usize + i));
             lines.extend(page.log.lines.iter().cloned());
@@ -541,6 +558,7 @@ impl Log {
             Self {
                 lines,
                 styles,
+                clipped,
                 elapsed,
                 truncated,
                 groups,

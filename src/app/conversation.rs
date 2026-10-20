@@ -383,7 +383,10 @@ impl App {
                     }
                     .into();
                 }
-                KeyCode::Char('y') => {
+                KeyCode::Char('y')
+                    if key.modifiers.is_empty()
+                        && key.kind == crossterm::event::KeyEventKind::Press =>
+                {
                     ensure!(!self.demo, "Demo is read-only; no conversation action sent");
                     let mut next = self.conversation_book()?.clone();
                     next.intent(&operation)?;

@@ -17,7 +17,7 @@ pub struct Cell {
     pub anchor: LineAnchor,
     pub rich: std::sync::Arc<Line<'static>>,
     /// Index in the immutable accepted file snapshot, not a screen coordinate.
-    source_index: usize,
+    pub(crate) source_index: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -58,6 +58,8 @@ pub fn split_right_width(width: usize) -> usize {
     width.saturating_sub(width.saturating_sub(1) / 2 + 1)
 }
 pub struct DocRow {
+    /// Original logical text and this visual fragment's byte range.
+    pub(crate) copy_text: Option<(std::sync::Arc<str>, std::ops::Range<usize>)>,
     pub text: String,
     pub kind: LineKind,
     pub anchor: Option<LineAnchor>,
@@ -76,6 +78,7 @@ pub struct DocRow {
 impl DocRow {
     fn prose(line: Line<'static>) -> Self {
         Self {
+            copy_text: None,
             text: line.to_string(),
             kind: LineKind::Meta,
             anchor: None,
@@ -201,6 +204,7 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<DocRow> {
     }
     let mut offset = 0;
     let mut out = Vec::new();
+    let original: std::sync::Arc<str> = text.as_str().into();
     for part in textwrap::wrap(&text, width.max(1)) {
         let start = offset + text[offset..].find(part.as_ref()).unwrap_or(0);
         let end = start + part.len();
@@ -218,7 +222,9 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<DocRow> {
             }
             span_start = span_end;
         }
-        out.push(DocRow::prose(Line::from(spans)));
+        let mut row = DocRow::prose(Line::from(spans));
+        row.copy_text = Some((original.clone(), start..end));
+        out.push(row);
         offset = end;
     }
     out
@@ -390,6 +396,7 @@ fn diff_row(
     let old = line.old_line.map(|n| n.to_string()).unwrap_or_default();
     let new = line.new_line.map(|n| n.to_string()).unwrap_or_default();
     DocRow {
+        copy_text: None,
         text: format!(
             "{old:>5} {new:>5} │ {}",
             safe_text(&line.text).replace('\t', "    ")

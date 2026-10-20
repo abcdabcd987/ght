@@ -391,6 +391,11 @@ fn main() -> Result<()> {
     };
     let outcome = (|| -> Result<()> {
         loop {
+            // Independent terminal output: never cancel API work or advance its generation.
+            if let Some(text) = app.selection.clipboard.take() {
+                let result = ght::selection::write_clipboard(terminal.backend_mut(), &text);
+                app.selection.clipboard_result(result);
+            }
             if let Some(effect) = pending.take() {
                 if let Some(previous) = job.take() {
                     previous.stop();
@@ -465,7 +470,9 @@ fn main() -> Result<()> {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => pending = app.key(key),
                     Event::Paste(text) => app.paste(&text),
-                    Event::Mouse(mouse) => pending = ui::mouse(&mut app, geometry, mouse),
+                    Event::Mouse(mouse) => {
+                        pending = ght::selection::mouse(&mut app, geometry, mouse)
+                    }
                     _ => {}
                 }
             }

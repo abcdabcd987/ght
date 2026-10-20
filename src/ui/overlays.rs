@@ -80,6 +80,14 @@ pub(super) const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Read",
         &[
+            (
+                "Mouse drag · y",
+                "Select logical text, then copy. Frozen until Esc; filenames copy the full path.",
+            ),
+            (
+                "Ctrl+y",
+                "Frozen screen selection, including chrome/physical newlines. Drag, y copy, Esc return.",
+            ),
             ("j/k · ↑↓", "Move selection; scroll only at viewport edges."),
             ("PgUp/PgDn", "Move one page. g/G goes to the top/bottom."),
             ("Wheel", "Scroll the viewport without changing selection."),

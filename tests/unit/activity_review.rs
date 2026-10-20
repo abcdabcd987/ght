@@ -315,7 +315,7 @@ fn compact_help_pages_scroll_and_own_keys_mouse_and_paste() {
             assert!(g.help.width < w / 2);
         }
         for (page, first, last) in [
-            (0, "Move selection", "quit."),
+            (0, "Select logical text", "quit."),
             (1, "Unified / split diff.", "command menus."),
             (2, "Finish your review:", "retry."),
             (3, "Expand context", "pauses."),

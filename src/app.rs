@@ -73,6 +73,7 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub selection: crate::selection::State,
     pub web_summary: crate::web_summary::State,
     pub ci: crate::ci::State,
     pub ci_standalone: Option<crate::ci::Standalone>,
@@ -161,6 +162,7 @@ impl App {
         };
         Self {
             ci: Default::default(),
+            selection: Default::default(),
             web_summary: Default::default(),
             ci_standalone: None,
             ci_cache: Default::default(),
@@ -1856,6 +1858,9 @@ impl App {
         Ok(())
     }
     pub fn paste(&mut self, text: &str) {
+        if self.selection.active() {
+            return;
+        }
         // No secret paste field is offered by the consent dialog. In particular,
         // never deliver a paste to an editor behind this modal.
         if self.web_summary.dialog.is_some() {
@@ -1888,6 +1893,9 @@ impl App {
         }
     }
     pub fn key(&mut self, key: KeyEvent) -> Option<Effect> {
+        if crate::selection::key(self, key) {
+            return None;
+        }
         match self.handle_key(key) {
             Ok(effect) => effect,
             Err(e) => {
@@ -2137,7 +2145,10 @@ impl App {
                         .scroll
                         .saturating_sub(if key.code == KeyCode::PageUp { 10 } else { 1 });
                 }
-                KeyCode::Char('y') => {
+                KeyCode::Char('y')
+                    if key.modifiers.is_empty()
+                        && key.kind == crossterm::event::KeyEventKind::Press =>
+                {
                     ensure!(!self.demo, "demo is read-only; no review can be published");
                     let request = self.review_dialog.as_ref().unwrap().request.clone();
                     let mut draft = self.draft.clone().context("draft unavailable")?;
@@ -2193,7 +2204,8 @@ impl App {
                 KeyCode::Enter => {
                     let action = crate::menu::items(menu.category)[menu.item].key();
                     self.menu = None;
-                    return self.handle_key(action);
+                    self.selection.clear();
+                    return Ok(self.key(action));
                 }
                 _ => {}
             }

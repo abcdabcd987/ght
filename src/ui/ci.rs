@@ -44,6 +44,138 @@ fn top_landmark(rows: &[(GroupId, usize)], top: usize) -> Option<(GroupId, isize
     Some((anchor.0, top as isize - anchor.1 as isize))
 }
 
+pub(super) fn selection_rows(
+    app: &App,
+    area: Rect,
+    hidden: Option<usize>,
+    map: &mut crate::selection::Map,
+) {
+    let Some(view) = &app.ci.view else { return };
+    let mut retained = std::collections::BTreeMap::<(OutputId, usize), std::sync::Arc<str>>::new();
+    for (id, row) in &app.ci_cache.log_rows {
+        if *row < view.scroll.top || *row >= view.scroll.top + area.height as usize {
+            continue;
+        }
+        if hidden == Some(*row) {
+            continue;
+        }
+        let (output, raw) = match id {
+            GroupId::Line(n) => (OutputId::Job, *n),
+            GroupId::StepLine(number, n) => {
+                let Some(output) = view
+                    .output_ranges
+                    .iter()
+                    .find(|(o, (start, end))| {
+                        matches!(o,OutputId::Step{number: m,..} if m == number)
+                            && row >= start
+                            && row < end
+                    })
+                    .map(|(o, _)| o)
+                else {
+                    continue;
+                };
+                (*output, *n)
+            }
+            _ => continue,
+        };
+        let buffer = view.output_pages.get(&output);
+        let (log, index) = if let Some(buffer) = buffer {
+            let Some(index) = buffer.composed.1.iter().position(|n| *n == raw) else {
+                continue;
+            };
+            (&buffer.composed.0, index)
+        } else if let Some((_, log)) = &app.ci.log {
+            (log, raw)
+        } else {
+            continue;
+        };
+        if index >= log.lines.len() {
+            continue;
+        }
+        let mut prefix = String::from("  ");
+        if let Some(Some(elapsed)) = log.elapsed.get(index) {
+            prefix.push_str(&crate::ci::elapsed_label(*elapsed));
+            prefix.push(' ');
+        }
+        if let Some(group) = log.groups.iter().find(|g| g.start == index) {
+            prefix.push_str(&"  ".repeat(group.depth.min(20)));
+            prefix.push_str(" −  ");
+        }
+        let part = |i: usize| {
+            let text = log
+                .groups
+                .iter()
+                .find(|g| g.start == i)
+                .map_or_else(|| log.display_line(i), |g| g.title.as_str());
+            if log.clipped_line(i) == Some(true) {
+                text.strip_suffix(" … [line truncated]").unwrap_or(text)
+            } else {
+                text
+            }
+        };
+        let raw_id = |i: usize| buffer.map_or(i, |b| b.composed.1[i]);
+        let adjacent = |a: usize, b: usize| {
+            log.clipped_line(a) == Some(false)
+                && buffer.map_or(a.checked_add(1) == Some(b), |p| {
+                    p.adjacent_lines(raw_id(a), raw_id(b))
+                })
+        };
+        let mut first = index;
+        while first > 0 && log.continuations.contains(&first) && adjacent(first - 1, first) {
+            first -= 1;
+        }
+        let mut last = index + 1;
+        while last < log.lines.len()
+            && log.continuations.contains(&last)
+            && adjacent(last - 1, last)
+        {
+            last += 1;
+        }
+        let rect = Rect::new(
+            area.x,
+            area.y + (*row - view.scroll.top) as u16,
+            area.width,
+            1,
+        );
+        let key = (output, raw_id(first));
+        let logical = if let Some(text) = retained.get(&key) {
+            text.clone()
+        } else {
+            let len = (first..last).map(|i| part(i).len()).sum();
+            if !map.room(len, rect) {
+                continue;
+            }
+            let text: std::sync::Arc<str> = (first..last).map(part).collect::<String>().into();
+            retained.insert(key, text.clone());
+            text
+        };
+        let start = (first..index).map(|i| part(i).len()).sum::<usize>();
+        let fragment = start..start + part(index).len();
+        if map.line(
+            crate::selection::Owner::Log(output),
+            raw_id(first),
+            logical,
+            fragment,
+            &prefix,
+            rect,
+            view.horizontal,
+            false,
+            true,
+        ) {
+            let mut next = last;
+            while next < log.lines.len()
+                && log.group_ends.contains(&next)
+                && adjacent(next - 1, next)
+            {
+                next += 1;
+            }
+            map.next_line(
+                (next < log.lines.len() && adjacent(next - 1, next)).then(|| raw_id(next)),
+            );
+        }
+    }
+}
+
 pub(super) fn status_color(status: Status, theme: &Theme, background: [u8; 3]) -> Color {
     let color = match status {
         Status::Queued | Status::Running => {
@@ -1140,6 +1272,9 @@ pub(super) fn draw(
                     status.spans.push(Span::raw(text));
                     status
                 });
+        if status.is_some() {
+            geometry.ci_progress_row = Some(view.scroll.top + i);
+        }
         frame.render_widget(
             Paragraph::new(viewport::window(
                 status.as_ref().unwrap_or(line),

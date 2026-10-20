@@ -395,7 +395,7 @@ impl Store {
         }
     }
 }
-fn page(
+pub(crate) fn page(
     file: &NamedTempFile,
     request: OutputRequest,
     origin: Option<Timestamp>,

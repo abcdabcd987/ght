@@ -52,6 +52,14 @@ fn five_segment_action_retains_exact_ancestor_fold_and_backscroll_context() {
         assert!(!shown.iter().any(|s| s.starts_with("middle")));
     }
     assert_eq!(b.first().start, 2000);
+    assert!(
+        !b.adjacent_lines(0, 2000),
+        "carried ancestor must not bridge evicted body"
+    );
+    assert!(
+        b.adjacent_lines(2000, 3000),
+        "byte-page continuity is not raw ID + 1"
+    );
     assert!(b.composed.0.groups[0].complete);
     assert!(
         !b.composed.0.visible(&folds, true).iter().any(|&i| b

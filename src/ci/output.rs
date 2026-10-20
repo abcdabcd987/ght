@@ -29,6 +29,28 @@ pub struct OutputBuffer {
     charge: usize,
 }
 impl OutputBuffer {
+    /// Composed IDs combine page BYTE offsets and local line ordinals. Carried
+    /// context is not evidence that an evicted body is contiguous with the tail.
+    pub(crate) fn adjacent_lines(&self, a: usize, b: usize) -> bool {
+        let locate = |id: usize| {
+            self.pages.iter().find_map(|p| {
+                let index = id.checked_sub(p.start as usize)?;
+                (index < p.log.lines.len()).then_some((p, index))
+            })
+        };
+        let (Some((left, i)), Some((right, j))) = (locate(a), locate(b)) else {
+            return false;
+        };
+        if left.start == right.start {
+            return i.checked_add(1) == Some(j);
+        }
+        i + 1 == left.log.lines.len()
+            && j == 0
+            && left.next == Some(right.start)
+            && left.token == right.token
+            && left.source == right.source
+            && left.output == right.output
+    }
     pub fn resident_bytes(&self) -> usize {
         self.charge
     }

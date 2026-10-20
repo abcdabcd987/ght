@@ -8,6 +8,8 @@ description = "A small terminal pull-request reviewer"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+# Keep textarea-compatible events; reuse the newer write-only clipboard command.
+crossterm-clipboard = { package = "crossterm", version = "0.29", default-features = false, features = ["osc52", "windows"] }
 directories = "6"
 fs2 = "0.4"
 ratatui = "0.29"

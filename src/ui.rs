@@ -5,6 +5,7 @@ mod overlays;
 mod pointer;
 mod review;
 mod review_composer;
+mod selection;
 mod theme_picker;
 mod web_summary;
 use crate::{
@@ -24,7 +25,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     pub ci_tree: Rect,
     pub ci_content: Rect,
@@ -57,6 +58,7 @@ pub struct Geometry {
     pub ci_revision: u64,
     pub ci_tree_start: usize,
     pub ci_content_start: usize,
+    pub(crate) ci_progress_row: Option<usize>,
     pub(crate) ci_owner: Option<pointer::CiOwner>,
     pub projection_generation: u64,
 }
@@ -193,6 +195,21 @@ fn paint_gap_hint(
     }
 }
 pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
+    let frozen = app.selection.active();
+    if let Some(geometry) = app.selection.render(frame, &app.theme().clone()) {
+        return geometry;
+    }
+    if frozen {
+        app.status = "Selection cleared after resize; drag to select again".into();
+    }
+    app.selection.painting = Default::default();
+    let geometry = draw_view(frame, app);
+    if crate::selection::available(app) {
+        selection::capture(frame, app, geometry);
+    }
+    geometry
+}
+fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
     let size = frame.area();
     let theme = app.theme().clone();
     let (bg, fg, muted, accent, select) = (
@@ -307,13 +324,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     );
     let safety_width = Line::raw(&safety).width().min(size.width as usize) as u16;
     let controls_y = layout[2].bottom() - 1;
-    let controls_line = hints(&theme, controls);
     let controls_area = Rect::new(
         0,
         controls_y,
         size.width.saturating_sub(safety_width + 2),
         1,
     );
+    let mut controls_line = hints(&theme, controls);
+    if crate::selection::available(app) {
+        let selection = hints(&theme, "`Ctrl+y` select");
+        if controls_line.width() + selection.width() + 3 <= controls_area.width as usize {
+            controls_line.spans.push(Span::raw(" · "));
+            controls_line.spans.extend(selection.spans);
+        } else {
+            controls_line = hints(&theme, "`Ctrl+y` select · `Tab` focus");
+        }
+    }
     frame.render_widget(
         Paragraph::new(controls_line.clone()).style(Style::default().fg(muted)),
         controls_area,
@@ -1853,6 +1879,11 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> 
                 Rect::new(x, y, path_width as u16, 1),
             );
             if let Some(file) = file {
+                app.selection.painting.path(
+                    entry.file().unwrap(),
+                    &file.path,
+                    Rect::new(x, y, path_width as u16, 1),
+                );
                 if app.reviewed(&file.path) {
                     frame.render_widget(
                         Paragraph::new("✓")

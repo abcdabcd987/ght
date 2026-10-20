@@ -195,6 +195,68 @@ fn environment_requires_initial_consent_then_permission_lasts_only_for_the_sessi
 }
 
 #[test]
+fn native_permission_click_waits_for_release_and_rejects_drag_or_resized_target() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    for case in 0..3 {
+        let (_dir, mut app) = app();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(86, 29)).unwrap();
+        key(&mut app, KeyCode::Char('s'));
+        let mut geometry = render(&mut app, &mut terminal);
+        let button = geometry
+            .shortcuts
+            .iter()
+            .flatten()
+            .find(|h| h.key.code == KeyCode::Char('y'))
+            .unwrap()
+            .area;
+        let event = |kind| MouseEvent {
+            kind,
+            column: button.x,
+            row: button.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(
+            crate::selection::mouse(
+                &mut app,
+                geometry,
+                event(MouseEventKind::Down(MouseButton::Left))
+            )
+            .is_none()
+        );
+        assert!(app.web_summary.grant.is_none() && app.web_summary.next.is_none());
+        if case == 0 {
+            crate::selection::mouse(
+                &mut app,
+                geometry,
+                MouseEvent {
+                    row: button.y - 1,
+                    ..event(MouseEventKind::Drag(MouseButton::Left))
+                },
+            );
+        } else if case == 1 {
+            terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(86, 35)).unwrap();
+            geometry = render(&mut app, &mut terminal);
+        }
+        assert!(
+            crate::selection::mouse(
+                &mut app,
+                geometry,
+                event(MouseEventKind::Up(MouseButton::Left))
+            )
+            .is_none()
+        );
+        if case < 2 {
+            assert!(app.web_summary.grant.is_none() && app.web_summary.next.is_none());
+            assert!(app.web_summary.dialog.is_some());
+        } else {
+            assert!(app.web_summary.grant.is_some() && app.web_summary.next.is_some());
+            assert!(app.web_summary.dialog.is_none());
+        }
+    }
+}
+
+#[test]
 fn one_page_disclosure_and_browser_selector_are_visible_styled_and_clickable() {
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     let (_dir, mut app) = app();

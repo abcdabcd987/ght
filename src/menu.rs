@@ -51,6 +51,12 @@ pub fn items(category: usize) -> &'static [Item] {
             item("Wider sidebar", "]", Char(']')),
             item("Narrower sidebar", "[", Char('[')),
             item("Local context / full file", "o", Char('o')),
+            Item {
+                label: "Select terminal screen",
+                shortcut: "Ctrl+y",
+                code: Char('y'),
+                modifiers: KeyModifiers::CONTROL,
+            },
         ],
         &[
             item("Files / diff focus", "Tab", Tab),
