@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -108,6 +108,7 @@ pub struct Recovery {
     pub files: Vec<ChangedFile>,
     pub notes: Vec<String>,
     pub projection: Option<Box<crate::projection::PreparedView>>,
+    pub syntax_contexts: HashMap<String, crate::syntax::FileContext>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextSize {
@@ -127,6 +128,7 @@ pub struct LocalDocument {
     pub title: String,
     pub files: Vec<ChangedFile>,
     pub line: Option<(Side, u32)>,
+    pub syntax_contexts: HashMap<String, crate::syntax::FileContext>,
 }
 
 pub struct GitStore {
@@ -617,14 +619,23 @@ impl GitStore {
         read_batch(&mut batch, &mut result)?;
         Ok(result)
     }
-    fn lines(
+    #[allow(clippy::too_many_arguments)]
+    fn file_with_context(
         &self,
-        old: Option<&Entry>,
-        new: Option<&Entry>,
+        ready: &Ready,
+        path: &str,
+        previous: Option<&str>,
         context: usize,
+        syntax_budget: Option<crate::syntax::ContextBudget>,
         cancel: &AtomicBool,
         progress: &Progress,
-    ) -> Result<Vec<DiffLine>> {
+    ) -> Result<(ChangedFile, Option<crate::syntax::FileContext>)> {
+        let old = ready.old.get(previous.unwrap_or(path));
+        let new = ready.new.get(path);
+        ensure!(
+            old.is_some() || new.is_some(),
+            "path absent in exact comparison"
+        );
         let mut objects = Vec::new();
         for entry in [old, new].into_iter().flatten() {
             ensure!(
@@ -654,76 +665,76 @@ impl GitStore {
                 <= MAX_ROWS,
             "file exceeds 200,000 source-row budget"
         );
-        if old_text == new_text {
+        let lines = if old_text == new_text {
             if context < MAX_ROWS {
-                return Ok(Vec::new());
+                Vec::new()
+            } else {
+                new_text
+                    .lines()
+                    .enumerate()
+                    .map(|(i, text)| DiffLine {
+                        kind: LineKind::Context,
+                        old_line: Some(i as u32 + 1),
+                        new_line: Some(i as u32 + 1),
+                        text: format!(" {text}"),
+                    })
+                    .collect()
             }
-            return Ok(new_text
-                .lines()
-                .enumerate()
-                .map(|(i, text)| DiffLine {
-                    kind: LineKind::Context,
-                    old_line: Some(i as u32 + 1),
-                    new_line: Some(i as u32 + 1),
-                    text: format!(" {text}"),
-                })
-                .collect());
-        }
-        // Empty-tree entries need a real empty blob; no revspec/path interpolation.
-        let empty = if old.is_none() || new.is_none() {
-            String::from_utf8(self.run(
-                &["hash-object", "-w", "--stdin"],
-                Some(b""),
+        } else {
+            // Empty-tree entries need a real empty blob; no revspec/path interpolation.
+            let empty = if old.is_none() || new.is_none() {
+                String::from_utf8(self.run(
+                    &["hash-object", "-w", "--stdin"],
+                    Some(b""),
+                    cancel,
+                    progress,
+                )?)?
+            } else {
+                String::new()
+            };
+            let a = old.map_or(empty.trim(), |e| e.oid.as_str());
+            let b = new.map_or(empty.trim(), |e| e.oid.as_str());
+            let bytes = self.run(
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--no-renames",
+                    &format!("--unified={context}"),
+                    a,
+                    b,
+                    "--",
+                ],
+                None,
                 cancel,
                 progress,
-            )?)?
-        } else {
-            String::new()
+            )?;
+            let text = std::str::from_utf8(&bytes)?;
+            let patch = text
+                .lines()
+                .skip_while(|l| !l.starts_with("@@ "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ensure!(!patch.is_empty(), "Git did not produce a textual patch");
+            parse_patch(&patch)?
         };
-        let a = old.map_or(empty.trim(), |e| e.oid.as_str());
-        let b = new.map_or(empty.trim(), |e| e.oid.as_str());
-        let bytes = self.run(
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--no-renames",
-                &format!("--unified={context}"),
-                a,
-                b,
-                "--",
-            ],
-            None,
-            cancel,
-            progress,
-        )?;
-        let text = std::str::from_utf8(&bytes)?;
-        let patch = text
-            .lines()
-            .skip_while(|l| !l.starts_with("@@ "))
-            .collect::<Vec<_>>()
-            .join("\n");
-        ensure!(!patch.is_empty(), "Git did not produce a textual patch");
-        parse_patch(&patch)
-    }
-    fn file(
-        &self,
-        ready: &Ready,
-        path: &str,
-        previous: Option<&str>,
-        context: usize,
-        cancel: &AtomicBool,
-        progress: &Progress,
-    ) -> Result<ChangedFile> {
-        let old = ready.old.get(previous.unwrap_or(path));
-        let new = ready.new.get(path);
-        ensure!(
-            old.is_some() || new.is_some(),
-            "path absent in exact comparison"
-        );
-        let lines = self.lines(old, new, context, cancel, progress)?;
-        Ok(ChangedFile {
+        let syntax_context = if context < MAX_ROWS
+            && !cancel.load(Ordering::Relaxed)
+            && let Some(budget) = syntax_budget
+        {
+            let ctx = crate::syntax::context::build_file_context(
+                path,
+                &lines,
+                old.map(|_| old_text),
+                new.map(|_| new_text),
+                &budget,
+            );
+            (!ctx.is_empty()).then_some(ctx)
+        } else {
+            None
+        };
+        let file = ChangedFile {
             path: path.into(),
             previous_path: previous.map(str::to_string),
             status: if old.is_none() {
@@ -740,7 +751,23 @@ impl GitStore {
             patch: None,
             coverage: PatchCoverage::Local,
             review_lines: Some(Vec::new()),
-        })
+        };
+        Ok((file, syntax_context))
+    }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn file(
+        &self,
+        ready: &Ready,
+        path: &str,
+        previous: Option<&str>,
+        context: usize,
+        cancel: &AtomicBool,
+        progress: &Progress,
+    ) -> Result<ChangedFile> {
+        Ok(self
+            .file_with_context(ready, path, previous, context, None, cancel, progress)?
+            .0)
     }
     /// Qualify the proposed comparison against every known path. API patches
     /// are also verified against exact old/new source before any recovery.
@@ -813,6 +840,13 @@ impl GitStore {
         api_objects.dedup();
         *progress.lock().unwrap() = "Git: validating API source against local objects".into();
         let blobs = self.source_blobs(&api_objects, cancel, progress)?;
+        let total_diff_lines: usize = files
+            .iter()
+            .map(|f| f.lines.len().max((f.additions + f.deletions) as usize))
+            .sum();
+        let syntax_budget = crate::syntax::ContextBudget::for_pr(files.len(), total_diff_lines);
+        let mut syntax_contexts = HashMap::new();
+        let mut syntax_bytes = 0usize;
         // Whole available API source, not only +/- totals, qualifies the comparison.
         for file in files.iter().filter(|f| !f.lines.is_empty()) {
             let text = |entry: Option<&Entry>| {
@@ -820,14 +854,14 @@ impl GitStore {
                     .and_then(|e| blobs.get(e.oid.as_str()))
                     .map_or("", String::as_str)
             };
-            let old: Vec<_> = text(
-                ready
-                    .old
-                    .get(file.previous_path.as_deref().unwrap_or(&file.path)),
-            )
-            .lines()
-            .collect();
-            let new: Vec<_> = text(ready.new.get(&file.path)).lines().collect();
+            let old_entry = ready
+                .old
+                .get(file.previous_path.as_deref().unwrap_or(&file.path));
+            let new_entry = ready.new.get(&file.path);
+            let old_source = text(old_entry);
+            let new_source = text(new_entry);
+            let old: Vec<_> = old_source.lines().collect();
+            let new: Vec<_> = new_source.lines().collect();
             for line in &file.lines {
                 let text = line.text.get(1..).unwrap_or("");
                 if let Some(n) = line.old_line {
@@ -845,6 +879,24 @@ impl GitStore {
                     );
                 }
             }
+            if !cancel.load(Ordering::Relaxed)
+                && syntax_bytes < crate::syntax::context::MAX_PR_CONTEXT_BYTES
+            {
+                let ctx = crate::syntax::context::build_file_context(
+                    &file.path,
+                    &file.lines,
+                    old_entry.map(|_| old_source),
+                    new_entry.map(|_| new_source),
+                    &syntax_budget,
+                );
+                let size = ctx.approx_bytes();
+                if !ctx.is_empty()
+                    && syntax_bytes + size <= crate::syntax::context::MAX_PR_CONTEXT_BYTES
+                {
+                    syntax_bytes += size;
+                    syntax_contexts.insert(file.path.clone(), ctx);
+                }
+            }
         }
         let mut recovered = Vec::new();
         let mut remaining = (MAX_ROWS, MAX_DECODED_BYTES);
@@ -856,15 +908,18 @@ impl GitStore {
         for (i, file) in missing.iter().enumerate() {
             *progress.lock().unwrap() =
                 format!("Git: recovering patches {}/{}", i + 1, missing.len());
-            match self.file(
+            let want_ctx = (syntax_bytes < crate::syntax::context::MAX_PR_CONTEXT_BYTES)
+                .then_some(syntax_budget);
+            match self.file_with_context(
                 ready,
                 &file.path,
                 file.previous_path.as_deref(),
                 3,
+                want_ctx,
                 cancel,
                 progress,
             ) {
-                Ok(mut local)
+                Ok((mut local, ctx))
                     if local.additions == file.additions && local.deletions == file.deletions =>
                 {
                     if !charge(&local.lines, &mut remaining) {
@@ -880,6 +935,13 @@ impl GitStore {
                             .clone()
                             .unwrap_or_else(|| file.lines.clone()),
                     );
+                    if let Some(ctx) = ctx {
+                        let size = ctx.approx_bytes();
+                        if syntax_bytes + size <= crate::syntax::context::MAX_PR_CONTEXT_BYTES {
+                            syntax_bytes += size;
+                            syntax_contexts.insert(local.path.clone(), ctx);
+                        }
+                    }
                     recovered.push(local);
                 }
                 Ok(_) => notes.push(format!(
@@ -893,6 +955,7 @@ impl GitStore {
             files: recovered,
             notes,
             projection: None,
+            syntax_contexts,
         })
     }
     pub fn context(
@@ -903,7 +966,7 @@ impl GitStore {
         cancel: &AtomicBool,
         progress: &Progress,
     ) -> Result<LocalDocument> {
-        let local = self.file(
+        let (local, ctx) = self.file_with_context(
             ready,
             &file.path,
             file.previous_path.as_deref(),
@@ -912,9 +975,14 @@ impl GitStore {
             } else {
                 30
             },
+            (size == ContextSize::Expanded).then(crate::syntax::ContextBudget::single_file),
             cancel,
             progress,
         )?;
+        let mut syntax_contexts = HashMap::new();
+        if let Some(ctx) = ctx {
+            syntax_contexts.insert(local.path.clone(), ctx);
+        }
         Ok(LocalDocument {
             title: format!(
                 "{} · {} · local read-only",
@@ -923,6 +991,7 @@ impl GitStore {
             ),
             files: vec![local],
             line: None,
+            syntax_contexts,
         })
     }
     pub fn search(
@@ -1057,6 +1126,7 @@ impl GitStore {
                 review_lines: Some(Vec::new()),
             }],
             line: Some((Side::Right, hit.line)),
+            syntax_contexts: HashMap::new(),
         })
     }
     pub fn checkpoint(
@@ -1112,25 +1182,43 @@ impl GitStore {
             .chain(comparison.new.keys())
             .cloned()
             .collect();
+        let changed_paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| {
+                comparison.old.get(path).map(|e| (&e.oid, &e.mode))
+                    != comparison.new.get(path).map(|e| (&e.oid, &e.mode))
+            })
+            .collect();
+        let file_count = changed_paths.len();
         let mut files = Vec::new();
+        let mut syntax_contexts = HashMap::new();
+        let mut syntax_bytes = 0usize;
+        let mut accumulated_lines = 0usize;
         let mut remaining = (MAX_ROWS, MAX_DECODED_BYTES);
-        for path in paths {
-            if comparison.old.get(&path).map(|e| (&e.oid, &e.mode))
-                == comparison.new.get(&path).map(|e| (&e.oid, &e.mode))
-            {
-                continue;
-            }
+        for path in changed_paths {
             ensure!(
                 files.len() < 1000,
                 "since-review comparison exceeds 1,000-file limit"
             );
             *progress.lock().unwrap() =
                 format!("Git: comparing reviewed head · {} files", files.len() + 1);
-            let file = self.file(&comparison, &path, None, 3, cancel, progress)?;
+            let syntax_budget = crate::syntax::ContextBudget::for_pr(file_count, accumulated_lines);
+            let want_ctx = (syntax_bytes < crate::syntax::context::MAX_PR_CONTEXT_BYTES)
+                .then_some(syntax_budget);
+            let (file, ctx) =
+                self.file_with_context(&comparison, &path, None, 3, want_ctx, cancel, progress)?;
+            accumulated_lines = accumulated_lines.saturating_add(file.lines.len());
             ensure!(
                 charge(&file.lines, &mut remaining),
                 "since-review comparison exceeds 200,000-row / 64 MiB aggregate limit"
             );
+            if let Some(ctx) = ctx {
+                let size = ctx.approx_bytes();
+                if syntax_bytes + size <= crate::syntax::context::MAX_PR_CONTEXT_BYTES {
+                    syntax_bytes += size;
+                    syntax_contexts.insert(file.path.clone(), ctx);
+                }
+            }
             files.push(file);
         }
         Ok(LocalDocument {
@@ -1146,6 +1234,7 @@ impl GitStore {
             ),
             files,
             line: None,
+            syntax_contexts,
         })
     }
 }

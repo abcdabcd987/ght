@@ -448,6 +448,7 @@ fn local_source_snapshot_never_borrows_main_pr_text() {
         title: "Synthetic local snapshot".into(),
         files,
         line: Some((Side::Right, 2)),
+        syntax_contexts: Default::default(),
     };
     app.local.show_document(
         document,

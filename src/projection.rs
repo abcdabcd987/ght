@@ -19,13 +19,12 @@ pub struct ViewSpec {
 pub struct PreparedView {
     pub generation: u64,
     pub rows: Vec<DocRow>,
-    pub syntax: Syntax,
     pub source_width: usize,
     pub band_width: usize,
 }
 impl PreparedView {
     pub fn build(pr: &PullRequest, spec: ViewSpec) -> Self {
-        let mut syntax = Syntax::default();
+        let mut syntax = Syntax::passive();
         let rows = document::build_folded(
             pr,
             spec.selected,
@@ -39,7 +38,6 @@ impl PreparedView {
         Self {
             generation: spec.generation,
             rows,
-            syntax,
             source_width,
             band_width,
         }

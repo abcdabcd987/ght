@@ -80,6 +80,7 @@ fn git_enrichment_keeps_failed_editor_save_source_view_and_api_busy_state() {
                 projection: Some(Box::new(prepared)),
                 files: vec![recovered],
                 notes: Vec::new(),
+                syntax_contexts: Default::default(),
             },
         )),
     });
@@ -136,6 +137,7 @@ fn local_results_are_bound_to_query_snapshot_and_api_revision() {
                 projection: None,
                 files: Vec::new(),
                 notes: Vec::new(),
+                syntax_contexts: Default::default(),
             },
         )),
     });
@@ -166,6 +168,7 @@ fn local_document_never_publishes_and_search_back_restores_original_view() {
             title: "local read".into(),
             files: app.pr.as_ref().unwrap().files.clone(),
             line: Some((Side::Right, 1)),
+            syntax_contexts: Default::default(),
         })),
     });
     for c in ['c', 's', 'A', 'y', 'B'] {
@@ -231,6 +234,7 @@ fn old_background_projection_cannot_restore_old_prose_or_layout() {
                 projection: Some(Box::new(projected)),
                 files: vec![recovered],
                 notes: Vec::new(),
+                syntax_contexts: Default::default(),
             },
         )),
     });
@@ -271,6 +275,7 @@ fn recovery_preserves_selected_file_landmark_not_only_top_and_source() {
                 files: vec![recovered],
                 notes: Vec::new(),
                 projection: Some(Box::new(prepared)),
+                syntax_contexts: Default::default(),
             },
         )),
     });
@@ -311,6 +316,7 @@ fn recovery_keeps_intentionally_empty_split_half_without_comment_authority() {
                 files: vec![recovered],
                 notes: Vec::new(),
                 projection: Some(Box::new(prepared)),
+                syntax_contexts: Default::default(),
             },
         )),
     });

@@ -732,6 +732,7 @@ fn split_comment_reflow_above_prose_cap_rejects_stale_prepared_width_and_preserv
                 files: vec![recovered],
                 notes: vec![],
                 projection: Some(Box::new(prepared)),
+                syntax_contexts: Default::default(),
             },
         )),
     });

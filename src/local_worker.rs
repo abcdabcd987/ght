@@ -64,17 +64,24 @@ impl ContextCache {
         self.entries.push_back(entry);
         Some(document)
     }
+    fn doc_bytes(document: &LocalDocument) -> usize {
+        document
+            .files
+            .iter()
+            .flat_map(|f| &f.lines)
+            .map(|l| l.text.len())
+            .sum::<usize>()
+            + document
+                .syntax_contexts
+                .values()
+                .map(crate::syntax::FileContext::approx_bytes)
+                .sum::<usize>()
+    }
     fn insert(&mut self, key: ContextKey, document: &LocalDocument) {
         // Two recent source results, not cursor, palette, projection or authority.
         // Both aggregate decoded bytes and row count bound retained memory.
         if document.files.iter().map(|f| f.lines.len()).sum::<usize>() > 50_000
-            || document
-                .files
-                .iter()
-                .flat_map(|f| &f.lines)
-                .map(|l| l.text.len())
-                .sum::<usize>()
-                > 16 * 1024 * 1024
+            || Self::doc_bytes(document) > 16 * 1024 * 1024
         {
             return;
         }
@@ -93,9 +100,7 @@ impl ContextCache {
             || self
                 .entries
                 .iter()
-                .flat_map(|(_, d)| &d.files)
-                .flat_map(|f| &f.lines)
-                .map(|l| l.text.len())
+                .map(|(_, d)| Self::doc_bytes(d))
                 .sum::<usize>()
                 > 16 * 1024 * 1024
         {

@@ -515,6 +515,7 @@ fn ci_late_git_recovery_rebuilds_against_current_ci_instead_of_erasing_it() {
                 files: vec![recovered],
                 notes: vec![],
                 projection: Some(Box::new(prepared)),
+                syntax_contexts: Default::default(),
             },
         )),
     });

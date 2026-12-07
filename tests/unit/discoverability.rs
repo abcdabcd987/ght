@@ -584,6 +584,7 @@ fn alternate_local_file_headers_never_inherit_main_review_progress() {
             title: "Alternate read-only comparison".into(),
             files: vec![file],
             line: None,
+            syntax_contexts: Default::default(),
         },
         &original,
         &app.prefs,

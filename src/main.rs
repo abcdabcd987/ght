@@ -526,7 +526,7 @@ fn main() -> Result<()> {
             if app.quit {
                 break;
             }
-            if event::poll(app.local.poll_interval())? {
+            if event::poll(app.local.poll_interval().min(app.syntax_poll_interval()))? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => pending = app.key(key),
                     Event::Paste(text) => app.paste(&text),

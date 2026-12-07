@@ -123,6 +123,7 @@ pub struct App {
     pub full_row_width: usize,
     pub paint_colors: theme::PaintColors,
     syntax: crate::syntax::Syntax,
+    syntax_priority_key: Option<(u64, usize, usize, usize)>,
     pub selected_draft: usize,
     pub draft_preview_scroll: usize,
     pub draft: Option<ReviewDraft>,
@@ -220,6 +221,7 @@ impl App {
             full_row_width: 0,
             paint_colors: Default::default(),
             syntax: Default::default(),
+            syntax_priority_key: None,
             selected_draft: 0,
             draft_preview_scroll: 0,
             draft: None,
@@ -794,6 +796,8 @@ impl App {
             .unwrap_or_default();
         let (source, band) = crate::projection::widths(&rows, self.prefs.layout);
         self.install_rows(rows, source, band);
+        self.syntax_priority_key = None;
+        self.prioritize_visible_syntax();
     }
     pub fn view_spec(&self) -> crate::projection::ViewSpec {
         crate::projection::ViewSpec {
@@ -920,8 +924,60 @@ impl App {
             .get(self.cursor)?
             .selected_anchor(self.prefs.layout, self.side)
     }
+    fn visible_file_paths(&self) -> Vec<String> {
+        let Some(pr) = &self.pr else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut push_index = |index: usize| {
+            if let Some(file) = pr.files.get(index)
+                && !out.contains(&file.path)
+            {
+                out.push(file.path.clone());
+            }
+        };
+        if let Some(index) = self.rows.get(self.cursor).and_then(|r| r.file) {
+            push_index(index);
+        }
+        push_index(self.file);
+        let start = self.content_view.top.min(self.rows.len());
+        let height = self.content_view.height.max(40);
+        let end = start.saturating_add(height).min(self.rows.len());
+        for row in &self.rows[start..end] {
+            if let Some(index) = row.file {
+                push_index(index);
+            }
+        }
+        out
+    }
+    fn prioritize_visible_syntax(&mut self) {
+        if !self.syntax.has_pending() {
+            self.syntax_priority_key = None;
+            return;
+        }
+        let key = (
+            self.projection_generation,
+            self.file,
+            self.cursor,
+            self.content_view.top,
+        );
+        if self.syntax_priority_key == Some(key) {
+            return;
+        }
+        self.syntax_priority_key = Some(key);
+        let paths = self.visible_file_paths();
+        self.syntax.prioritize(&paths);
+    }
+    pub fn syntax_poll_interval(&self) -> std::time::Duration {
+        if self.syntax.has_pending() || self.local.has_pending_syntax() {
+            std::time::Duration::from_millis(16)
+        } else {
+            std::time::Duration::from_millis(50)
+        }
+    }
     pub fn poll_syntax(&mut self) -> bool {
         let local_changed = self.local.poll_syntax();
+        self.prioritize_visible_syntax();
         let changed = self.syntax.poll();
         if changed && let Some(pr) = &self.pr {
             document::recolor(&mut self.rows, pr, &self.syntax);
@@ -992,17 +1048,43 @@ impl App {
                         .take()
                         .filter(|p| p.generation == self.projection_generation)
                     {
-                        self.syntax = projected.syntax;
                         self.install_rows(
                             projected.rows,
                             projected.source_width,
                             projected.band_width,
                         );
+                        let theme = self.theme().clone();
+                        let priority = self.visible_file_paths();
+                        if let Some(pr) = &self.pr {
+                            self.syntax.install_contexts_for_pr(
+                                recovery.syntax_contexts,
+                                pr,
+                                &theme,
+                                &priority,
+                                self.prefs.all_files,
+                            );
+                            document::recolor(&mut self.rows, pr, &self.syntax);
+                        }
+                        self.syntax_priority_key = None;
+                        self.prioritize_visible_syntax();
                     } else {
-                        self.syntax.clear();
+                        self.syntax.set_contexts(recovery.syntax_contexts);
+                        self.syntax.clear_colors();
                         self.rebuild_rows();
                     }
                     self.rebuild_sidebar();
+                } else if !recovery.syntax_contexts.is_empty() {
+                    let theme = self.theme().clone();
+                    let priority = self.visible_file_paths();
+                    if let Some(pr) = &self.pr {
+                        self.syntax.provide_contexts(
+                            recovery.syntax_contexts,
+                            pr,
+                            &theme,
+                            &priority,
+                        );
+                        self.syntax_priority_key = None;
+                    }
                 }
             }
             Ok(Reply::Document(mut document)) => {
@@ -2367,6 +2449,8 @@ impl App {
             KeyCode::Esc if self.page == Page::Review => {
                 ensure!(!self.unsaved, "save/export before leaving");
                 self.review_dialog = None;
+                self.syntax.clear();
+                self.syntax_priority_key = None;
                 self.page = Page::List;
                 return Ok(Some(Effect::List));
             }

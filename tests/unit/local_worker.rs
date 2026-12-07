@@ -23,6 +23,7 @@ fn document() -> LocalDocument {
         title: "local read-only".into(),
         files: vec![file],
         line: Some((Side::Right, 18)),
+        syntax_contexts: Default::default(),
     }
 }
 

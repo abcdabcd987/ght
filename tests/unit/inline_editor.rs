@@ -372,6 +372,7 @@ fn late_recovery_inserts_source_before_the_active_composer_without_retargeting_i
                 files: vec![recovered],
                 notes: Vec::new(),
                 projection: Some(Box::new(prepared)),
+                syntax_contexts: Default::default(),
             },
         )),
     });

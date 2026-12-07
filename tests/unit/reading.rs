@@ -32,6 +32,7 @@ fn context_close_and_reopen_reject_prior_projection_colors() {
             title: "local".into(),
             files: vec![file],
             line: None,
+            syntax_contexts: Default::default(),
         }
     };
     state.show_document(document(false), &original, &Default::default(), &themes[0]);

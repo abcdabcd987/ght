@@ -560,6 +560,7 @@ fn historical_excerpt_ownership_survives_real_prepared_recovery_and_refresh() {
                 files: vec![recovered],
                 notes: vec![],
                 projection: Some(Box::new(prepared)),
+                syntax_contexts: Default::default(),
             },
         )),
     });
