@@ -34,12 +34,16 @@ impl Worker {
             active: None,
         }
     }
-    pub fn drive(&mut self, app: &mut App) {
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+    pub fn drive(&mut self, app: &mut App) -> bool {
+        let mut changed = false;
         if app.navigation.pending.is_some() {
             if let Some(active) = &self.active {
                 active.cancel.store(true, Ordering::Relaxed);
             }
-            return;
+            return false;
         }
         let owner = app
             .pr
@@ -69,6 +73,7 @@ impl Worker {
                 offset: if retained { previous.offset } else { 0 },
                 ..Default::default()
             };
+            changed = true;
         }
         if let Some(active) = &self.active
             && (owner.as_ref() != Some(&active.owner) || app.stack.serial != active.serial)
@@ -80,17 +85,19 @@ impl Worker {
         }
         while let Ok((owner, serial, reply)) = self.rx.try_recv() {
             app.stack.receive(&owner, serial, reply);
+            changed = true;
         }
-        let Some(owner) = owner else { return };
+        let Some(owner) = owner else { return changed };
         if self.active.is_some() || app.stack.loaded || app.stack.loading {
-            return;
+            return changed;
         }
         app.stack.loading = true;
+        changed = true;
         let serial = app.stack.serial;
         if app.demo {
             app.stack
                 .receive(&owner, serial, Ok(crate::stack::demo(owner.pr)));
-            return;
+            return true;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
@@ -111,6 +118,7 @@ impl Worker {
             cancel,
             handle,
         });
+        changed
     }
 }
 impl Drop for Worker {

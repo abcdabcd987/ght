@@ -12,6 +12,7 @@ use std::{
 struct Active {
     request: Request,
     progress: crate::transfer::Shared,
+    last_progress: Option<crate::transfer::Progress>,
     cancel: Arc<AtomicBool>,
     handle: thread::JoinHandle<crate::github::ci_logs::Store>,
 }
@@ -131,29 +132,51 @@ impl Worker {
             handle,
             request: active_request,
             progress,
+            last_progress: None,
         });
     }
-    pub fn drive(&mut self, app: &mut App) {
+    pub fn is_active(&self) -> bool {
+        self.active.is_some() || self.queued.is_some()
+    }
+    pub fn drive(&mut self, app: &mut App) -> bool {
+        let before_revision = app.ci.revision;
+        let before_error = app.ci.error.is_some();
+        let before_context = app.ci.context.is_some();
+        let before_pending = app.ci.pending.as_ref().map(|r| r.serial);
+        let mut changed = false;
         self.reap();
         while let Ok((request, result)) = self.rx.try_recv() {
             app.ci_receive(request, result);
+            changed = true;
         }
-        if let Some(active) = &self.active
+        if let Some(active) = &mut self.active
             && matches!(active.request.read, Read::Output(_))
         {
-            app.ci_receive(
-                active.request.clone(),
-                Ok(Reply::OutputProgress(*active.progress.lock().unwrap())),
-            );
+            let progress = *active.progress.lock().unwrap();
+            if active.last_progress != Some(progress) {
+                active.last_progress = Some(progress);
+                app.ci_receive(active.request.clone(), Ok(Reply::OutputProgress(progress)));
+                changed = true;
+            }
         }
         if app.ci_context().is_none() {
             self.stop();
             self.store = Default::default();
             self.discard_store = self.active.is_some();
-            app.ci = Default::default();
-            return;
+            if before_context
+                || app.ci.revision != 0
+                || before_error
+                || before_pending.is_some()
+                || app.ci.view.is_some()
+                || app.ci.detail.is_some()
+            {
+                app.ci = Default::default();
+                changed = true;
+            }
+            return changed;
         }
         if let Some(request) = app.ci_next() {
+            changed = true;
             if app.demo {
                 self.stop();
                 let reply = crate::demo::ci_reply(&request);
@@ -172,6 +195,11 @@ impl Worker {
             self.queued = None;
         }
         self.launch();
+        changed
+            || app.ci.revision != before_revision
+            || app.ci.error.is_some() != before_error
+            || app.ci.context.is_some() != before_context
+            || app.ci.pending.as_ref().map(|r| r.serial) != before_pending
     }
 }
 impl Drop for Worker {

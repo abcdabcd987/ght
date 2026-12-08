@@ -465,6 +465,60 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
         geometry.sidebar = side_block.inner(columns[0]);
         frame.render_widget(side_block, columns[0]);
         geometry.sidebar_start = draw_sidebar(frame, app, geometry.sidebar, &theme);
+        geometry.content =
+            pane(Line::default(), app.focus == Focus::Content, &theme, false).inner(columns[1]);
+        app.set_content_width(geometry.content.width as usize);
+        let code_width = if app.prefs.layout == DiffLayout::Split {
+            geometry.content.width.saturating_sub(1) / 2
+        } else {
+            geometry.content.width
+        };
+        app.horizontal_limit = app
+            .row_width
+            .saturating_sub(code_width.saturating_sub(2) as usize)
+            .max(
+                app.full_row_width
+                    .saturating_sub(geometry.content.width.saturating_sub(2) as usize),
+            );
+        app.horizontal = app.horizontal.min(app.horizontal_limit);
+        let (reply_position, inline_row, editor_height) = if drafts {
+            (None, None, 0)
+        } else {
+            let height = geometry.content.height as usize;
+            let reply_position = app.reply_position();
+            let inline_row = app
+                .editor
+                .as_ref()
+                .and_then(|e| e.row)
+                .or(reply_position.map(|p| p.0));
+            let editor_height = if inline_row.is_some() {
+                app.editor
+                    .as_ref()
+                    .map(|e| e.text.lines().len().clamp(2, 8) + 2)
+                    .or_else(|| {
+                        app.conversation
+                            .editor
+                            .as_ref()
+                            .map(|e| e.text.lines().len().clamp(2, 8) + 3)
+                    })
+                    .unwrap_or(0)
+                    .min(height.saturating_sub(1))
+            } else {
+                0
+            };
+            let first_frame = app.content_view.height == 0;
+            app.content_view
+                .resize(height.saturating_sub(editor_height), app.rows.len());
+            if first_frame {
+                app.content_view.reveal(app.cursor, app.rows.len());
+            }
+            // Opening/growing an editor reveals only the space it needs. Source
+            // rows and scroll coordinates never include the inserted composer.
+            if let Some(row) = inline_row {
+                app.content_view.reveal(row, app.rows.len());
+            }
+            (reply_position, inline_row, editor_height)
+        };
         let mut content_title = if !canonical_keys_available(app) {
             Line::raw(" PR page ")
         } else if drafts {
@@ -498,21 +552,6 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
             title_hits.spans.insert(0, Span::raw("▌"));
         }
         let content_block = pane(content_title, app.focus == Focus::Content, &theme, false);
-        geometry.content = content_block.inner(columns[1]);
-        app.set_content_width(geometry.content.width as usize);
-        let code_width = if app.prefs.layout == DiffLayout::Split {
-            geometry.content.width.saturating_sub(1) / 2
-        } else {
-            geometry.content.width
-        };
-        app.horizontal_limit = app
-            .row_width
-            .saturating_sub(code_width.saturating_sub(2) as usize)
-            .max(
-                app.full_row_width
-                    .saturating_sub(geometry.content.width.saturating_sub(2) as usize),
-            );
-        app.horizontal = app.horizontal.min(app.horizontal_limit);
         frame.render_widget(content_block, columns[1]);
         pointer::shortcuts(
             frame,
@@ -548,39 +587,6 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
                 ),
             );
         } else {
-            let height = geometry.content.height as usize;
-            let reply_position = app.reply_position();
-            let inline_row = app
-                .editor
-                .as_ref()
-                .and_then(|e| e.row)
-                .or(reply_position.map(|p| p.0));
-            let editor_height = if inline_row.is_some() {
-                app.editor
-                    .as_ref()
-                    .map(|e| e.text.lines().len().clamp(2, 8) + 2)
-                    .or_else(|| {
-                        app.conversation
-                            .editor
-                            .as_ref()
-                            .map(|e| e.text.lines().len().clamp(2, 8) + 3)
-                    })
-                    .unwrap_or(0)
-                    .min(height.saturating_sub(1))
-            } else {
-                0
-            };
-            let first_frame = app.content_view.height == 0;
-            app.content_view
-                .resize(height.saturating_sub(editor_height), app.rows.len());
-            if first_frame {
-                app.content_view.reveal(app.cursor, app.rows.len());
-            }
-            // Opening/growing an editor reveals only the space it needs. Source
-            // rows and scroll coordinates never include the inserted composer.
-            if let Some(row) = inline_row {
-                app.content_view.reveal(row, app.rows.len());
-            }
             let start = app.content_view.top;
             geometry.content_start = start;
             let active_activity = app.active_activity_rows();

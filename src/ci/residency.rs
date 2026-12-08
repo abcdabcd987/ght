@@ -167,6 +167,9 @@ fn views_mut(state: &mut State) -> impl Iterator<Item = &mut View> {
         .chain(state.readings.values_mut())
 }
 impl State {
+    pub fn residency_active(&self) -> bool {
+        self.residency.active.is_some()
+    }
     pub fn maintain_reading_cache(&mut self) {
         let mut cache = std::mem::take(&mut self.residency);
         cache.drive(self);

@@ -18,6 +18,23 @@ mod navigation;
 mod theme_picker;
 pub use theme_picker::{ThemePicker, ThemeSection};
 
+pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+pub const ACTIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerActivity {
+    pub api_job: bool,
+    pub local_worker: bool,
+    pub ci_worker: bool,
+    pub stack_worker: bool,
+    pub web_worker: bool,
+}
+impl WorkerActivity {
+    pub fn any(self) -> bool {
+        self.api_job || self.local_worker || self.ci_worker || self.stack_worker || self.web_worker
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     List,
@@ -974,6 +991,25 @@ impl App {
         } else {
             std::time::Duration::from_millis(50)
         }
+    }
+    /// Event poll timeout that stays responsive during active background work
+    /// and sleeps when the UI and workers are completely idle.
+    pub fn poll_timeout(&self, workers: WorkerActivity) -> std::time::Duration {
+        let mut timeout = IDLE_POLL_INTERVAL;
+        if let Some(ci_delay) = self.ci_next_poll_delay() {
+            timeout = timeout.min(ci_delay);
+        }
+        if workers.any() || self.ci.residency_active() {
+            timeout = timeout.min(ACTIVE_POLL_INTERVAL);
+        }
+        if matches!(self.local.pane, Some(crate::reading::Pane::Waiting(_))) || workers.local_worker
+        {
+            timeout = timeout.min(self.local.poll_interval());
+        }
+        if self.syntax.has_pending() || self.local.has_pending_syntax() {
+            timeout = timeout.min(self.syntax_poll_interval());
+        }
+        timeout
     }
     pub fn poll_syntax(&mut self) -> bool {
         let local_changed = self.local.poll_syntax();

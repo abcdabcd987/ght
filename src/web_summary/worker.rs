@@ -46,8 +46,16 @@ impl Worker {
             rx,
         }
     }
-    pub fn drive(&mut self, app: &mut App) {
-        app.web_summary.environment_available = self.environment.available();
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+    pub fn drive(&mut self, app: &mut App) -> bool {
+        let mut changed = false;
+        let environment_available = self.environment.available();
+        if app.web_summary.environment_available != environment_available {
+            app.web_summary.environment_available = environment_available;
+            changed = true;
+        }
         let ready = app.web_summary_target().is_some();
         let target = app.web_summary_display_target();
         if app.web_summary.plan(
@@ -56,6 +64,7 @@ impl Worker {
             app.input_suspended || !ready,
         ) {
             app.ci.revision += 1;
+            changed = true;
             if app
                 .web_summary
                 .pending
@@ -88,18 +97,19 @@ impl Worker {
             if app.web_summary.receive(request, reply) {
                 app.status = status;
                 app.ci.revision += 1;
+                changed = true;
             }
         }
         if self.active.is_some() || !ready {
-            return;
+            return changed;
         }
         let Some(request) = app.web_summary.next.take() else {
-            return;
+            return changed;
         };
         if Some(&request.target) != target.as_ref()
             || app.web_summary.pending.as_ref() != Some(&request)
         {
-            return;
+            return changed;
         }
         if !app
             .web_summary
@@ -113,7 +123,7 @@ impl Worker {
             );
             app.status = "Web-summary session permission is not valid.".into();
             app.ci.revision += 1;
-            return;
+            return true;
         }
         if self.host != "github.com" || app.demo {
             let message = if app.demo {
@@ -124,7 +134,7 @@ impl Worker {
             app.web_summary.receive(request, Err(message.into()));
             app.status = message.into();
             app.ci.revision += 1;
-            return;
+            return true;
         }
         let environment = if request.source == super::Source::Environment {
             Some(self.environment.credential())
@@ -171,6 +181,7 @@ impl Worker {
             cancel,
             handle,
         });
+        true
     }
 }
 impl Drop for Worker {

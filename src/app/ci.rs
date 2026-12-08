@@ -531,6 +531,115 @@ impl App {
             (read, _) => self.ci.error = Some((read, "CI returned a mismatched response".into())),
         }
     }
+    pub fn ci_next_poll_delay(&self) -> Option<Duration> {
+        let context = self.ci_context()?;
+        if self.ci.context.as_ref() != Some(&context) {
+            return Some(Duration::ZERO);
+        }
+        if self
+            .ci
+            .pending
+            .as_ref()
+            .is_some_and(|r| r.read == Read::Summary)
+            && self.ci.next.is_none_or(|r| r == Read::Summary)
+        {
+            return None;
+        }
+        if self
+            .ci
+            .next
+            .is_some_and(|r| !matches!(r, Read::Output(p) if !self.ci.can_request_output(p.output)))
+        {
+            return Some(Duration::ZERO);
+        }
+        if self.ci.pending.is_some() {
+            return None;
+        }
+        if self.ci.has_pending_output_read() {
+            return Some(Duration::ZERO);
+        }
+        if let Some(key) = self.ci_report_key()
+            && self.ci.reports.get(&key).is_none_or(|s| s.stale)
+        {
+            return Some(Duration::ZERO);
+        }
+        if self.ci.view.is_none()
+            && self.ci.detail.is_none()
+            && let Some(run) = self
+                .ci
+                .parked
+                .as_ref()
+                .and_then(|v| v.run)
+                .or_else(|| self.ci_summary()?.runs.first().map(|r| r.key))
+            && !self
+                .ci
+                .error
+                .as_ref()
+                .is_some_and(|(read, _)| *read == Read::Detail(run))
+        {
+            return Some(Duration::ZERO);
+        }
+        if let Some(view) = &self.ci.view
+            && let Some(job) = self
+                .ci
+                .detail
+                .as_ref()
+                .and_then(|d| d.jobs.iter().find(|j| Some(j.key) == view.job))
+                .filter(|j| j.status.may_have_log())
+        {
+            for (position, step) in job.steps.iter().enumerate() {
+                if !step.status.may_have_log() {
+                    continue;
+                }
+                let output = crate::ci::OutputId::Step {
+                    number: step.number,
+                    position,
+                };
+                if view.groups.get(&output.group()).copied().unwrap_or(false)
+                    && !view.output_pages.contains_key(&output)
+                    && !view.output_cold.contains_key(&output)
+                    && !view.output_errors.contains_key(&output)
+                    && self.ci.can_request_output(output)
+                {
+                    return Some(Duration::ZERO);
+                }
+            }
+        }
+        let summary = self.ci_summary();
+        let partial = summary.is_some_and(|s| !s.warnings.is_empty());
+        let delay = if self.ci.error.is_some() || partial {
+            30
+        } else {
+            5
+        };
+        let mut next: Option<Duration> = None;
+        let mut consider = |candidate: Duration| {
+            next = Some(next.map_or(candidate, |current| current.min(candidate)));
+        };
+        if let Some(view) = &self.ci.view
+            && view.run.is_some()
+            && self
+                .ci
+                .detail
+                .as_ref()
+                .is_none_or(|d| d.run.status.active() || d.jobs.iter().any(|j| j.status.active()))
+        {
+            consider(Duration::from_secs(delay).saturating_sub(self.ci.detail_at.elapsed()));
+        }
+        if summary.is_none_or(|s| !s.loaded) && self.ci.error.is_none() {
+            consider(Duration::ZERO);
+        } else if self.ci.view.is_some()
+            || partial
+            || summary.is_none_or(|s| !s.loaded)
+            || summary
+                .is_some_and(|s| s.active_runs() > 0 || s.checks.iter().any(|c| c.status.active()))
+        {
+            consider(
+                Duration::from_secs(15.max(delay)).saturating_sub(self.ci.summary_at.elapsed()),
+            );
+        }
+        next
+    }
     pub fn ci_next(&mut self) -> Option<Request> {
         self.ci.maintain_reading_cache();
         let context = self.ci_context()?;

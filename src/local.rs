@@ -71,8 +71,11 @@ impl Snapshot {
     }
     pub fn matches(&self, pr: &PullRequest) -> bool {
         self.number == pr.summary.number
-            && self.base.as_str() == pr.base_sha
-            && self.head.as_str() == pr.summary.head_sha
+            && self.base.as_str().eq_ignore_ascii_case(&pr.base_sha)
+            && self
+                .head
+                .as_str()
+                .eq_ignore_ascii_case(&pr.summary.head_sha)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

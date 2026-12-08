@@ -158,20 +158,21 @@ impl OutputBuffer {
             false
         }
     }
-    pub fn promote(&mut self, earlier: bool, visible: &BTreeSet<GroupId>, following: bool) -> bool {
+    fn promote_plan(
+        &self,
+        earlier: bool,
+        visible: &BTreeSet<GroupId>,
+        following: bool,
+    ) -> Option<usize> {
         let wanted = if earlier {
             self.previous()
         } else {
             self.next()
         };
-        if !self
+        let page = self
             .prefetched
             .as_ref()
-            .is_some_and(|p| Some(p.start) == wanted)
-        {
-            return false;
-        }
-        let page = self.prefetched.as_ref().unwrap();
+            .filter(|p| Some(p.start) == wanted)?;
         let bytes = |p: &OutputPage| p.next.unwrap_or(p.total).saturating_sub(p.start);
         let mut total = self.pages.iter().map(bytes).sum::<u64>() + bytes(page);
         let mut lines =
@@ -206,9 +207,29 @@ impl OutputBuffer {
             lines = lines.saturating_sub(p.log.lines.len());
             remove += 1;
         }
-        if total > 768 * 1024 || lines > 24000 {
+        (total <= 768 * 1024 && lines <= 24000).then_some(remove)
+    }
+    pub fn can_promote_or_stop(
+        &self,
+        earlier: bool,
+        visible: &BTreeSet<GroupId>,
+        following: bool,
+    ) -> bool {
+        let Some(_remove) = self.promote_plan(earlier, visible, following) else {
             return false;
+        };
+        if earlier {
+            let page = self.prefetched.as_ref().unwrap();
+            self.prefixes.contains_key(&page.start) || self.stopped.is_none()
+        } else {
+            self.stopped.is_none()
         }
+    }
+    pub fn promote(&mut self, earlier: bool, visible: &BTreeSet<GroupId>, following: bool) -> bool {
+        let Some(remove) = self.promote_plan(earlier, visible, following) else {
+            return false;
+        };
+        let page = self.prefetched.as_ref().unwrap();
         if !earlier && remove > 0 && self.composed.0.structure_limited {
             self.stopped = Some(
                 "Grouping ambiguity or nesting limit; retained output is not the end of the log"

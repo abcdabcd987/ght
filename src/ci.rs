@@ -260,7 +260,7 @@ pub struct ReportSlot {
 pub const LOG_BYTES: usize = 4 * 1024 * 1024;
 pub const LOG_LINES: usize = 30_000;
 pub const LOG_LINE_CHARS: usize = 8_192;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum GroupId {
     Output,
     Line(usize),
@@ -268,7 +268,7 @@ pub enum GroupId {
     StepLine(u64, usize),
     Boundary(OutputId, bool),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum OutputId {
     Job,
     Step { number: u64, position: usize },
@@ -1303,20 +1303,87 @@ impl State {
         view.follow = false;
         self.revision += 1;
     }
+    /// Read-only check matching `output_read()` to determine whether an immediate
+    /// promotion or log-segment read is ready without mutating residency state.
+    pub fn has_pending_output_read(&self) -> bool {
+        let Some(view) = self.view.as_ref() else {
+            return false;
+        };
+        if view.job.is_none() {
+            return false;
+        }
+        let top = view.scroll.top;
+        let bottom = top.saturating_add(view.scroll.height);
+        let margin = view.scroll.height.max(1).saturating_mul(2);
+        for (&output, buffer) in &view.output_pages {
+            if !view.groups.get(&output.group()).copied().unwrap_or(false) {
+                continue;
+            }
+            let (first, last) = view
+                .output_ranges
+                .get(&output)
+                .copied()
+                .unwrap_or((usize::MAX, 0));
+            let near_head =
+                view.read_direction < 0 && top <= first.saturating_add(margin) && bottom >= first;
+            let near_tail = (view.read_direction > 0
+                || (view.follow && view.follow_output == Some(output)))
+                && bottom.saturating_add(margin) >= last
+                && top <= last;
+            let following = view.follow && view.follow_output == Some(output);
+            if (near_head && buffer.can_promote_or_stop(true, &view.visible_lines, following))
+                || (near_tail && buffer.can_promote_or_stop(false, &view.visible_lines, following))
+            {
+                return true;
+            }
+            if view.output_errors.contains_key(&output) || (buffer.stopped.is_some() && !near_head)
+            {
+                continue;
+            }
+            let start = if near_head && buffer.previous().is_some() {
+                buffer.previous()
+            } else if near_tail || buffer.prefetched.is_none() {
+                buffer.next()
+            } else {
+                None
+            };
+            if let Some(start) = start
+                && buffer
+                    .prefetched
+                    .as_ref()
+                    .is_none_or(|page| page.start != start)
+                && self.can_request_output(output)
+            {
+                return true;
+            }
+        }
+        false
+    }
     /// Fetch interest follows the independently scrolled viewport, not selection.
     pub fn output_read(&mut self) -> Option<Read> {
+        let mut order = {
+            let view = self.view.as_ref()?;
+            let top = view.scroll.top;
+            let bottom = top.saturating_add(view.scroll.height);
+            let mut order = view
+                .output_pages
+                .keys()
+                .copied()
+                .map(|o| (o, self.can_request_output(o)))
+                .collect::<Vec<_>>();
+            order.sort_by_key(|(o, _)| {
+                view.output_ranges
+                    .get(o)
+                    .is_none_or(|(a, b)| *a > bottom || *b < top)
+            });
+            order
+        };
         let view = self.view.as_mut()?;
         let job = view.job?;
         let top = view.scroll.top;
         let bottom = top.saturating_add(view.scroll.height);
         let margin = view.scroll.height.max(1).saturating_mul(2);
-        let mut order = view.output_pages.keys().copied().collect::<Vec<_>>();
-        order.sort_by_key(|o| {
-            view.output_ranges
-                .get(o)
-                .is_none_or(|(a, b)| *a > bottom || *b < top)
-        });
-        for output in order {
+        for (output, allowed) in order.drain(..) {
             if !view.groups.get(&output.group()).copied().unwrap_or(false) {
                 continue;
             }
@@ -1348,7 +1415,9 @@ impl State {
                 view.read_direction = 0;
                 return None;
             }
-            if view.output_errors.contains_key(&output) || (buffer.stopped.is_some() && !near_head)
+            if !allowed
+                || view.output_errors.contains_key(&output)
+                || (buffer.stopped.is_some() && !near_head)
             {
                 continue;
             }

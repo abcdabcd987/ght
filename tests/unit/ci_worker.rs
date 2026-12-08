@@ -59,6 +59,7 @@ fn changing_job_to_no_read_cancels_without_blocking_and_rejects_queued_completio
         worker.active = Some(Active {
             request: active_request,
             progress: Default::default(),
+            last_progress: None,
             cancel: cancel.clone(),
             handle,
         });
@@ -110,6 +111,7 @@ fn queued_read_cancelled_before_finished_worker_is_reaped_never_launches() {
             read: Read::Detail(run),
         },
         progress: Default::default(),
+        last_progress: None,
         cancel: cancel.clone(),
         handle: thread::spawn(move || {
             released.recv().unwrap();
@@ -130,4 +132,69 @@ fn queued_read_cancelled_before_finished_worker_is_reaped_never_launches() {
     worker.drive(&mut app); // Reaps A before examining the now-cancelled B.
     assert!(worker.queued.is_none() && worker.active.is_none());
     assert!(app.ci.pending.is_none());
+}
+
+#[test]
+fn output_progress_only_reports_change_when_progress_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo: Repo = "example/demo".parse().unwrap();
+    let mut app = App::new(
+        repo.clone(),
+        "demo".into(),
+        true,
+        DraftStore::new(dir.path().join("state")).unwrap(),
+    );
+    app.receive(0, Ok(Response::Loaded(demo::pull_request())));
+    let mut worker = Worker::new(repo, "github.com".into());
+    worker.drive(&mut app);
+    app.open_ci(None).unwrap();
+    worker.drive(&mut app);
+    let detail = app.ci.detail.clone().unwrap();
+    let job = detail.jobs[0].key;
+    let output = OutputId::Job;
+    let request = Request {
+        context: app.ci_context().unwrap(),
+        serial: 99,
+        read: Read::Output(OutputRequest {
+            job,
+            output,
+            start: 0,
+            expected: None,
+            end: None,
+            refresh: false,
+        }),
+    };
+    app.ci.pending = Some(request.clone());
+    let (release, released) = mpsc::sync_channel(0);
+    let progress = crate::transfer::Shared::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    worker.active = Some(Active {
+        request,
+        progress: progress.clone(),
+        last_progress: None,
+        cancel,
+        handle: thread::spawn(move || {
+            let _ = released.recv();
+            crate::github::ci_logs::Store::default()
+        }),
+    });
+    assert!(worker.is_active());
+    assert!(worker.drive(&mut app));
+    assert!(!worker.drive(&mut app));
+    progress.lock().unwrap().received = 4096;
+    assert!(worker.drive(&mut app));
+    assert!(!worker.drive(&mut app));
+    let _ = release.send(());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker
+        .active
+        .as_ref()
+        .is_some_and(|a| !a.handle.is_finished())
+    {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    app.ci.pending = None;
+    let _ = worker.drive(&mut app);
+    assert!(!worker.is_active());
 }

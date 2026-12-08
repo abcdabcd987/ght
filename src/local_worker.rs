@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -34,12 +34,25 @@ pub struct Event {
     pub revision: Option<u64>,
     pub result: Result<Reply, String>,
 }
+struct InFlightGuard(Arc<AtomicUsize>);
+impl InFlightGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 struct Work {
     snapshot: Snapshot,
     id: u64,
     action: Action,
     cancel: Arc<AtomicBool>,
     progress: Progress,
+    in_flight: InFlightGuard,
 }
 struct Queue {
     items: VecDeque<Work>,
@@ -110,9 +123,10 @@ impl ContextCache {
 }
 pub struct Worker {
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    rx: mpsc::Receiver<(Arc<AtomicBool>, Event)>,
+    rx: mpsc::Receiver<(Arc<AtomicBool>, Event, InFlightGuard)>,
     handle: Option<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
     pub snapshot: Option<Snapshot>,
     pub progress: Progress,
 }
@@ -298,6 +312,7 @@ impl Worker {
                             revision,
                             result,
                         },
+                        work.in_flight,
                     );
                     loop {
                         match tx.try_send(event) {
@@ -319,6 +334,7 @@ impl Worker {
             rx,
             handle: Some(handle),
             cancel: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
             snapshot: None,
             progress,
         })
@@ -331,6 +347,7 @@ impl Worker {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.progress = Arc::new(Mutex::new("Git: preparing exact snapshot".into()));
         self.queue.0.lock().unwrap().items.clear();
+        while self.rx.try_recv().is_ok() {}
         self.snapshot = Some(snapshot);
         self.request(0, Action::Prepare)
     }
@@ -357,12 +374,16 @@ impl Worker {
             action,
             cancel: self.cancel.clone(),
             progress: self.progress.clone(),
+            in_flight: InFlightGuard::new(&self.in_flight),
         });
         self.queue.1.notify_one();
         Ok(())
     }
+    pub fn is_active(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
     pub fn poll(&self) -> Option<Event> {
-        while let Ok((cancel, event)) = self.rx.try_recv() {
+        while let Ok((cancel, event, _in_flight)) = self.rx.try_recv() {
             if !cancel.load(Ordering::Relaxed) {
                 return Some(event);
             }
@@ -372,6 +393,7 @@ impl Worker {
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.queue.0.lock().unwrap().items.clear();
+        while self.rx.try_recv().is_ok() {}
         self.progress = Arc::new(Mutex::new("Git: paused · Ctrl+g resume".into()));
     }
     pub fn restart(&mut self) -> Result<()> {
@@ -394,25 +416,30 @@ impl Drop for Worker {
     }
 }
 
-pub fn drive(app: &mut crate::app::App, worker: &mut Worker) {
+pub fn drive(app: &mut crate::app::App, worker: &mut Worker) -> bool {
     use crate::{app::Page, local::Snapshot};
+    let mut changed = false;
     let result = (|| -> Result<()> {
         if app.page != Page::Review {
             if worker.snapshot.is_some() {
                 worker.stop();
                 worker.snapshot = None;
                 app.local.reset();
+                changed = true;
             }
+            while worker.rx.try_recv().is_ok() {}
             return Ok(());
         }
-        if let Some(pr) = &app.pr {
+        if let Some(pr) = &app.pr
+            && !worker.snapshot.as_ref().is_some_and(|s| s.matches(pr))
+        {
             let snapshot = Snapshot::from_pr(pr)?;
-            if worker.snapshot.as_ref() != Some(&snapshot) {
-                app.local.reset();
-                worker.set_snapshot(snapshot)?;
-            }
+            app.local.reset();
+            worker.set_snapshot(snapshot)?;
+            changed = true;
         }
         if let Some(resume) = app.local.control.take() {
+            changed = true;
             if resume {
                 app.local.ready = false;
                 app.local.failed = false;
@@ -423,6 +450,7 @@ pub fn drive(app: &mut crate::app::App, worker: &mut Worker) {
         }
         while let Some(event) = worker.poll() {
             app.receive_local(event);
+            changed = true;
         }
         if app.local.ready
             && app.local.needs_recovery
@@ -435,19 +463,32 @@ pub fn drive(app: &mut crate::app::App, worker: &mut Worker) {
                 Action::Recover(app.local.revision, Box::new(pr.clone()), app.view_spec()),
             )?;
             app.local.needs_recovery = false;
+            changed = true;
         }
         if let Some(action) = app.local.request.take() {
             worker.request(app.local.id, action)?;
+            changed = true;
         }
         Ok(())
     })();
-    app.local.status = worker.progress.lock().unwrap().clone();
+    {
+        let status = worker.progress.lock().unwrap();
+        if app.local.status != *status {
+            app.local.status.clone_from(&status);
+            changed = true;
+        }
+    }
     if let Err(e) = result {
+        if worker.cancel.load(Ordering::Relaxed) {
+            while worker.rx.try_recv().is_ok() {}
+        }
         app.local.failed = true;
         app.local.status = format!("Git: {e:#}");
         app.local.details.push(format!("{e:#}"));
         if app.local.pane.is_some() {
             app.local.pane = Some(crate::reading::Pane::Error(format!("{e:#}")));
         }
+        changed = true;
     }
+    changed
 }

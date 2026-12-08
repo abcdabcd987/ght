@@ -3,7 +3,7 @@ use clap::Parser;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyEventKind,
+        Event, KeyEventKind, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -402,9 +402,17 @@ fn main() -> Result<()> {
         None
     };
     let mut navigation_epoch = app.navigation.epoch;
+    let mut geometry = ui::Geometry::default();
+    let mut dirty = true;
     let outcome = (|| -> Result<()> {
         loop {
             if job.as_ref().is_some_and(|j| j.generation != app.generation) {
+                job.take().unwrap().stop();
+            }
+            if job
+                .as_ref()
+                .is_some_and(|j| j.handle.as_ref().is_some_and(|h| h.is_finished()))
+            {
                 job.take().unwrap().stop();
             }
             // Browser launch is independent of API jobs and publication.
@@ -413,13 +421,16 @@ fn main() -> Result<()> {
                     Ok(()) => "Browser open requested".into(),
                     Err(e) => format!("Could not open browser: {e}"),
                 };
+                dirty = true;
             }
             // Independent terminal output: never cancel API work or advance its generation.
             if let Some(text) = app.selection.clipboard.take() {
                 let result = ght::selection::write_clipboard(terminal.backend_mut(), &text);
                 app.selection.clipboard_result(result);
+                dirty = true;
             }
             if let Some(effect) = pending.take() {
+                dirty = true;
                 if let Some(previous) = job.take() {
                     previous.stop();
                 }
@@ -492,9 +503,11 @@ fn main() -> Result<()> {
                     ));
                 }
                 app.receive(generation, response);
+                dirty = true;
             }
             if navigation_epoch != app.navigation.epoch {
                 navigation_epoch = app.navigation.epoch;
+                dirty = true;
                 ci_worker = ght::ci_worker::Worker::new(app.repo.clone(), host.clone());
                 web_worker.rebind(app.repo.clone());
                 drop(local_worker.take());
@@ -512,26 +525,72 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            app.poll_syntax();
-            stack_worker.drive(&mut app);
-            ci_worker.drive(&mut app);
-            web_worker.drive(&mut app);
-            if let Some(worker) = &mut local_worker {
-                drive_local(&mut app, worker);
+            if app.poll_syntax() {
+                dirty = true;
             }
-            let mut geometry = ui::Geometry::default();
-            terminal.draw(|frame| {
-                geometry = ui::draw(frame, &mut app);
-            })?;
+            if stack_worker.drive(&mut app) {
+                dirty = true;
+            }
+            if ci_worker.drive(&mut app) {
+                dirty = true;
+            }
+            if web_worker.drive(&mut app) {
+                dirty = true;
+            }
+            if let Some(worker) = &mut local_worker
+                && drive_local(&mut app, worker)
+            {
+                dirty = true;
+            }
+            let mut recheck_workers = false;
+            if dirty {
+                let before = post_draw_token(&app);
+                let status_before = app.status.clone();
+                terminal.draw(|frame| {
+                    geometry = ui::draw(frame, &mut app);
+                })?;
+                dirty = app.status != status_before;
+                if post_draw_token(&app) != before {
+                    recheck_workers = true;
+                }
+            }
             if app.quit {
                 break;
             }
-            if event::poll(app.local.poll_interval().min(app.syntax_poll_interval()))? {
+            let timeout = if dirty || recheck_workers {
+                Duration::ZERO
+            } else {
+                app.poll_timeout(WorkerActivity {
+                    api_job: job.is_some(),
+                    local_worker: local_worker.as_ref().is_some_and(|w| w.is_active()),
+                    ci_worker: ci_worker.is_active(),
+                    stack_worker: stack_worker.is_active(),
+                    web_worker: web_worker.is_active(),
+                })
+            };
+            if event::poll(timeout)? {
                 match event::read()? {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => pending = app.key(key),
-                    Event::Paste(text) => app.paste(&text),
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        pending = app.key(key);
+                        dirty = true;
+                    }
+                    Event::Paste(text) => {
+                        app.paste(&text);
+                        dirty = true;
+                    }
                     Event::Mouse(mouse) => {
-                        pending = ght::selection::mouse(&mut app, geometry, mouse)
+                        let prev_pointer = app.pointer;
+                        let prev_frozen = app.selection.active();
+                        pending = ght::selection::mouse(&mut app, geometry, mouse);
+                        if mouse.kind != MouseEventKind::Moved
+                            || (!prev_frozen && app.pointer != prev_pointer)
+                            || pending.is_some()
+                        {
+                            dirty = true;
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
                     }
                     _ => {}
                 }
@@ -658,6 +717,50 @@ fn validated_host(value: Option<&str>) -> Result<String> {
         "GH_HOST must be a hostname, not a URL, path, or host:port"
     );
     Ok(host)
+}
+
+#[derive(PartialEq, Eq)]
+struct CiViewToken {
+    geometry_revision: u64,
+    scroll_top: usize,
+    scroll_height: usize,
+    visible_lines_hash: u64,
+    cache_demand: Option<ght::ci::OutputId>,
+    requested_reveal: Option<ght::ci::OutputId>,
+}
+
+#[derive(PartialEq, Eq)]
+struct PostDrawToken {
+    input_suspended: bool,
+    content_height: usize,
+    local_doc_height: Option<usize>,
+    ci_view: Option<CiViewToken>,
+}
+
+fn post_draw_token(app: &App) -> PostDrawToken {
+    use std::hash::{Hash, Hasher};
+    let local_doc_height = match &app.local.pane {
+        Some(ght::reading::Pane::Document(doc)) => Some(doc.view.height),
+        _ => None,
+    };
+    let ci_view = app.ci.view.as_ref().map(|v| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        v.visible_lines.hash(&mut hasher);
+        CiViewToken {
+            geometry_revision: v.geometry_revision,
+            scroll_top: v.scroll.top,
+            scroll_height: v.scroll.height,
+            visible_lines_hash: hasher.finish(),
+            cache_demand: v.cache_demand,
+            requested_reveal: v.requested_reveal,
+        }
+    });
+    PostDrawToken {
+        input_suspended: app.input_suspended,
+        content_height: app.content_view.height,
+        local_doc_height,
+        ci_view,
+    }
 }
 
 #[cfg(test)]
