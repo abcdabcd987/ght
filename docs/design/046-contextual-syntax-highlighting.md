@@ -35,10 +35,12 @@ stalling input, inflating memory, or flickering already-visible text.
     resulting `(ParseState, ScopeStack)` to the opposite side (cutting both
     memory and warmup CPU in half and preventing asymmetric warm/cold split
     diffs).
-  - Per-file warmup and total wall-clock/byte budgets enforce speed-first
-    degradation. Aborting warmup or skipping an overlong line resets cleanly to
-    root state rather than leaving a corrupt half-warmed scope stack or leaking
-    stale multiline state across hunk gaps.
+  - Per-file warmup time budgets plus deterministic byte caps (`512 KiB` per
+    file / `16 KiB` per line) enforce speed-first degradation without cutting
+    off visible diff lines to monochrome text on wall-clock timers. Aborting
+    warmup or skipping an overlong line resets cleanly to root state rather than
+    leaving a corrupt half-warmed scope stack or leaking stale multiline state
+    across hunk gaps.
   - Individual lines exceeding `MAX_HIGHLIGHT_LINE_BYTES` (16 KiB) fall back to
     plain text in isolation without disabling highlighting for subsequent lines.
 - `local` / `local_worker`: Reuses the exact `old_text` / `new_text` blobs
@@ -113,10 +115,22 @@ For each hunk on a side (`old` or `new`):
      4. For very long single functions with no enclosing header in budget, a
         clean blank-line or low-indent statement boundary inside the fallback
         window.
-3. **Tier 3 (Speed-first worker budgets)**:
-   - Release worker caps warmup at 25 ms and total file parse at 80 ms per file
-     (tightening to 10 ms warmup / 35 ms total when the queue has `>= 8`
-     backlogged files), plus the existing 512 KiB per-file highlight byte cap.
+3. **Tier 3 (Speed-first worker budgets and progressive publishing)**:
+   - One-time lazy grammar deserialization and root-context regex compilation
+     are primed once per syntax definition before warmup timing so the first
+     file of a language does not spend its warmup budget on initial grammar
+     setup.
+   - Release worker caps optional context warmup at 250 ms per file (80 ms when
+     the queue has `>= 8` backlogged files). Exhausting the warmup budget skips
+     remaining warmup only; visible diff lines are never cut off to monochrome
+     plain text by a wall-clock timer, keeping only the deterministic 512 KiB
+     per-file and 16 KiB per-line byte caps plus generation cancellation.
+   - Synchronized `Context` lines with identical `old`/`new` parse states parse
+     and highlight once and share `Arc<Line<'static>>` across both sides,
+     forking lazily on divergence and reconverging once states match again.
+   - Large files publish completed chunks progressively every 80 ms (checked
+     every 64 lines) so earlier hunks color on screen while later lines finish,
+     and finalize once the whole file completes.
 
 ## Measured release performance
 

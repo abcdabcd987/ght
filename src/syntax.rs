@@ -30,26 +30,17 @@ use syntect::{
 
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 16_384;
 const MAX_HIGHLIGHT_FILE_BYTES: usize = 512 * 1024;
+const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(80);
 
 #[cfg(debug_assertions)]
-const NORMAL_WARMUP_BUDGET: Duration = Duration::from_millis(500);
+const NORMAL_WARMUP_BUDGET: Duration = Duration::from_millis(1_000);
 #[cfg(not(debug_assertions))]
-const NORMAL_WARMUP_BUDGET: Duration = Duration::from_millis(25);
+const NORMAL_WARMUP_BUDGET: Duration = Duration::from_millis(250);
 
 #[cfg(debug_assertions)]
-const BACKLOG_WARMUP_BUDGET: Duration = Duration::from_millis(200);
+const BACKLOG_WARMUP_BUDGET: Duration = Duration::from_millis(400);
 #[cfg(not(debug_assertions))]
-const BACKLOG_WARMUP_BUDGET: Duration = Duration::from_millis(10);
-
-#[cfg(debug_assertions)]
-const NORMAL_FILE_BUDGET: Duration = Duration::from_millis(2_000);
-#[cfg(not(debug_assertions))]
-const NORMAL_FILE_BUDGET: Duration = Duration::from_millis(80);
-
-#[cfg(debug_assertions)]
-const BACKLOG_FILE_BUDGET: Duration = Duration::from_millis(800);
-#[cfg(not(debug_assertions))]
-const BACKLOG_FILE_BUDGET: Duration = Duration::from_millis(35);
+const BACKLOG_WARMUP_BUDGET: Duration = Duration::from_millis(80);
 
 #[derive(Default, Clone)]
 pub struct HighlightedLine {
@@ -90,6 +81,9 @@ struct ColoredFile {
     generation: u64,
     work_seq: u64,
     with_context: bool,
+    start_index: usize,
+    total_lines: usize,
+    complete: bool,
     path: String,
     lines: Vec<HighlightedLine>,
 }
@@ -97,21 +91,16 @@ struct ColoredFile {
 #[derive(Clone, Copy)]
 struct ParseBudgets {
     warmup: Duration,
-    total: Duration,
 }
 
 impl ParseBudgets {
     fn for_queue(backlogged: bool) -> Self {
-        if backlogged {
-            Self {
-                warmup: BACKLOG_WARMUP_BUDGET,
-                total: BACKLOG_FILE_BUDGET,
-            }
-        } else {
-            Self {
-                warmup: NORMAL_WARMUP_BUDGET,
-                total: NORMAL_FILE_BUDGET,
-            }
+        Self {
+            warmup: if backlogged {
+                BACKLOG_WARMUP_BUDGET
+            } else {
+                NORMAL_WARMUP_BUDGET
+            },
         }
     }
 }
@@ -143,6 +132,8 @@ impl Default for Syntax {
                             continue;
                         }
                         let parser = parser.get_or_insert_with(Parser::default);
+                        let total_lines = work.file.lines.len();
+                        let mut disconnected = false;
                         let lines = parser.highlight_file(
                             &work.file,
                             work.context.as_ref(),
@@ -150,13 +141,44 @@ impl Default for Syntax {
                             &current,
                             work.generation,
                             ParseBudgets::for_queue(backlogged),
+                            |start_index, chunk| {
+                                if disconnected
+                                    || current.load(Ordering::Relaxed) != work.generation
+                                {
+                                    return false;
+                                }
+                                if results
+                                    .send(ColoredFile {
+                                        generation: work.generation,
+                                        work_seq: work.work_seq,
+                                        with_context: work.with_context,
+                                        start_index,
+                                        total_lines,
+                                        complete: false,
+                                        path: work.file.path.clone(),
+                                        lines: chunk,
+                                    })
+                                    .is_err()
+                                {
+                                    disconnected = true;
+                                    return false;
+                                }
+                                true
+                            },
                         );
+                        if disconnected {
+                            return;
+                        }
                         if current.load(Ordering::Relaxed) == work.generation
+                            && lines.len() == total_lines
                             && results
                                 .send(ColoredFile {
                                     generation: work.generation,
                                     work_seq: work.work_seq,
                                     with_context: work.with_context,
+                                    start_index: 0,
+                                    total_lines,
+                                    complete: true,
                                     path: work.file.path,
                                     lines,
                                 })
@@ -457,13 +479,13 @@ impl Syntax {
         if result.generation != self.generation.load(Ordering::Relaxed) {
             return false;
         }
-        if self.pending.get(&result.path) == Some(&result.work_seq) {
+        if result.complete && self.pending.get(&result.path) == Some(&result.work_seq) {
             self.pending.remove(&result.path);
         }
         let Some(entry) = self.files.get_mut(&result.path) else {
             return false;
         };
-        if result.lines.len() != entry.lines.len() {
+        if result.total_lines != entry.lines.len() {
             return false;
         }
         if entry.with_context && !result.with_context {
@@ -472,10 +494,45 @@ impl Syntax {
         if result.work_seq < entry.applied_seq {
             return false;
         }
-        entry.lines = result.lines;
-        entry.with_context = result.with_context;
-        entry.applied_seq = result.work_seq;
-        true
+        if result.complete {
+            if result.start_index != 0 || result.lines.len() != entry.lines.len() {
+                return false;
+            }
+            entry.lines = result.lines;
+            entry.with_context = result.with_context;
+            entry.applied_seq = result.work_seq;
+            return true;
+        }
+        // Stream partial chunks only for first paint; contextual upgrades over an
+        // already-colored file swap atomically on completion so intraline emphasis
+        // is never stripped mid-upgrade.
+        if entry.applied_seq > 0 && result.work_seq > entry.applied_seq {
+            return false;
+        }
+        let Some(end) = result.start_index.checked_add(result.lines.len()) else {
+            return false;
+        };
+        if end > entry.lines.len() {
+            return false;
+        }
+        let mut any = false;
+        for (dst, src) in entry.lines[result.start_index..end]
+            .iter_mut()
+            .zip(result.lines)
+        {
+            if src.left.is_some() {
+                dst.left = src.left;
+                any = true;
+            }
+            if src.right.is_some() {
+                dst.right = src.right;
+                any = true;
+            }
+        }
+        if any {
+            entry.applied_seq = result.work_seq;
+        }
+        any
     }
 
     pub fn status(&self) -> Option<&str> {
@@ -496,6 +553,7 @@ impl Drop for Syntax {
     }
 }
 
+#[derive(Clone)]
 enum HighlightCursor {
     /// Warmup mode: tracks only ScopeStack without theme matching or Span allocation.
     Warmup(ScopeStack),
@@ -522,6 +580,27 @@ impl SideParser {
         self.parse_state = ParseState::new(definition);
         self.cursor = HighlightCursor::Warmup(ScopeStack::new());
         self.last_line = 0;
+    }
+
+    fn scope_stack(&self) -> &ScopeStack {
+        match &self.cursor {
+            HighlightCursor::Warmup(stack) => stack,
+            HighlightCursor::Active(state) => &state.path,
+        }
+    }
+
+    fn state_eq(&self, other: &Self) -> bool {
+        self.parse_state == other.parse_state && self.scope_stack() == other.scope_stack()
+    }
+
+    fn is_contiguous(&self, target_line: u32) -> bool {
+        self.last_line > 0 && target_line == self.last_line.saturating_add(1)
+    }
+
+    fn can_bridge(&self, seg: &context::ContextSegment) -> bool {
+        seg.bridges_previous
+            && self.last_line > 0
+            && self.last_line.saturating_add(1) == seg.start_line
     }
 
     fn warmup_line(&mut self, raw: &str, buf: &mut String, syntaxes: &SyntaxSet) -> bool {
@@ -552,10 +631,7 @@ impl SideParser {
     }
 
     fn clone_scope_stack(&self) -> ScopeStack {
-        match &self.cursor {
-            HighlightCursor::Warmup(stack) => stack.clone(),
-            HighlightCursor::Active(state) => state.path.clone(),
-        }
+        self.scope_stack().clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -572,13 +648,11 @@ impl SideParser {
         warmup_spent: &mut Duration,
         warmup_cache: &mut Option<(Arc<[String]>, ParseState, ScopeStack)>,
     ) {
-        if self.last_line > 0 && target_line == self.last_line.saturating_add(1) {
+        if self.is_contiguous(target_line) {
             return;
         }
         if let Some(seg) = side_ctx.and_then(|c| c.segment_for(target_line)) {
-            let can_bridge = seg.bridges_previous
-                && self.last_line > 0
-                && self.last_line.saturating_add(1) == seg.start_line;
+            let can_bridge = self.can_bridge(seg);
             if !can_bridge {
                 // Reuse warmed state across old/new sides when both share the same
                 // warmup segment, avoiding duplicate work and asymmetric warm/cold splits.
@@ -600,7 +674,8 @@ impl SideParser {
             }
             let started = Instant::now();
             for (idx, line) in seg.lines.iter().enumerate() {
-                if idx % 32 == 0
+                if idx > 0
+                    && idx % 32 == 0
                     && (generation.load(Ordering::Relaxed) != expected
                         || *warmup_spent + started.elapsed() >= warmup_budget)
                 {
@@ -681,10 +756,19 @@ fn plain_line(text: &str, palette: &Theme) -> Line<'static> {
     Line::styled(text.to_string(), Style::default().fg(rgb(palette.fg)))
 }
 
+fn materialize_right(left: &SideParser, right: &mut SideParser, sides_synced: &mut bool) {
+    if *sides_synced {
+        right.parse_state = left.parse_state.clone();
+        right.cursor = left.cursor.clone();
+        *sides_synced = false;
+    }
+}
+
 struct Parser {
     syntaxes: SyntaxSet,
     theme: syntect::highlighting::Theme,
     palette: String,
+    primed_syntaxes: HashSet<String>,
 }
 
 impl Default for Parser {
@@ -693,12 +777,14 @@ impl Default for Parser {
             syntaxes: two_face::syntax::extra_newlines(),
             theme: Default::default(),
             palette: String::new(),
+            primed_syntaxes: HashSet::new(),
         }
     }
 }
 
 impl Parser {
-    fn highlight_file(
+    #[allow(clippy::too_many_arguments)]
+    fn highlight_file<F>(
         &mut self,
         file: &ChangedFile,
         context: Option<&FileContext>,
@@ -706,7 +792,11 @@ impl Parser {
         generation: &AtomicU64,
         expected: u64,
         budgets: ParseBudgets,
-    ) -> Vec<HighlightedLine> {
+        mut on_progress: F,
+    ) -> Vec<HighlightedLine>
+    where
+        F: FnMut(usize, Vec<HighlightedLine>) -> bool,
+    {
         if self.palette != palette.id {
             self.theme = reading_theme(palette);
             self.palette = palette.id.clone();
@@ -726,15 +816,23 @@ impl Parser {
                     .and_then(|ext| self.syntaxes.find_syntax_by_extension(ext))
             })
             .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
+        // Prime lazy grammar compilation outside warmup timing so the first file
+        // of a language never blows its warmup budget on one-time regex init.
+        if !self.primed_syntaxes.contains(&definition.name) {
+            let mut probe = ParseState::new(definition);
+            let _ = probe.parse_line("\n", &self.syntaxes);
+            self.primed_syntaxes.insert(definition.name.clone());
+        }
         let highlighter = Highlighter::new(&self.theme);
         let mut left = SideParser::new(definition);
         let mut right = SideParser::new(definition);
+        let mut sides_synced = true;
         let mut warmup_cache: Option<(Arc<[String]>, ParseState, ScopeStack)> = None;
         let mut buf = String::new();
         let mut bytes = 0usize;
         let mut warmup_spent = Duration::ZERO;
-        let started = Instant::now();
-        let mut budget_exhausted = false;
+        let mut flushed = 0usize;
+        let mut last_flush = Instant::now();
         let mut lines = Vec::with_capacity(file.lines.len());
 
         for (index, line) in file.lines.iter().enumerate() {
@@ -750,12 +848,7 @@ impl Parser {
             }
             let text = safe_text(line.text.get(1..).unwrap_or("")).replace('\t', "    ");
             bytes = bytes.saturating_add(text.len());
-            if !budget_exhausted
-                && (bytes > MAX_HIGHLIGHT_FILE_BYTES
-                    || (index % 32 == 0 && started.elapsed() >= budgets.total))
-            {
-                budget_exhausted = true;
-            }
+            let bytes_exceeded = bytes > MAX_HIGHLIGHT_FILE_BYTES;
             let line_too_long = text.len() > MAX_HIGHLIGHT_LINE_BYTES;
             let mut out = HighlightedLine::default();
 
@@ -763,72 +856,165 @@ impl Parser {
                 && !(line.kind == LineKind::Context
                     && line.old_line.is_none()
                     && line.new_line.is_some());
-            if need_left {
-                if budget_exhausted || line_too_long {
-                    left.reset(definition);
-                    out.left = Some(Arc::new(plain_line(&text, palette)));
-                } else {
-                    if let Some(n) = line.old_line {
-                        left.prepare_for_line(
-                            n,
-                            context.map(|c| &c.old),
-                            definition,
-                            &self.syntaxes,
-                            &mut buf,
-                            generation,
-                            expected,
-                            budgets.warmup,
-                            &mut warmup_spent,
-                            &mut warmup_cache,
-                        );
-                        left.last_line = n;
-                    }
-                    out.left = Some(Arc::new(left.highlight_line(
-                        &text,
-                        &mut buf,
-                        definition,
-                        &highlighter,
-                        &self.syntaxes,
-                        palette,
-                    )));
-                }
-            }
-
             let need_right = line.kind != LineKind::Removed
                 && !(line.kind == LineKind::Context
                     && line.new_line.is_none()
                     && line.old_line.is_some());
-            if need_right {
-                if budget_exhausted || line_too_long {
+
+            if bytes_exceeded || line_too_long {
+                if need_left && need_right {
+                    left.reset(definition);
                     right.reset(definition);
-                    out.right = Some(Arc::new(plain_line(&text, palette)));
+                    sides_synced = true;
+                    let plain = Arc::new(plain_line(&text, palette));
+                    out.left = Some(plain.clone());
+                    out.right = Some(plain);
                 } else {
-                    if let Some(n) = line.new_line {
-                        right.prepare_for_line(
-                            n,
-                            context.map(|c| &c.new),
-                            definition,
-                            &self.syntaxes,
-                            &mut buf,
-                            generation,
-                            expected,
-                            budgets.warmup,
-                            &mut warmup_spent,
-                            &mut warmup_cache,
-                        );
-                        right.last_line = n;
+                    if need_left {
+                        materialize_right(&left, &mut right, &mut sides_synced);
+                        left.reset(definition);
+                        out.left = Some(Arc::new(plain_line(&text, palette)));
                     }
-                    out.right = Some(Arc::new(right.highlight_line(
-                        &text,
-                        &mut buf,
-                        definition,
-                        &highlighter,
-                        &self.syntaxes,
-                        palette,
-                    )));
+                    if need_right {
+                        sides_synced = false;
+                        right.reset(definition);
+                        out.right = Some(Arc::new(plain_line(&text, palette)));
+                    }
+                }
+            } else {
+                let mut handled_synced = false;
+                if need_left && need_right {
+                    let synced = sides_synced || left.state_eq(&right);
+                    if synced {
+                        let left_contig = line.old_line.is_none_or(|n| left.is_contiguous(n));
+                        let right_contig = line.new_line.is_none_or(|n| right.is_contiguous(n));
+                        let same_prep = if left_contig && right_contig {
+                            true
+                        } else if !left_contig && !right_contig {
+                            if let (Some(old_n), Some(new_n)) = (line.old_line, line.new_line) {
+                                match (
+                                    context.and_then(|c| c.old.segment_for(old_n)),
+                                    context.and_then(|c| c.new.segment_for(new_n)),
+                                ) {
+                                    (Some(old_seg), Some(new_seg)) => {
+                                        Arc::ptr_eq(&old_seg.lines, &new_seg.lines)
+                                            && left.can_bridge(old_seg) == right.can_bridge(new_seg)
+                                    }
+                                    (None, None) => (left.last_line == 0) == (right.last_line == 0),
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if same_prep {
+                            sides_synced = true;
+                            if !left_contig && let Some(old_n) = line.old_line {
+                                left.prepare_for_line(
+                                    old_n,
+                                    context.map(|c| &c.old),
+                                    definition,
+                                    &self.syntaxes,
+                                    &mut buf,
+                                    generation,
+                                    expected,
+                                    budgets.warmup,
+                                    &mut warmup_spent,
+                                    &mut warmup_cache,
+                                );
+                            }
+                            if let Some(n) = line.old_line {
+                                left.last_line = n;
+                            }
+                            if let Some(n) = line.new_line {
+                                right.last_line = n;
+                            }
+                            let colored = Arc::new(left.highlight_line(
+                                &text,
+                                &mut buf,
+                                definition,
+                                &highlighter,
+                                &self.syntaxes,
+                                palette,
+                            ));
+                            if line.old_line.is_some() && left.last_line == 0 {
+                                right.last_line = 0;
+                            }
+                            out.left = Some(colored.clone());
+                            out.right = Some(colored);
+                            handled_synced = true;
+                        }
+                    }
+                }
+                if !handled_synced {
+                    materialize_right(&left, &mut right, &mut sides_synced);
+                    if need_left {
+                        if let Some(n) = line.old_line {
+                            left.prepare_for_line(
+                                n,
+                                context.map(|c| &c.old),
+                                definition,
+                                &self.syntaxes,
+                                &mut buf,
+                                generation,
+                                expected,
+                                budgets.warmup,
+                                &mut warmup_spent,
+                                &mut warmup_cache,
+                            );
+                            left.last_line = n;
+                        }
+                        out.left = Some(Arc::new(left.highlight_line(
+                            &text,
+                            &mut buf,
+                            definition,
+                            &highlighter,
+                            &self.syntaxes,
+                            palette,
+                        )));
+                    }
+                    if need_right {
+                        if let Some(n) = line.new_line {
+                            right.prepare_for_line(
+                                n,
+                                context.map(|c| &c.new),
+                                definition,
+                                &self.syntaxes,
+                                &mut buf,
+                                generation,
+                                expected,
+                                budgets.warmup,
+                                &mut warmup_spent,
+                                &mut warmup_cache,
+                            );
+                            right.last_line = n;
+                        }
+                        out.right = Some(Arc::new(right.highlight_line(
+                            &text,
+                            &mut buf,
+                            definition,
+                            &highlighter,
+                            &self.syntaxes,
+                            palette,
+                        )));
+                    }
                 }
             }
             lines.push(out);
+            if index > 0
+                && index % 64 == 0
+                && index + 1 < file.lines.len()
+                && last_flush.elapsed() >= PROGRESS_PUBLISH_INTERVAL
+                && lines.len() > flushed
+            {
+                if !on_progress(flushed, lines[flushed..].to_vec()) {
+                    break;
+                }
+                flushed = lines.len();
+                last_flush = Instant::now();
+            }
         }
 
         if lines.len() == file.lines.len() {

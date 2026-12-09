@@ -649,6 +649,9 @@ fn stale_cold_result_cannot_overwrite_contextual_result() {
         generation,
         work_seq: 99,
         with_context: true,
+        start_index: 0,
+        total_lines: file.lines.len(),
+        complete: true,
         path: "race.rs".into(),
         lines: warm_lines,
     }));
@@ -795,4 +798,523 @@ fn install_contexts_for_pr_in_single_file_mode_queues_only_priority_files() {
     syntax.install_contexts_for_pr(HashMap::new(), &pr, &palette, &["first.rs".into()], false);
     assert!(syntax.is_pending("first.rs"));
     assert!(!syntax.is_pending("second.rs"));
+}
+
+#[test]
+fn partial_progress_chunks_merge_without_blanking_or_clearing_pending() {
+    let palette = palette();
+    let file = fixture(
+        "stream.rs",
+        "@@ -1,3 +1,3 @@\n let a = 1;\n let b = 2;\n let c = 3;\n",
+    );
+    let mut syntax = Syntax::passive();
+    syntax.files.insert(
+        "stream.rs".into(),
+        FileEntry {
+            lines: vec![HighlightedLine::default(); file.lines.len()],
+            with_context: false,
+            applied_seq: 0,
+        },
+    );
+    syntax.pending.insert("stream.rs".into(), 2);
+    let generation = syntax.generation.load(Ordering::Relaxed);
+
+    // Pre-seed line 3 with an older color so we can verify partial chunks do not blank untouched rows.
+    let old_color = Color::Rgb(10, 20, 30);
+    let new_color = Color::Rgb(40, 50, 60);
+    syntax.files.get_mut("stream.rs").unwrap().lines[3].right = Some(Arc::new(Line::from(
+        Span::styled("let c = 3;".to_string(), Style::default().fg(old_color)),
+    )));
+
+    // Mismatched total_lines must be rejected.
+    assert!(!syntax.apply(ColoredFile {
+        generation,
+        work_seq: 2,
+        with_context: false,
+        start_index: 1,
+        total_lines: file.lines.len() + 1,
+        complete: false,
+        path: "stream.rs".into(),
+        lines: vec![HighlightedLine {
+            left: None,
+            right: Some(Arc::new(Line::from(Span::styled(
+                "let a = 1;".to_string(),
+                Style::default().fg(new_color),
+            )))),
+        }],
+    }));
+    assert!(syntax.is_pending("stream.rs"));
+
+    // Valid partial chunk updates index 1, preserves index 3, and keeps pending active.
+    assert!(syntax.apply(ColoredFile {
+        generation,
+        work_seq: 2,
+        with_context: false,
+        start_index: 1,
+        total_lines: file.lines.len(),
+        complete: false,
+        path: "stream.rs".into(),
+        lines: vec![HighlightedLine {
+            left: None,
+            right: Some(Arc::new(Line::from(Span::styled(
+                "let a = 1;".to_string(),
+                Style::default().fg(new_color),
+            )))),
+        }],
+    }));
+    assert!(syntax.is_pending("stream.rs"));
+    let cached = syntax.cached("stream.rs").unwrap();
+    assert_eq!(
+        cached[1].right.as_ref().unwrap().spans[0].style.fg,
+        Some(new_color)
+    );
+    assert_eq!(
+        cached[3].right.as_ref().unwrap().spans[0].style.fg,
+        Some(old_color)
+    );
+
+    // Older work_seq chunk cannot overwrite newer partial progress.
+    assert!(!syntax.apply(ColoredFile {
+        generation,
+        work_seq: 1,
+        with_context: false,
+        start_index: 1,
+        total_lines: file.lines.len(),
+        complete: false,
+        path: "stream.rs".into(),
+        lines: vec![HighlightedLine {
+            left: None,
+            right: Some(Arc::new(Line::from(Span::styled(
+                "let a = 1;".to_string(),
+                Style::default().fg(old_color),
+            )))),
+        }],
+    }));
+
+    // Completion finalizes the entry and clears pending.
+    let mut done = vec![HighlightedLine::default(); file.lines.len()];
+    done[1].right = Some(Arc::new(Line::from(Span::styled(
+        "let a = 1;".to_string(),
+        Style::default().fg(new_color),
+    ))));
+    assert!(syntax.apply(ColoredFile {
+        generation,
+        work_seq: 2,
+        with_context: false,
+        start_index: 0,
+        total_lines: file.lines.len(),
+        complete: true,
+        path: "stream.rs".into(),
+        lines: done,
+    }));
+    assert!(!syntax.is_pending("stream.rs"));
+    assert!(!syntax.files["stream.rs"].with_context);
+
+    // Partial chunks for a newer contextual upgrade over an already-colored file
+    // must be skipped so existing intraline emphasis is not stripped mid-upgrade.
+    let upgrade_color = Color::Rgb(70, 80, 90);
+    syntax.pending.insert("stream.rs".into(), 3);
+    assert!(!syntax.apply(ColoredFile {
+        generation,
+        work_seq: 3,
+        with_context: true,
+        start_index: 1,
+        total_lines: file.lines.len(),
+        complete: false,
+        path: "stream.rs".into(),
+        lines: vec![HighlightedLine {
+            left: None,
+            right: Some(Arc::new(Line::from(Span::styled(
+                "let a = 1;".to_string(),
+                Style::default().fg(upgrade_color),
+            )))),
+        }],
+    }));
+    assert!(syntax.is_pending("stream.rs"));
+    assert_eq!(
+        syntax.cached("stream.rs").unwrap()[1]
+            .right
+            .as_ref()
+            .unwrap()
+            .spans[0]
+            .style
+            .fg,
+        Some(new_color)
+    );
+
+    // Final contextual completion swaps atomically and clears pending.
+    let mut upgraded = vec![HighlightedLine::default(); file.lines.len()];
+    upgraded[1].right = Some(Arc::new(Line::from(Span::styled(
+        "let a = 1;".to_string(),
+        Style::default().fg(upgrade_color),
+    ))));
+    assert!(syntax.apply(ColoredFile {
+        generation,
+        work_seq: 3,
+        with_context: true,
+        start_index: 0,
+        total_lines: file.lines.len(),
+        complete: true,
+        path: "stream.rs".into(),
+        lines: upgraded,
+    }));
+    assert!(!syntax.is_pending("stream.rs"));
+    assert!(syntax.files["stream.rs"].with_context);
+    assert_eq!(
+        syntax.cached("stream.rs").unwrap()[1]
+            .right
+            .as_ref()
+            .unwrap()
+            .spans[0]
+            .style
+            .fg,
+        Some(upgrade_color)
+    );
+    let _ = palette;
+}
+
+#[test]
+fn lazy_side_sync_handles_divergence_and_reconvergence_across_hunks() {
+    let palette = palette();
+    let theme = reading_theme(&palette);
+    let comment_rgb = Highlighter::new(&theme)
+        .style_for_stack(&[Scope::new("comment.block").unwrap()])
+        .foreground;
+    let keyword_rgb = Highlighter::new(&theme)
+        .style_for_stack(&[Scope::new("keyword.declaration").unwrap()])
+        .foreground;
+
+    let patch = "\
+@@ -1,6 +1,8 @@
+ fn demo() {
+     let before = 1;
++/* start comment
+     let middle = 2;
++end comment */
+     let after = 3;
+     let tail = 4;
+ }
+";
+    let file = fixture("diverge.rs", patch);
+    let mut syntax = Syntax::default();
+    let lines = ready(&mut syntax, &file, &palette);
+
+    // Context before divergence shares the highlighted Arc across sides.
+    let before_idx = file
+        .lines
+        .iter()
+        .position(|l| l.text == "     let before = 1;")
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        lines[before_idx].left.as_ref().unwrap(),
+        lines[before_idx].right.as_ref().unwrap()
+    ));
+
+    // Diverged context line: left stays code, right is inside block comment.
+    let middle_idx = file
+        .lines
+        .iter()
+        .position(|l| l.text == "     let middle = 2;")
+        .unwrap();
+    let middle_left = lines[middle_idx].left.as_ref().unwrap();
+    let middle_right = lines[middle_idx].right.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(middle_left, middle_right));
+    assert!(
+        middle_left.spans.iter().any(|s| s.content.contains("let")
+            && s.style.fg == Some(rgb([keyword_rgb.r, keyword_rgb.g, keyword_rgb.b]))),
+        "expected left side to remain highlighted as code: {:?}",
+        middle_left.spans
+    );
+    assert!(
+        middle_right.spans.iter().any(|s| s.content.contains("let")
+            && s.style.fg == Some(rgb([comment_rgb.r, comment_rgb.g, comment_rgb.b]))),
+        "expected right side to be highlighted as block comment: {:?}",
+        middle_right.spans
+    );
+
+    // After comment closes, context lines reconverge to identical syntax highlighting and shared Arc.
+    let after_idx = file
+        .lines
+        .iter()
+        .position(|l| l.text == "     let after = 3;")
+        .unwrap();
+    let tail_idx = file
+        .lines
+        .iter()
+        .position(|l| l.text == "     let tail = 4;")
+        .unwrap();
+    assert_eq!(
+        lines[after_idx].left.as_ref().unwrap().spans,
+        lines[after_idx].right.as_ref().unwrap().spans
+    );
+    assert!(Arc::ptr_eq(
+        lines[tail_idx].left.as_ref().unwrap(),
+        lines[tail_idx].right.as_ref().unwrap()
+    ));
+    assert!(
+        lines[after_idx]
+            .right
+            .as_ref()
+            .unwrap()
+            .spans
+            .iter()
+            .any(|s| s.content.contains("let")
+                && s.style.fg == Some(rgb([keyword_rgb.r, keyword_rgb.g, keyword_rgb.b]))),
+        "expected reconverged context line to highlight as code: {:?}",
+        lines[after_idx].right.as_ref().unwrap().spans
+    );
+}
+
+#[test]
+fn long_diff_and_multi_hunk_file_highlight_completely_without_cutoff() {
+    let palette = palette();
+
+    // Deterministic ~1,200-line Rust file with 4 small hunks spread across lines 50..1050 under backlog.
+    let mut rust_src = String::new();
+    for i in 1..=1200 {
+        rust_src.push_str(&format!(
+            "pub fn compute_{i}(value: usize, flag: bool) -> usize {{ if flag {{ value + {i} }} else {{ value }} }}\n"
+        ));
+    }
+    let rust_lines: Vec<&str> = rust_src.lines().collect();
+    let mut patch = String::new();
+    for &start in &[50usize, 350, 700, 1050] {
+        patch.push_str(&format!("@@ -{start},8 +{start},8 @@\n"));
+        for i in 0..8 {
+            let l = rust_lines[start - 1 + i];
+            if i == 4 {
+                patch.push_str(&format!("-{l}\n+{l} // edit\n"));
+            } else {
+                patch.push_str(&format!(" {l}\n"));
+            }
+        }
+    }
+    let rust_file = fixture("src/large_module.rs", &patch);
+    let ctx = context::build_file_context(
+        "src/large_module.rs",
+        &rust_file.lines,
+        Some(&rust_src),
+        Some(&rust_src),
+        &ContextBudget::single_file(),
+    );
+
+    let mut syntax = Syntax::default();
+    syntax.set_contexts(HashMap::from([("src/large_module.rs".into(), ctx)]));
+    syntax.file(&rust_file, &palette);
+    for i in 0..10 {
+        let filler = fixture(
+            &format!("backlog_{i}.rs"),
+            "@@ -1,1 +1,1 @@\n-let x = 1;\n+let x = 2;\n",
+        );
+        syntax.file(&filler, &palette);
+    }
+    let start = std::time::Instant::now();
+    while syntax.has_pending() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        syntax.poll();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let styled = syntax.cached("src/large_module.rs").unwrap();
+    for (idx, (dl, hl)) in rust_file.lines.iter().zip(styled.iter()).enumerate() {
+        if matches!(
+            dl.kind,
+            LineKind::Added | LineKind::Removed | LineKind::Context
+        ) {
+            let rendered = hl.right.as_ref().or(hl.left.as_ref()).unwrap();
+            assert!(
+                rendered.spans.len() >= 4,
+                "expected code line {idx} ({:?}) to remain highlighted, got plain: {:?}",
+                dl.text,
+                rendered.spans
+            );
+        }
+    }
+
+    // 400-line Python diff: every line through the final line must be highlighted.
+    let mut py_patch = String::from("@@ -0,0 +1,400 @@\n");
+    for i in 1..=400 {
+        py_patch.push_str(&format!(
+            "+def compute_{i}(items: list[int], scale: float = 1.5) -> int:\n"
+        ));
+    }
+    let py_file = fixture("long_pipeline.py", &py_patch);
+    let py_lines = ready(&mut syntax, &py_file, &palette);
+    for (idx, hl) in py_lines.iter().enumerate().skip(1) {
+        let right = hl.right.as_ref().unwrap();
+        assert!(
+            right.spans.len() >= 4,
+            "expected Python line {idx} to remain highlighted, got {:?}",
+            right.spans
+        );
+    }
+}
+
+#[test]
+fn lazy_side_sync_preserves_bridged_hunks_and_single_sided_overlong_state() {
+    let palette = palette();
+    let theme = reading_theme(&palette);
+    let comment_rgb = Highlighter::new(&theme)
+        .style_for_stack(&[Scope::new("comment.block").unwrap()])
+        .foreground;
+    let keyword_rgb = Highlighter::new(&theme)
+        .style_for_stack(&[Scope::new("keyword.declaration").unwrap()])
+        .foreground;
+
+    // Two hunks separated by a small unchanged gap inside an open block comment:
+    // Hunk 1 opens `/*`, gap continues the comment, Hunk 2's context line bridges it
+    // while synced and shares one Arc across both sides.
+    let mut src_lines = vec![
+        "/* start comment".to_string(),
+        "let inside_first = 1;".to_string(),
+    ];
+    for i in 3..=12 {
+        src_lines.push(format!("gap comment line {i}"));
+    }
+    src_lines.push("let inside_second = 2;".to_string());
+    src_lines.push("*/".to_string());
+    src_lines.push("let after_close = 3;".to_string());
+    let src = format!("{}\n", src_lines.join("\n"));
+
+    let patch = "\
+@@ -1,2 +1,2 @@
+ /* start comment
+-let inside_first = 1;
++let inside_first = 10;
+@@ -13,3 +13,3 @@
+ let inside_second = 2;
+ */
+-let after_close = 3;
++let after_close = 30;
+";
+    let file = fixture("bridged_sync.rs", patch);
+    let ctx = context::build_file_context(
+        "bridged_sync.rs",
+        &file.lines,
+        Some(&src),
+        Some(&src.replace("= 1;", "= 10;").replace("= 3;", "= 30;")),
+        &ContextBudget::single_file(),
+    );
+    let mut syntax = Syntax::default();
+    syntax.set_contexts(HashMap::from([("bridged_sync.rs".into(), ctx)]));
+    let lines = ready(&mut syntax, &file, &palette);
+    let second_idx = file
+        .lines
+        .iter()
+        .position(|l| l.text == " let inside_second = 2;")
+        .unwrap();
+    let second_left = lines[second_idx].left.as_ref().unwrap();
+    let second_right = lines[second_idx].right.as_ref().unwrap();
+    assert!(Arc::ptr_eq(second_left, second_right));
+    assert!(
+        second_right.spans.iter().any(|s| s.content.contains("let")
+            && s.style.fg == Some(rgb([comment_rgb.r, comment_rgb.g, comment_rgb.b]))),
+        "expected bridged second hunk context line to stay in block comment: {:?}",
+        second_right.spans
+    );
+
+    // Single-sided overlong Removed line while sides_synced == true inside a block comment:
+    // left resets to root on the overlong line, while right preserves the open block comment
+    // via materialize_right.
+    let huge = "x".repeat(20_000);
+    let single_overlong_patch =
+        format!("@@ -1,3 +1,2 @@\n /* open comment\n-{huge}\n let still_in_comment = 1;\n");
+    let overlong_file = fixture("single_overlong.rs", &single_overlong_patch);
+    let overlong_lines = ready(&mut syntax, &overlong_file, &palette);
+    let check_idx = overlong_file
+        .lines
+        .iter()
+        .position(|l| l.text == " let still_in_comment = 1;")
+        .unwrap();
+    let left_after = overlong_lines[check_idx].left.as_ref().unwrap();
+    let right_after = overlong_lines[check_idx].right.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(left_after, right_after));
+    assert!(
+        left_after.spans.iter().any(|s| s.content.contains("let")
+            && s.style.fg == Some(rgb([keyword_rgb.r, keyword_rgb.g, keyword_rgb.b]))),
+        "expected left side to reset after its overlong removed line: {:?}",
+        left_after.spans
+    );
+    assert!(
+        right_after.spans.iter().any(|s| s.content.contains("let")
+            && s.style.fg == Some(rgb([comment_rgb.r, comment_rgb.g, comment_rgb.b]))),
+        "expected right side to preserve open block comment across left-only overlong line: {:?}",
+        right_after.spans
+    );
+}
+
+#[test]
+fn progress_callback_false_cancels_highlight_file_early() {
+    let palette = palette();
+    let mut patch = String::from("@@ -0,0 +1,200 @@\n");
+    for i in 1..=200 {
+        patch.push_str(&format!(
+            "+def compute_{i}(items: list[dict[str, int]], scale: float = 1.5) -> int:\n"
+        ));
+    }
+    let file = fixture("cancel_progress.py", &patch);
+    let mut parser = Parser::default();
+    let generation = AtomicU64::new(0);
+    let mut callbacks = Vec::new();
+    let lines = parser.highlight_file(
+        &file,
+        None,
+        &palette,
+        &generation,
+        0,
+        ParseBudgets {
+            warmup: Duration::from_millis(100),
+        },
+        |start_index, chunk| {
+            callbacks.push((start_index, chunk.len()));
+            false
+        },
+    );
+    if let Some(&(start_index, len)) = callbacks.first() {
+        assert_eq!(start_index, 0);
+        assert!(len > 0);
+        assert!(
+            lines.len() < file.lines.len(),
+            "expected returning false from on_progress to stop parsing early"
+        );
+    }
+}
+
+#[test]
+fn warmup_budget_abort_skips_only_warmup_and_highlights_diff_lines() {
+    let palette = palette();
+    let mut src = String::new();
+    for i in 1..=120 {
+        src.push_str(&format!("let setup_{i}: usize = {i};\n"));
+    }
+    src.push_str("fn target(x: usize) -> usize { x + 1 }\n");
+    let file = fixture(
+        "warmup_skip.rs",
+        "@@ -121,1 +121,1 @@\n-fn target(x: usize) -> usize { x + 1 }\n+fn target(x: usize) -> usize { x + 2 }\n",
+    );
+    let ctx = context::build_file_context(
+        "warmup_skip.rs",
+        &file.lines,
+        Some(&src),
+        Some(&src),
+        &ContextBudget::single_file(),
+    );
+    let mut parser = Parser::default();
+    let generation = AtomicU64::new(0);
+    let lines = parser.highlight_file(
+        &file,
+        Some(&ctx),
+        &palette,
+        &generation,
+        0,
+        ParseBudgets {
+            warmup: Duration::ZERO,
+        },
+        |_, _| true,
+    );
+    let right = lines[2].right.as_ref().unwrap();
+    assert!(
+        right.spans.len() >= 4,
+        "expected diff line to stay highlighted even when warmup budget is zero: {:?}",
+        right.spans
+    );
 }
