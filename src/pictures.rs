@@ -306,8 +306,7 @@ impl Gallery {
             .filter(|s| Arc::ptr_eq(&s.owner, owner) && s.width == area.width.min(WIDTH));
         let finished = ready.as_ref().is_some_and(|s| s.job.is_none());
         let mut ready = ready.map(|s| &mut s.pictures);
-        for index in 0..owner.sources.len() {
-            let start = app.pictures.starts[index];
+        for (index, &start) in app.pictures.starts.iter().enumerate() {
             let top = geometry.content_start;
             if start + HEIGHT as usize <= top || start >= top + area.height as usize {
                 continue;
