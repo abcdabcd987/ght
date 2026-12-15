@@ -6,6 +6,31 @@ on:
 permissions:
   contents: read
 jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: cargo fmt --manifest-path core/Cargo.toml --check
+      - run: cargo clippy --manifest-path core/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo test --manifest-path core/Cargo.toml --locked
+      - run: cargo install wasm-bindgen-cli --version '=0.2.129' --locked
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
   macos-cookie-reader:
     runs-on: macos-latest
     steps:
