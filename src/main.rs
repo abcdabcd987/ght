@@ -74,6 +74,12 @@ struct Args {
     /// With --check, also prepare Git and attempt missing-patch recovery.
     #[arg(long, requires = "check", conflicts_with = "no_local_git")]
     check_local: bool,
+    /// Write an offline PR snapshot for ght web to a new private file.
+    #[arg(long, conflicts_with_all = ["check", "archive_draft", "archive_conversation", "import_web_review"])]
+    web_snapshot: Option<PathBuf>,
+    /// Validate and save a web review as a new native draft. Never sends.
+    #[arg(long, conflicts_with_all = ["check", "archive_draft", "archive_conversation"])]
+    import_web_review: Option<PathBuf>,
 }
 
 /// RAII cleanup also runs during panic unwinding (the default Rust strategy).
@@ -148,6 +154,19 @@ fn main() -> Result<()> {
         validated_host(std::env::var("GH_HOST").ok().as_deref())?
     };
     validate_url_transport(&args, &host)?;
+    if args.web_snapshot.is_some() || args.import_web_review.is_some() {
+        ensure!(
+            pr_number.is_some() && actions.is_none(),
+            "web transfer requires a PR"
+        );
+        ensure!(
+            matches!(
+                host.as_str(),
+                "github.com" | "git-agent-proxy.perplexity.ai"
+            ),
+            "web transfer supports GitHub.com only"
+        );
+    }
     let mut ci_seed = None;
     let (account, mut seed) = if args.demo {
         ("demo".into(), None)
@@ -227,6 +246,25 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    let transfer = if args.web_snapshot.is_some() || args.import_web_review.is_some() {
+        let pr = if args.demo {
+            ght::demo::pull_request()
+        } else {
+            let github = GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)));
+            github.load_pull_request(pr_number.context("missing PR")?)?
+        };
+        if let Some(path) = &args.web_snapshot {
+            ght::web_transfer::snapshot(&repo, &pr, path)?;
+            println!(
+                "Wrote {} files. Snapshot contains repository content; open only in a trusted local build.",
+                pr.files.len()
+            );
+            return Ok(());
+        }
+        Some(pr)
+    } else {
+        None
+    };
     let root = match args.state_dir {
         Some(path) => path,
         None => directories::ProjectDirs::from("", "", "ght")
@@ -241,6 +279,13 @@ fn main() -> Result<()> {
     } else {
         DraftStore::new(root)?
     };
+    if let (Some(path), Some(pr)) = (&args.import_web_review, transfer) {
+        let decision = ght::web_transfer::import(&store, &repo, &pr, path)?;
+        println!(
+            "Saved a new native draft. Nothing sent. Inspect it in ght and reselect the decision ({decision:?}) before sending."
+        );
+        return Ok(());
+    }
     if args.archive_draft {
         println!(
             "Draft and journal preserved at {}",

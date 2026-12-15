@@ -1,2 +1,7 @@
 /target/
 *.swp
+/web/node_modules/
+/web/dist/
+/web/pkg/
+/web/core/target/
+/web/test-results/

@@ -573,7 +573,7 @@ impl ReviewRequest {
             let present = pr.allows_review_anchor(&anchor);
             anyhow::ensure!(
                 present,
-                "comment anchor is not in the loaded patch: {}",
+                "comment anchor is not in the loaded patch: {:?}",
                 anchor.path
             );
             checked.push(anchor.comment(text));
@@ -623,7 +623,7 @@ pub fn parse_patch(patch: &str) -> anyhow::Result<Vec<DiffLine>> {
 /// GitHub's recorded comment hunk may end early. This read-only parser shares
 /// syntax/coordinate validation, but reports final incompleteness explicitly.
 /// Canonical patch parsing above still rejects incomplete content.
-pub(crate) fn parse_recorded_patch(patch: &str) -> anyhow::Result<(Vec<DiffLine>, bool)> {
+pub fn parse_recorded_patch(patch: &str) -> anyhow::Result<(Vec<DiffLine>, bool)> {
     parse_patch_lines(patch, false)
 }
 fn parse_patch_lines(patch: &str, require_complete: bool) -> anyhow::Result<(Vec<DiffLine>, bool)> {
