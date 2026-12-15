@@ -582,8 +582,8 @@ fn split_comments_paint_and_hit_only_right_without_changing_left_source_identity
         let (terminal, geometry) = frame(&mut app, width, 36);
         let right = geometry.content.x + geometry.content.width.div_ceil(2);
         let right_width = geometry.content.right() - right;
-        for index in header..end {
-            let row = &app.rows[index];
+        for (offset, row) in app.rows[header..end].iter().enumerate() {
+            let index = header + offset;
             assert!(row.is_split_right(DiffLayout::Split));
             assert!(row.file.is_none() && row.anchor.is_none());
             assert!(row.left.is_none() && row.right.is_none());
