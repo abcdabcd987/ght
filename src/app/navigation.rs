@@ -205,6 +205,7 @@ impl App {
         );
         let store = DraftStore::new(self.store.root().to_path_buf())?;
         let mut next = App::new(target.repo.clone(), self.account.clone(), self.demo, store);
+        next.pictures = self.pictures.for_navigation();
         next.generation = self.generation;
         next.projection_generation = self.projection_generation.wrapping_add(1);
         next.prefs = self.prefs.clone();

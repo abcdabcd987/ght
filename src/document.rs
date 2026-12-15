@@ -40,6 +40,8 @@ pub enum Band {
 pub enum RowPlacement {
     FullWidth,
     SplitRight,
+    /// Bit per supported description source ending on this visual line.
+    ImageCaption(u8),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewRail {
@@ -76,7 +78,7 @@ pub struct DocRow {
     pub activity_role: ActivityRow,
 }
 impl DocRow {
-    fn prose(line: Line<'static>) -> Self {
+    pub(crate) fn prose(line: Line<'static>) -> Self {
         Self {
             copy_text: None,
             text: line.to_string(),
@@ -258,6 +260,11 @@ const TABLE_WIDTH: usize = 128;
 #[derive(Clone)]
 struct MarkdownStyles;
 impl tui_markdown::StyleSheet for MarkdownStyles {
+    fn image_alt(&self) -> markdown_core::style::Style {
+        // As with table borders, strip this private marker in the adapter.
+        use markdown_core::style::{Modifier, Style};
+        Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC | Modifier::SLOW_BLINK)
+    }
     fn table_border(&self) -> markdown_core::style::Style {
         // The library exposes styled lines, not block identities. Mark only its
         // authored table borders at this adapter boundary; remove the marker
@@ -268,6 +275,22 @@ impl tui_markdown::StyleSheet for MarkdownStyles {
     }
 }
 fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
+    render_markdown(rows, text, width, theme, &[]);
+}
+
+fn render_markdown(
+    rows: &mut Vec<DocRow>,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    sources: &[String],
+) {
+    let slot = |src: &str| {
+        sources
+            .iter()
+            .position(|s| s == src.trim())
+            .map_or(0, |i| 1u8 << i)
+    };
     let input = safe_text(text);
     let options = pulldown_cmark::Options::ENABLE_TABLES
         | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
@@ -286,12 +309,14 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
             pulldown_cmark::Parser::new_ext(&input, options),
         );
         if let Ok(rendered) = html2text::config::rich()
+            .empty_img_mode(html2text::config::ImageRenderMode::Replace("[img]"))
             .max_wrap_width(width.max(1))
             .min_wrap_width(24)
             .lines_from_read(html.as_bytes(), TABLE_WIDTH)
         {
             use html2text::render::RichAnnotation as A;
             for line in rendered {
+                let mut slots = 0;
                 let spans = line
                     .tagged_strings()
                     .map(|s| {
@@ -302,7 +327,11 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
                                 A::Emphasis => style.add_modifier(Modifier::ITALIC),
                                 A::Strikeout => style.add_modifier(Modifier::CROSSED_OUT),
                                 A::Code | A::Preformat(_) => style.bg(rgb(theme.panel)),
-                                A::Link(_) | A::Image(_) => style.fg(rgb(theme.accent)),
+                                A::Image(src) => {
+                                    slots |= slot(src);
+                                    style.fg(rgb(theme.accent))
+                                }
+                                A::Link(_) => style.fg(rgb(theme.accent)),
                                 _ => style,
                             };
                         }
@@ -312,7 +341,11 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
                     .collect::<Vec<_>>();
                 // html2text already wraps prose to max_wrap_width. Rewrapping
                 // here would destroy wide tables and split their column rules.
-                rows.push(DocRow::prose(Line::from(spans)));
+                let mut row = DocRow::prose(Line::from(spans));
+                if slots != 0 {
+                    row.placement = RowPlacement::ImageCaption(slots);
+                }
+                rows.push(row);
             }
             return;
         }
@@ -320,9 +353,17 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
         prose(rows, &input, width);
         return;
     }
+    let mut images = pulldown_cmark::Parser::new_ext(&input, options).filter_map(|event| {
+        if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) = event {
+            Some(slot(&dest_url))
+        } else {
+            None
+        }
+    });
     let options = tui_markdown::Options::new(MarkdownStyles).table_width(TABLE_WIDTH as u16);
     let rendered = tui_markdown::from_str_with_options(&input, &options);
     for line in rendered.lines {
+        let mut slots = 0;
         let table = line.spans.iter().any(|span| {
             span.style
                 .add_modifier
@@ -333,12 +374,20 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
             .into_iter()
             .map(|span| {
                 let source = line.style.patch(span.style);
+                if !sources.is_empty()
+                    && source
+                        .add_modifier
+                        .contains(markdown_core::style::Modifier::SLOW_BLINK)
+                    && span.content.trim_end() == "[img]"
+                {
+                    slots |= images.next().unwrap_or(0);
+                }
                 // Adapter between the Markdown library's ratatui-core and our pinned
                 // textarea-compatible Ratatui. Keep decorations, use our RGB palette.
                 let mut style = Style::default()
                     .add_modifier(
                         Modifier::from_bits_truncate(source.add_modifier.bits())
-                            .difference(Modifier::HIDDEN),
+                            .difference(Modifier::HIDDEN | Modifier::SLOW_BLINK),
                     )
                     .remove_modifier(
                         Modifier::from_bits_truncate(source.sub_modifier.bits())
@@ -362,6 +411,11 @@ fn markdown(rows: &mut Vec<DocRow>, text: &str, width: usize, theme: &Theme) {
             rows.push(DocRow::prose(line));
         } else {
             rows.extend(wrap_line(line, width));
+        }
+        if slots != 0
+            && let Some(row) = rows.last_mut()
+        {
+            row.placement = RowPlacement::ImageCaption(slots);
         }
     }
 }
@@ -515,7 +569,13 @@ pub fn build_folded(
         Band::Section(Section::Description),
     ));
     if prefs.markdown {
-        markdown(&mut rows, &pr.summary.body, width, theme);
+        render_markdown(
+            &mut rows,
+            &pr.summary.body,
+            width,
+            theme,
+            &crate::description::references(&pr.summary.body),
+        );
     } else {
         prose(&mut rows, &pr.summary.body, width);
     }

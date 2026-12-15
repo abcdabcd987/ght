@@ -17,7 +17,7 @@ import time
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 
 
-def launch(root):
+def launch(root, *, term="xterm-256color", pr=42):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
     before = termios.tcgetattr(slave)
@@ -27,10 +27,11 @@ def launch(root):
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
     process = subprocess.Popen(
-        [binary, "--demo", "--state-dir", root],
+        [binary, "--demo", "--pr", str(pr), "--state-dir", root],
         stdin=slave, stdout=slave, stderr=slave,
         preexec_fn=child_setup,
-        env={**os.environ, "TERM": "xterm-256color", "TZ": "America/Los_Angeles",
+        env={**{k:v for k,v in os.environ.items() if k not in ("KITTY_WINDOW_ID", "TMUX", "STY")},
+             "TERM": term, "TZ": "America/Los_Angeles",
              "GHT_GITHUB_USER_SESSION": "synthetic-offline-pty-value"},
     )
     return process, master, slave, before
@@ -70,6 +71,32 @@ def wait_repainted(process, master, slave, needle):
     os.kill(process.pid, signal.SIGWINCH)
     return wait_for(master, needle)
 
+
+for term in ("xterm-256color", "tmux-256color", "xterm-kitty"):
+    with tempfile.TemporaryDirectory(prefix="ght-image-pty-") as root:
+        process, master, slave, before = launch(root, term=term, pr=43)
+        try:
+            kitty = term == "xterm-kitty"
+            output = wait_for(master, b"a=T,U=1" if kitty else b"Loaded")
+            output += drain(master, 0.25)
+            assert b"Cache read timeline" in output
+            assert (b"\x1b_G" in output) == kitty
+            os.write(master, b"q")
+            output += drain(master, 0.3)
+            assert process.wait(timeout=5) == 0
+            assert termios.tcgetattr(slave) == before
+            if kitty:
+                ids = re.findall(rb"i=(\d+),a=T,U=1", output)
+                assert len(ids) == 1
+                delete = b"\x1b_Ga=d,d=I,i=" + ids[0] + b",q=2\x1b\\"
+                assert output.index(delete) < output.index(b"\x1b[?1049l")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(master)
+            os.close(slave)
+print("PTY PASS: Kitty SVG transfer once and scoped cleanup; text fallback in xterm and tmux")
 
 with tempfile.TemporaryDirectory(prefix="ght-ci-pty-") as root:
     process, master, slave, before = launch(root)

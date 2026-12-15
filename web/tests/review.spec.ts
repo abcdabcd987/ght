@@ -162,6 +162,89 @@ test("million-row comparison mounts a bounded window and finds the final source 
   await expect(page.locator(".cell.selected")).toBeInViewport()
   expect(await page.locator(".source").count()).toBeLessThan(600)
 })
+
+const upload = "https://github.com/user-attachments/assets/e41b8450-b627-4ba7-a6bc-f1e18762600f"
+const diagram = readFileSync("src/cache-read.svg")
+test("offline GitHub attachments work in Markdown and HTML without external reads or active markup", async ({
+  page,
+}) => {
+  const requested: string[] = []
+  await page.route(/^https:/, (route) => {
+    requested.push(route.request().url())
+    return route.abort()
+  })
+  const svg = diagram
+    .toString()
+    .replace("</svg>", '<image href="https://example.org/secret"/><script>parent.alert(1)</script></svg>')
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+  await load(page, {
+    ...snapshot,
+    body:
+      "![Age diagram](" +
+      upload +
+      ")\n\n<p align='center'><img width='56' alt='Dots' onload='alert(1)' src='dots.png'></p>\n\n![Missing](https://example.org/missing)\n\n~~~\n<img src='dots.png'>\n~~~",
+    images: {
+      [upload]: "data:image/svg+xml;base64," + Buffer.from(svg).toString("base64"),
+      "dots.png": "data:image/png;base64," + png,
+    },
+  })
+  await expect(page.locator(".prImage img")).toHaveCount(2)
+  await expect
+    .poll(() =>
+      page
+        .locator(".prImage img")
+        .evaluateAll((els) => els.map((e) => (e as HTMLImageElement).naturalWidth)),
+    )
+    .toEqual([720, 1])
+  await expect(page.locator(".unavailable")).toContainText("Missing")
+  await expect(page.locator(".intro script,.intro img[onload]")).toHaveCount(0)
+  await page.getByRole("button", { name: "Enlarge Age diagram" }).click()
+  await expect(page.locator("dialog.imageZoom")).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.locator("dialog.imageZoom")).toHaveCount(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  expect(requested).toEqual([])
+})
+test("public PR renders uploads and revision-pinned SVGs; off-site images require a click", async ({
+  page,
+}) => {
+  const head = "1".repeat(40),
+    raw = "https://raw.githubusercontent.com/test/fixture/" + head + "/doc/read.svg"
+  const info = {
+    number: 21,
+    user: { login: "x" },
+    title: "Pictures",
+    state: "open",
+    created_at: "2026-01-01",
+    changed_files: 1,
+    head: { sha: head, ref: "topic" },
+    base: { sha: "2".repeat(40), ref: "main", repo: { full_name: "test/fixture" } },
+    body:
+      '<img alt="Screenshot" src="' +
+      upload +
+      '">\n\n![Figure](doc/read.svg)\n\n![Badge](https://example.org/figure.svg)',
+  }
+  const hits: string[] = []
+  await page.route(/^https:/, async (r) => {
+    const u = new URL(r.request().url())
+    if (u.host === "api.github.com")
+      return r.fulfill({
+        json: u.pathname.endsWith("/pulls/21") ? info : u.pathname.endsWith("/files") ? snapshot.files : [],
+      })
+    hits.push(u.href)
+    return r.fulfill({ contentType: "image/svg+xml", body: diagram })
+  })
+  await open(page, "test/fixture#21")
+  await expect(page.getByAltText("Figure")).toBeVisible()
+  await expect(page.getByAltText("Screenshot")).toBeVisible()
+  await expect.poll(() => hits.slice().sort()).toEqual([upload, raw])
+  await page.getByRole("button", { name: "Load Badge from example.org" }).click()
+  await expect(page.getByAltText("Badge")).toBeVisible()
+  await page.getByTitle("Toggle file tree (b)").click()
+  await expect(page.getByAltText("Badge")).toBeVisible()
+  expect(hits).toContain("https://example.org/figure.svg")
+})
 test("stale and failed REST reads cannot take over; fallback uses exact Git blobs without anchors", async ({
   page,
 }) => {

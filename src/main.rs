@@ -248,13 +248,19 @@ fn main() -> Result<()> {
     }
     let transfer = if args.web_snapshot.is_some() || args.import_web_review.is_some() {
         let pr = if args.demo {
-            ght::demo::pull_request()
+            ght::demo::pull_request_at(&repo, pr_number.unwrap_or(42))
         } else {
             let github = GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)));
             github.load_pull_request(pr_number.context("missing PR")?)?
         };
         if let Some(path) = &args.web_snapshot {
-            ght::web_transfer::snapshot(&repo, &pr, path)?;
+            let images = if args.demo {
+                ght::description::Images::demo()
+            } else {
+                GitHub::new(repo.clone(), host.clone(), Arc::new(AtomicBool::new(false)))
+                    .description_images(&pr.summary)
+            };
+            ght::web_transfer::snapshot_with_images(&repo, &pr, path, &images)?;
             println!(
                 "Wrote {} files. Snapshot contains repository content; open only in a trusted local build.",
                 pr.files.len()
@@ -315,6 +321,9 @@ fn main() -> Result<()> {
     }
     let profile = store.root().to_path_buf();
     let mut app = App::new(repo.clone(), account, args.demo, store);
+    if !args.check {
+        app.pictures = ght::pictures::Layout::detect();
+    }
     app.navigation.current = Some(Target {
         repo: repo.clone(),
         pr: pr_number,
@@ -342,7 +351,7 @@ fn main() -> Result<()> {
     let first = if actions.is_some() {
         None
     } else if args.demo {
-        Some(Effect::Load(42))
+        Some(Effect::Load(pr_number.unwrap_or(42)))
     } else {
         Some(pr_number.map(Effect::Load).unwrap_or(Effect::List))
     };
@@ -434,6 +443,7 @@ fn main() -> Result<()> {
     let mut job: Option<Job> = None;
     let mut ci_worker = ght::ci_worker::Worker::new(repo.clone(), host.clone());
     let mut stack_worker = ght::stack_worker::Worker::new(host.clone());
+    let mut pictures = ght::pictures::Gallery::new(host.clone());
     let mut web_worker = ght::web_summary::Worker::new(repo.clone(), host.clone(), web_environment);
     let mut local_worker = if app.local.enabled {
         match ght::local_worker::Worker::new(profile.clone(), repo.clone(), host.clone()) {
@@ -593,6 +603,7 @@ fn main() -> Result<()> {
                 let status_before = app.status.clone();
                 terminal.draw(|frame| {
                     geometry = ui::draw(frame, &mut app);
+                    pictures.draw(frame, &app, geometry);
                 })?;
                 dirty = app.status != status_before;
                 if post_draw_token(&app) != before {
@@ -602,6 +613,7 @@ fn main() -> Result<()> {
             if app.quit {
                 break;
             }
+            dirty |= pictures.drive(&app, geometry, &mut io::stdout())?;
             let timeout = if dirty || recheck_workers {
                 Duration::ZERO
             } else {
@@ -610,6 +622,7 @@ fn main() -> Result<()> {
                     local_worker: local_worker.as_ref().is_some_and(|w| w.is_active()),
                     ci_worker: ci_worker.is_active(),
                     stack_worker: stack_worker.is_active(),
+                    picture_worker: pictures.is_active(),
                     web_worker: web_worker.is_active(),
                 })
             };
@@ -650,6 +663,7 @@ fn main() -> Result<()> {
     drop(ci_worker);
     drop(web_worker);
     drop(stack_worker);
+    pictures.clear(&mut io::stdout())?;
     terminal.show_cursor()?;
     drop(_guard);
     if args.timings {
@@ -674,7 +688,7 @@ fn resolve_target(args: &Args) -> Result<(Repo, Option<u64>)> {
         return Ok((target.repo.clone(), None));
     }
     if args.demo {
-        return Ok(("example/demo".parse()?, Some(42)));
+        return Ok(("example/demo".parse()?, Some(args.pr.unwrap_or(42))));
     }
     let target = args
         .repository

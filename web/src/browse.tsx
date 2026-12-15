@@ -118,7 +118,14 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
                 Open pull request <ArrowRight />
               </button>
             )}
-            <MarkdownText text={item.body || "No description."} />
+            <MarkdownText
+              text={item.body || "No description."}
+              media={
+                issue
+                  ? undefined
+                  : { origin: route.origin, repo: route.repo, head: item.head, images: item.images }
+              }
+            />
             {issue && (
               <IssueThread
                 key={item.number}

@@ -36,6 +36,7 @@ export type Activity = {
 }
 export type Check = { name: string; status: string; output?: string; run?: number; job?: number }
 export type PR = {
+  images?: Record<string, string>
   repo: string
   number: number
   author: string
@@ -79,6 +80,8 @@ export type Draft = {
   replies: Record<string, string>
 }
 export type Item = {
+  images?: PR["images"]
+  head?: string
   number: number
   title: string
   author: string

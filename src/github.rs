@@ -12,6 +12,7 @@ mod ci;
 pub(crate) mod ci_logs;
 mod ci_reconstruct;
 mod conversation;
+mod images;
 mod stack;
 mod threads;
 
@@ -117,10 +118,25 @@ impl Api for GhApi {
         }
     }
     fn request(&self, endpoint: &str, payload: Option<Value>) -> Result<Value> {
-        let mut args = vec![
-            "api".to_string(),
-            "--hostname".into(),
-            self.host.clone(),
+        self.request_with_timeout(endpoint, payload, Duration::from_secs(45))
+    }
+}
+impl GhApi {
+    fn request_with_timeout(
+        &self,
+        endpoint: &str,
+        payload: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let mut args = vec!["api".to_string()];
+        // The managed CLI already routes the default GitHub.com transport.
+        // Passing its proxy name as a GHES hostname selects the wrong API.
+        if self.host != "git-agent-proxy.perplexity.ai"
+            || std::env::var("GH_HOST").as_deref() != Ok(self.host.as_str())
+        {
+            args.extend(["--hostname".into(), self.host.clone()]);
+        }
+        args.extend([
             "-H".into(),
             "Accept: application/vnd.github+json".into(),
             "-H".into(),
@@ -134,7 +150,7 @@ impl Api for GhApi {
                 "X-GitHub-Api-Version: 2022-11-28".into()
             },
             endpoint.into(),
-        ];
+        ]);
         if payload.is_some() {
             args.extend([
                 "--method".into(),
@@ -144,16 +160,9 @@ impl Api for GhApi {
             ]);
         }
         let input = payload.map(|p| serde_json::to_vec(&p)).transpose()?;
-        let bytes = run_gh(
-            &args,
-            input.as_deref(),
-            &self.cancel,
-            Duration::from_secs(45),
-        )?;
+        let bytes = run_gh(&args, input.as_deref(), &self.cancel, timeout)?;
         serde_json::from_slice(&bytes).context("GitHub returned invalid JSON")
     }
-}
-impl GhApi {
     fn log_command(&self, endpoint: &str) -> Command {
         let mut command = Command::new("gh");
         command

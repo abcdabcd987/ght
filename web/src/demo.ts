@@ -1,4 +1,5 @@
 import { sample, type RemoteFile, type PR, type Item } from "./types"
+import readPath from "./cache-read.svg?raw"
 function file(filename: string, lines: string[], at = 1, context = ""): RemoteFile {
   const additions = lines.filter((l) => l.startsWith("+")).length,
     deletions = lines.filter((l) => l.startsWith("-")).length
@@ -196,7 +197,8 @@ export const demoPulls: Item[] = [
     number: 129,
     title: "Expose cache hit metrics",
     author: "maya",
-    body: "Report fresh, stale, and missed reads separately.",
+    body: "Report fresh, stale, and missed reads separately.\n\n![Cache read timeline](cache-read.svg)",
+    images: { "cache-read.svg": "data:image/svg+xml;base64," + btoa(readPath) },
     state: "Draft",
     date: ago(64),
   },

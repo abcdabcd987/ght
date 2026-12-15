@@ -60,9 +60,21 @@ ght OWNER/REPO --pr 123 --no-local-git
   Header-only views are read-only until the validated diff arrives.
 - Rendered Markdown descriptions/discussion, including tables, and a raw toggle.
 - Basic embedded HTML (paragraphs, breaks, emphasis, lists, tables, links and
-  expanded details/summary) uses an inert HTML parser. No CSS/JavaScript, image
-  downloads or browser layout. Fenced/inline code stays literal; raw mode retains
+  expanded details/summary) uses an inert HTML parser. No CSS/JavaScript or
+  browser layout. Fenced/inline code stays literal; raw mode retains
   the original markup. CRLF prose is normalized without enabling terminal controls.
+- **Description images:** Try `ght --demo --pr 43` in a direct Kitty session.
+  Markdown and HTML images get inline previews as they load. Reserved space keeps
+  the diff still. Press `m` for raw markup or `Ctrl+r` to refresh. Other terminals,
+  tmux and screen keep the text view without downloading previews. The
+  [web reader](web/README.md) also supports click-to-enlarge.
+  On GitHub.com, existing `gh` access resolves private user attachments from
+  the rendered PR and simple repository paths at the PR head. GitHub image
+  hosts are supported, not arbitrary third-party hosts. Native reads keep up to
+  eight distinct images (4 MiB each, 12 MiB total) and share a 30-second read
+  budget. Previews support PNG, JPEG, GIF, WebP and SVG. Animated images show
+  one frame. SVG rendering ignores external or nested images, and skips
+  filters, patterns and excessively deep documents.
 - Activity and the sidebar group review → original inline comment → replies.
   Replies stay with their original thread even when posted in a later review;
   recorded diff context appears once per attached thread. Thread roots use their
@@ -639,7 +651,7 @@ Keep archives until you have verified the outcome.
   Use `h/l` to read wider tables. Mixed HTML tables reserve readable text widths
   before distributing remaining space; complex HTML retains the parser's
   fallback rather than claiming browser/CSS layout parity.
-- No source-aware clipboard, images, remote reviewed marks, or per-PR resume store.
+- No images in activity comments, remote reviewed marks, or per-PR resume store.
 - `/` searches the loaded PR page, not the draft overview; `Ctrl+f` searches the
   exact head tree.
 - API commands have a 45-second timeout and a 64 MiB output limit. Unix process-group

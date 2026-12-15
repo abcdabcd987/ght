@@ -756,6 +756,74 @@ main,
 .markdown > * + * {
   margin-top: 12px;
 }
+.markdown .prImage {
+  display: inline-flex;
+  vertical-align: middle;
+  position: relative;
+  cursor: zoom-in;
+  height: auto;
+  max-width: 100%;
+  padding: 0;
+  margin: 5px 0;
+  border: 1px solid var(--edge);
+  background: var(--panel);
+  overflow: hidden;
+}
+.prImage img {
+  display: block;
+  object-fit: contain;
+  max-width: 100%;
+  max-height: min(46vh, 440px);
+}
+.prImage svg {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  padding: 5px;
+  width: 27px;
+  height: 27px;
+  background: var(--soft);
+  border-radius: 5px;
+  opacity: 0;
+}
+.prImage:is(:hover, :focus-visible) svg {
+  opacity: 1;
+}
+.unavailable,
+.seeImage {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--mid);
+  font-size: 13px;
+  white-space: normal;
+}
+dialog.imageZoom {
+  padding: 0;
+  border: none;
+  background: transparent;
+  width: max-content;
+  max-width: 96vw;
+  max-height: 96dvh;
+  box-shadow: none;
+  cursor: zoom-out;
+}
+.imageZoom::backdrop {
+  background: #080a10eb;
+}
+.imageZoom img {
+  display: block;
+  width: min(96vw, 1600px);
+  max-width: 96vw;
+  max-height: 94dvh;
+  object-fit: contain;
+}
+.imageZoom button.icon {
+  position: fixed;
+  right: 12px;
+  top: 12px;
+  background: var(--panel);
+}
 .markdown code {
   background: var(--soft);
   padding: 1px 4px;

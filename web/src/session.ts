@@ -32,7 +32,7 @@ export function useSession(route: Route, refresh: number, cache: boolean | undef
         })),
       }
       const files: FileInfo[] = []
-      await reader.call("start", { ...pr, files: [], activity: [] })
+      await reader.call("start", { ...pr, images: undefined, files: [], activity: [] })
       for (const file of pr.files) {
         if (signal.aborted) return
         if (files.length % 50 === 0)

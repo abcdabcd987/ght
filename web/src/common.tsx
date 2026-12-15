@@ -1,6 +1,7 @@
-import { useEffect, useRef, type ReactNode } from "react"
+import { memo, useEffect, useRef, type ReactNode } from "react"
 import Markdown from "react-markdown"
 import gfm from "remark-gfm"
+import { descriptionImages, DescriptionImage, type Media } from "./description"
 import { X, CheckCircle2, CircleDashed, XCircle, GitPullRequest, GitMerge, CircleDot } from "lucide-react"
 export function age(iso?: string) {
   if (!iso) return ""
@@ -39,29 +40,50 @@ export function Avatar({ login }: { login: string }) {
     </svg>
   )
 }
-export function MarkdownText({ text }: { text: string }) {
-  return (
-    <div className="markdown">
-      <Markdown
-        remarkPlugins={[gfm]}
-        skipHtml
-        components={{
-          img: ({ alt }) => <span>{alt || "[image]"}</span>,
-          a: ({ href, children }) =>
-            href?.startsWith("https://") ? (
-              <a href={href} rel="noopener noreferrer" target="_blank">
-                {children}
-              </a>
-            ) : (
-              <span>{children}</span>
-            ),
-        }}
-      >
-        {text}
-      </Markdown>
-    </div>
-  )
-}
+export const MarkdownText = memo(
+  function MarkdownText({ text, media }: { text: string; media?: Media }) {
+    return (
+      <div className="markdown">
+        <Markdown
+          remarkPlugins={media ? [gfm, descriptionImages] : [gfm]}
+          skipHtml
+          components={{
+            img: ({ alt, src, width, node }) =>
+              media && typeof src === "string" ? (
+                <DescriptionImage
+                  key={src}
+                  src={src}
+                  alt={alt || "Image"}
+                  media={media}
+                  width={width}
+                  defer={!!node?.properties["data-defer-image"]}
+                />
+              ) : (
+                <span>{alt || "[image]"}</span>
+              ),
+            a: ({ href, children, node }) =>
+              href?.startsWith("https://") &&
+              !(media && node?.children.some((n) => n.type === "element" && n.tagName === "img")) ? (
+                <a href={href} rel="noopener noreferrer" target="_blank">
+                  {children}
+                </a>
+              ) : (
+                <span>{children}</span>
+              ),
+          }}
+        >
+          {text}
+        </Markdown>
+      </div>
+    )
+  },
+  (a, b) =>
+    a.text === b.text &&
+    a.media?.origin === b.media?.origin &&
+    a.media?.repo === b.media?.repo &&
+    a.media?.head === b.media?.head &&
+    a.media?.images === b.media?.images,
+)
 export function Status({ value }: { value: string }) {
   if (["success", "passed", "neutral"].includes(value)) return <CheckCircle2 className="green" />
   if (["failure", "timed_out", "cancelled", "action_required"].includes(value))

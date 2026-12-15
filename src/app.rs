@@ -27,11 +27,17 @@ pub struct WorkerActivity {
     pub local_worker: bool,
     pub ci_worker: bool,
     pub stack_worker: bool,
+    pub picture_worker: bool,
     pub web_worker: bool,
 }
 impl WorkerActivity {
     pub fn any(self) -> bool {
-        self.api_job || self.local_worker || self.ci_worker || self.stack_worker || self.web_worker
+        self.api_job
+            || self.local_worker
+            || self.ci_worker
+            || self.stack_worker
+            || self.web_worker
+            || self.picture_worker
     }
 }
 
@@ -103,6 +109,7 @@ pub struct ReviewDialog {
 }
 
 pub struct App {
+    pub pictures: crate::pictures::Layout,
     pub navigation: crate::navigation::State,
     pub stack: crate::stack::State,
     pub selection: crate::selection::State,
@@ -194,6 +201,7 @@ impl App {
             }
         };
         Self {
+            pictures: Default::default(),
             navigation: crate::navigation::State {
                 url_transport: true,
                 ..Default::default()
@@ -826,7 +834,15 @@ impl App {
             folded: self.folded.clone(),
         }
     }
-    fn install_rows(&mut self, rows: Vec<DocRow>, source: usize, band: usize) {
+    fn install_rows(&mut self, mut rows: Vec<DocRow>, source: usize, band: usize) {
+        self.pictures.reserve(
+            &self.repo,
+            self.pr
+                .as_ref()
+                .filter(|_| self.prefs.markdown)
+                .map(|p| &p.summary),
+            &mut rows,
+        );
         // An intentionally selected empty split half still has a source-backed
         // row identity. Preserve that row, not a numeric offset, without
         // granting an anchor to the selected blank half or changing its side.
@@ -2436,6 +2452,7 @@ impl App {
                 !self.unsaved,
                 "save/export the unsaved draft before refreshing"
             );
+            self.pictures.refresh();
             return Ok(Some(self.retry_load.map(Effect::Load).unwrap_or_else(
                 || {
                     if self.page == Page::Review {

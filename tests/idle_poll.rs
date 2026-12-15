@@ -167,6 +167,10 @@ fn active_workers_pending_syntax_and_interactive_wait_use_responsive_cadence() {
             ..Default::default()
         },
         WorkerActivity {
+            picture_worker: true,
+            ..Default::default()
+        },
+        WorkerActivity {
             web_worker: true,
             ..Default::default()
         },

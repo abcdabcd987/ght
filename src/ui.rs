@@ -93,7 +93,7 @@ fn pane<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme, sidebar: b
         .border_style(Style::default().fg(rgb(theme.separator())))
         .style(Style::default().bg(rgb(if sidebar { theme.panel } else { theme.bg })))
 }
-fn canonical_keys_available(app: &App) -> bool {
+pub(crate) fn canonical_keys_available(app: &App) -> bool {
     app.ci.view.is_none()
         && app.navigation.dialog.is_none()
         && !app.stack.popup

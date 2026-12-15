@@ -25,7 +25,7 @@ const item = z.object({
   merged_at: str.nullish(),
   created_at: str,
   pull_request: z.unknown().optional(),
-  head: z.object({ ref: str }).optional(),
+  head: z.object({ ref: str, sha: sha.optional() }).optional(),
   base: z.object({ ref: str }).optional(),
 })
 const revision = z.object({ ref: str, sha })
@@ -73,6 +73,7 @@ const activityItem = z.object({
   commit: str.optional(),
 })
 const snapshot = z.object({
+  images: z.record(str, str).optional(),
   version: z.literal(1),
   repo: str,
   number: num.positive().max(4294967295),
@@ -193,6 +194,7 @@ export async function get(repo: string, path: string, signal: AbortSignal, limit
 }
 function toItem(p: z.infer<typeof item>): Item {
   return {
+    head: p.head?.sha,
     title: p.title,
     number: p.number,
     author: p.user?.login ?? "deleted",

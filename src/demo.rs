@@ -11,6 +11,9 @@ pub fn pull_request_at(repo: &Repo, number: u64) -> PullRequest {
         pr.summary.head_sha = format!("{number:040x}");
         pr.summary.title = format!("Cache layer {number}: independent stack change");
         pr.discussion.clear();
+        if number == 43 {
+            pr.summary.body = "Report fresh, stale, and missed reads separately.\n\n![Cache read timeline](cache-read.svg)".into();
+        }
     }
     if let Some(stack) = crate::stack::demo(number) {
         pr.context.state = stack

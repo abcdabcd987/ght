@@ -9,6 +9,15 @@ use serde_json::json;
 use std::{io::Read, path::Path};
 
 pub fn snapshot(repo: &Repo, pr: &PullRequest, path: &Path) -> Result<()> {
+    snapshot_with_images(repo, pr, path, &Default::default())
+}
+
+pub fn snapshot_with_images(
+    repo: &Repo,
+    pr: &PullRequest,
+    path: &Path,
+    images: &crate::description::Images,
+) -> Result<()> {
     let s = &pr.summary;
     let c = &pr.context;
     let files = pr
@@ -52,12 +61,18 @@ pub fn snapshot(repo: &Repo, pr: &PullRequest, path: &Path) -> Result<()> {
             value
         })
         .collect::<Vec<_>>();
-    let data = json!({
+    let mut data = json!({
         "version":1, "repo":repo.to_string(), "number":s.number, "title":s.title,
         "author":s.author, "body":s.body, "head":s.head_sha, "base":pr.base_sha,
         "branch":c.head_branch,"target":c.base_branch, "state":c.state,
         "total":c.changed_files, "files":files, "activity":activity, "warnings":pr.warnings,
     });
+    // Reserve the review first. An oversized image never breaks a readable PR.
+    if !images.0.is_empty() {
+        let used = serde_json::to_vec(&data)?.len();
+        let budget = (32_usize * 1024 * 1024).saturating_sub(used + 32);
+        data["images"] = json!(images.embedded(&s.body, budget));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

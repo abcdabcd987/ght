@@ -499,7 +499,12 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
                 >
                   {b.type === "intro" ? (
                     <div className="intro">
-                      {pr.body && <MarkdownText text={pr.body} />}
+                      {pr.body && (
+                        <MarkdownText
+                          text={pr.body}
+                          media={{ origin: route.origin, repo: pr.repo, head: pr.head, images: pr.images }}
+                        />
+                      )}
                       <div className="row wrap signals">
                         {route.origin !== "snapshot" && (
                           <button
