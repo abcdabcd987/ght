@@ -1,0 +1,282 @@
+import { test, expect, type Page } from "@playwright/test"
+import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+const snapshot = {
+  version: 1,
+  repo: "test/fixture",
+  number: 21,
+  author: "reviewer",
+  title: "Unicode review",
+  head: "abc",
+  base: "def",
+  state: "Open",
+  body: "Example",
+  warnings: [],
+  activity: [],
+  files: [
+    {
+      filename: "src/one.rs",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch: "@@ -18 +18 @@\n-old\n+new",
+    },
+  ],
+}
+const open = async (page: Page, route: string) => {
+  await page.locator(".goto").click()
+  await page.getByLabel("Repository or URL").fill(route)
+  await page.getByRole("button", { name: "Open", exact: true }).click()
+}
+async function load(page: Page, doc: unknown) {
+  await page.locator(".goto").click()
+  await page.locator("dialog input[type=file]").setInputFiles({
+    name: "pr.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(doc)),
+  })
+}
+test.beforeEach(async ({ page }) => {
+  await page.goto("/")
+  await expect(page.locator(".source").first()).toContainText("pub async")
+})
+test("review keeps line side, staged text, decision, and viewed progress across reload", async ({
+  page,
+}) => {
+  await page.getByTitle("Comment on left 44").click()
+  await expect(page.getByPlaceholder("Write an inline comment…")).toBeFocused()
+  await page.keyboard.type("Boundary?")
+  await expect(page.getByPlaceholder("Write an inline comment…")).toHaveValue("Boundary?")
+  await page.getByPlaceholder("Write an inline comment…").fill("检查缓存\nsecond line")
+  await page.getByText("Stage comment").click()
+  await page.getByLabel("Mark src/cache/store.rs viewed").click()
+  await page.keyboard.press("r")
+  await page.locator("dialog textarea").fill("Please check the boundary.")
+  await page.getByText("Request changes").click()
+  await expect(page.locator(".receipt")).toContainText("saved")
+  await page.keyboard.press("Escape")
+  await page.reload()
+  await expect(page.getByLabel("Mark src/cache/store.rs viewed")).toBeChecked()
+  await page.keyboard.press("r")
+  await expect(page.locator("dialog textarea")).toHaveValue("Please check the boundary.")
+  const downloaded = page.waitForEvent("download")
+  await page.getByText("Export review").click()
+  const data = JSON.parse(readFileSync(await (await downloaded).path(), "utf8"))
+  expect(data.decision).toBe("RequestChanges")
+  expect(data.comments).toEqual([
+    [
+      { head_sha: data.head, base_sha: data.base, side: "LEFT", line: 44, path: "src/cache/store.rs" },
+      "检查缓存\nsecond line",
+    ],
+  ])
+})
+test("same profile write conflict does not overwrite or hide either writer", async ({ context, page }) => {
+  const b = await context.newPage()
+  await b.goto("/")
+  await b.waitForSelector(".source")
+  await page.keyboard.press("r")
+  await b.keyboard.press("r")
+  await page.locator("dialog textarea").fill("first")
+  await expect(page.locator(".receipt")).toHaveText("Draft saved")
+  await b.locator("dialog textarea").fill("second")
+  await expect(b.locator(".receipt")).toContainText("Conflict")
+  await expect(b.locator("dialog textarea")).toHaveValue("second")
+  await page.reload()
+  await page.waitForSelector(".source")
+  await page.keyboard.press("r")
+  await expect(page.locator("dialog textarea")).toHaveValue("first")
+})
+test("file jump, search, focus, stack, split and narrow layout", async ({ page }) => {
+  await page.getByTitle("README.md", { exact: true }).click()
+  await expect(page.locator(".fileRow.active")).toContainText("README.md")
+  await page.keyboard.press("v")
+  await expect(page.getByLabel("Mark README.md viewed")).toBeChecked()
+  await page.keyboard.press("Home")
+  await page.keyboard.press("2")
+  await expect(page.locator(".split").first()).toBeVisible()
+  await page.keyboard.press("/")
+  await page.getByLabel("Find in changes").fill("entries.remove")
+  await page.keyboard.press("Enter")
+  await expect(page.locator(".cell.selected")).toContainText("entries.remove")
+  await page.keyboard.press("Escape")
+  await page.keyboard.press("d")
+  await expect(page.locator(".metadata")).toHaveCount(0)
+  await page.getByTitle("PR stack").click()
+  await page.locator("dialog").getByText("Expose cache hit metrics").click()
+  await expect(page.locator("h1")).toContainText("#129")
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByTitle("Toggle file tree (b)").click()
+  await expect(page.locator(".tree")).toBeVisible()
+  await page.locator(".tree").getByTitle("src/metrics.rs", { exact: true }).click()
+  await expect(page.locator(".tree")).toHaveCount(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  await expect(page.locator("footer")).toBeInViewport()
+})
+test("read-only example routes show real selectable content", async ({ page }) => {
+  await page.getByText("Activity (3)").click()
+  await page.getByText("Reply", { exact: true }).first().click()
+  await page.getByPlaceholder("Reply draft (local only)…").fill("draft")
+  await page.getByText("6 checks passed").click()
+  await page.locator("dialog").getByText("Clippy").click()
+  await expect(page.locator(".plain")).toContainText("Running Clippy")
+  await page.getByRole("button", { name: "Issues", exact: true }).click()
+  await page.locator(".item").last().click()
+  await expect(page.locator("article")).toContainText("configuration example")
+  await page.getByRole("button", { name: "Code", exact: true }).click()
+  await page.getByText("README.md").click()
+  await expect(page.locator("pre")).toContainText("Expired entries")
+})
+test("snapshot loading never fetches a private repository and binds drafts to revisions", async ({
+  page,
+}) => {
+  const api: string[] = []
+  page.on("request", (req) => {
+    if (req.url().includes("api.github.com")) api.push(req.url())
+  })
+  await load(page, snapshot)
+  await expect(page.locator("h1")).toContainText("Unicode review")
+  await page.getByTitle("Comment on right 18").click()
+  await page.locator(".inlineDraft textarea").fill("Private text")
+  await page.getByText("Stage comment").click()
+  await expect(page.locator(".receipt")).toContainText("saved")
+  await load(page, { ...snapshot, head: "changed" })
+  await expect(page.locator(".sha")).toContainText("changed")
+  await expect(page.locator(".inlineDraft")).toHaveCount(0)
+  await load(page, snapshot)
+  await expect(page.locator(".inlineDraft")).toContainText("Private text")
+  expect(api).toEqual([])
+})
+test("million-row comparison mounts a bounded window and finds the final source line", async ({ page }) => {
+  test.setTimeout(60000)
+  const N = 1000000
+  const patch = "@@ -0,0 +1," + N + " @@\n" + "+a\n".repeat(N - 1) + "+last needle"
+  await load(page, {
+    ...snapshot,
+    files: [{ filename: "large.txt", status: "added", additions: N, deletions: 0, patch }],
+  })
+  await expect(page.locator("h1")).toContainText("Unicode review", { timeout: 30000 })
+  await page.keyboard.press("/")
+  await page.getByLabel("Find in changes").fill("last needle")
+  await page.keyboard.press("Enter")
+  await expect(page.locator(".cell.selected")).toContainText("1000000", { timeout: 15000 })
+  await expect(page.locator(".cell.selected")).toBeInViewport()
+  expect(await page.locator(".source").count()).toBeLessThan(600)
+})
+test("stale and failed REST reads cannot take over; fallback uses exact Git blobs without anchors", async ({
+  page,
+}) => {
+  const head = "1".repeat(40),
+    base = "2".repeat(40),
+    old = "3".repeat(40)
+  const id = (s: string) =>
+    createHash("sha1")
+      .update("blob " + s.length + "\0" + s)
+      .digest("hex")
+  const info = {
+    number: 21,
+    user: { login: "x" },
+    title: "Public fixture",
+    body: "Hello",
+    state: "open",
+    created_at: "2026-01-01",
+    changed_files: 1,
+    head: { sha: head, ref: "topic" },
+    base: { sha: base, ref: "main", repo: { full_name: "test/fixture" } },
+  }
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  let fail = false
+  await page.route("https://api.github.com/**", async (route) => {
+    const url = new URL(route.request().url()),
+      path = url.pathname.split("fixture/")[1]
+    if (path === "pulls/22") {
+      await gate
+      await route.fulfill({ json: { ...info, number: 22, title: "Late result" } })
+      return
+    }
+    if (fail) {
+      await route.fulfill({ status: 403 })
+      return
+    }
+    const raw = url.searchParams.get("ref") === old ? "before\n" : "after\n"
+    const content = path.endsWith(id("before\n")) ? "before\n" : "after\n"
+    const json =
+      path === "pulls/21"
+        ? info
+        : path.endsWith("/files")
+          ? [{ filename: "file.txt", status: "modified", additions: 1, deletions: 1 }]
+          : path.startsWith("compare/")
+            ? { merge_base_commit: { sha: old } }
+            : path === "contents/file.txt"
+              ? { type: "file", path: "file.txt", sha: id(raw), size: raw.length }
+              : path.startsWith("git/blobs/")
+                ? {
+                    size: content.length,
+                    content: Buffer.from(content).toString("base64"),
+                    encoding: "base64",
+                  }
+                : path.endsWith("check-runs")
+                  ? { total_count: 0, check_runs: [] }
+                  : []
+    await route.fulfill({ json })
+  })
+  await open(page, "test/fixture#22")
+  await expect(page.locator("main")).toContainText("Loading pull request")
+  await open(page, "test/fixture#21")
+  release()
+  await expect(page.locator(".plain")).toContainText("@@ -1")
+  await expect(page.locator(".plain")).toContainText("+after")
+  await expect(page.locator(".plus")).toHaveCount(0)
+  await expect(page.locator("h1")).toContainText("Public fixture")
+  fail = true
+  await page.getByTitle("Refresh (Shift+R)").click()
+  await expect(page.locator("main")).toContainText("previous comparison")
+  await expect(page.locator(".plain")).toContainText("+after")
+  await page.reload()
+  await expect(page.locator("h1")).toContainText("Public fixture")
+  await expect(page.locator(".intro")).toContainText("Cached comparison")
+  await expect(page.locator(".receipt")).not.toContainText("Loading")
+})
+test("unknown storage survives editing without an overwrite", async ({ page }) => {
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve) => {
+      const q = indexedDB.open("ght-user")
+      q.onsuccess = () => resolve(q.result)
+    })
+    const tx = db.transaction("records", "readwrite")
+    tx.objectStore("records").put('{"v":99}', "settings")
+    await new Promise<void>((r) => (tx.oncomplete = () => r()))
+    db.close()
+  })
+  await page.reload()
+  await page.getByTitle("Settings (,)").click()
+  await expect(page.locator("dialog")).toContainText("Unreadable")
+  await page.locator("dialog select").selectOption("light")
+  await page.reload()
+  await page.getByTitle("Settings (,)").click()
+  await expect(page.locator("dialog")).toContainText("Unreadable")
+  await expect(page.locator("dialog select")).toHaveValue("dark")
+})
+test("moved head while reading is rejected instead of silently mixing patches", async ({ page }) => {
+  let head = "1".repeat(40)
+  await page.route("https://api.github.com/**", async (route) => {
+    const file = route.request().url().includes("/files?")
+    const json = file
+      ? snapshot.files
+      : {
+          number: 21,
+          user: { login: "x" },
+          title: "Never install this",
+          state: "open",
+          created_at: "2026-01-01",
+          changed_files: 1,
+          head: { sha: head, ref: "topic" },
+          base: { sha: "3".repeat(40), ref: "main", repo: { full_name: "test/fixture" } },
+        }
+    if (file) head = "2".repeat(40)
+    await route.fulfill({ json })
+  })
+  await open(page, "test/fixture#21")
+  await expect(page.getByRole("alert")).toContainText("Comparison changed")
+  await expect(page.locator(".source")).toHaveCount(0)
+})

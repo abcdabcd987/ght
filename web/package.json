@@ -1,0 +1,34 @@
+{
+  "name": "ght-browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "cargo build --locked --release --manifest-path core/Cargo.toml --target wasm32-unknown-unknown -j 2 && wasm-bindgen core/target/wasm32-unknown-unknown/release/ght_web.wasm --out-dir pkg --target web",
+    "dev": "vite",
+    "build": "npm run wasm && tsc --noEmit && vite build --base=./",
+    "test": "playwright test",
+    "format": "prettier --write src tests *.ts index.html",
+    "format:check": "prettier --check src tests *.ts index.html"
+  },
+  "dependencies": {
+    "@fontsource-variable/ibm-plex-sans": "^5.2.0",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "@tanstack/react-virtual": "^3.15.0",
+    "diff": "^9.0.0",
+    "highlight.js": "^11.11.1",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "prettier": "^3.7.0",
+    "typescript": "~5.9.3",
+    "vite": "^8.0.0"
+  }
+}

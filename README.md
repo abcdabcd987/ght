@@ -1,7 +1,11 @@
 # ght
 
-A small Rust terminal client for reading and reviewing GitHub pull requests.
+A Rust terminal client and [browser/WASM reader](web/README.md) for reviewing GitHub pull requests.
 This is an **iterating prototype**, not the whole [product specification](docs/000-index.md).
+
+The browser opens public GitHub content directly and supports locally saved review drafts.
+For private reviews, use the [localhost snapshot and native handoff](web/README.md#private-reviews-and-native-handoff).
+Browser navigation and draft export never post to GitHub.
 
 ## Try it
 

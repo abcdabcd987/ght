@@ -1,0 +1,62 @@
+# ght for the browser
+
+The browser opens a working, offline example. Press **g** (or use Go to) to enter a public `owner/repo`, `owner/repo#123`, GitHub pull request, issue, Actions run or job URL. The app makes anonymous GET requests directly to GitHub. No remote terminal, GitHub token field, or credential proxy is involved.
+
+## Run a trusted local build
+
+Install a current Rust toolchain and Node.js (Node 24 in CI). Use the exact wasm-bindgen CLI version pinned by [core/Cargo.toml](core/Cargo.toml). From this directory:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version '=0.2.129' --locked
+npm ci
+npm run build
+npx vite preview --host 127.0.0.1 --port 4173 --strictPort
+```
+
+Visit [the local preview](http://127.0.0.1:4173). For development, run `npm run wasm` after Rust changes and `npm run dev` for Vite. Serve only `dist/` for static deployment. Keep the origin (including port) stable to reuse drafts.
+
+## Read and review
+
+- **Navigate:** Select a PR for a preview, then open it. Use the file tree, `f` to filter paths, `/` to search loaded patches, `n` / `N` to repeat, and `j` / `k` to move through lines. Use `1` / `2` for unified/split, `b` to show files, `d` for diff focus, and `v` to toggle local progress. Press `?` for the key guide, `,` for settings.
+- **Draft:** Click the + on a line or select it and press `c`. Stage individual comments. The review popup (`r`) holds the overall message, decision, staged lines, backup and handoff. Conversation notes, replies and unstaged comments stay separate; they are included in the backup, not the native review. A backup is recovery JSON, not a file to feed to the native importer.
+- **Storage:** Drafts, reviewed files and settings use IndexedDB. Drafts are scoped to source, repository, PR, head and base. A new comparison starts fresh, including viewed marks; use Older drafts to recover earlier text. Compare-and-swap preserves an existing record if another tab writes first. Unreadable data is never replaced. Site data is browser-managed, not a permanent backup. If the footer says Session only, Conflict or Unreadable, use **Review → Save backup** before leaving. Browser downloads may contain private text and source.
+- **Cache:** OPFS stores at most 32 MiB of verified public Git blobs plus the last eligible public comparison up to 8 MiB. The latter can be read on network failure with a cache timestamp, without claiming fresh checks or activity. Settings can disable future caching, request persistent browser storage, clear downloads without touching reviews, or export/import the same settings as JSON. Embedded pages may have neither IndexedDB nor OPFS. Offline example means no GitHub access is needed after the app loads, not an installable offline site.
+
+## Private reviews and native handoff
+
+Build the [native client](../README.md) from the same revision. Only open private snapshots in your own trusted localhost build. The hosted preview has no snapshot picker. Use a private directory outside the repository and outside any served folder.
+
+```sh
+ght OWNER/REPO --pr 123 --web-snapshot pr.json
+# In localhost ght: Go to → Open local snapshot → choose pr.json.
+# Compose and stage comments, then Review → Export review.
+ght OWNER/REPO --pr 123 --import-web-review review-123.json
+ght OWNER/REPO --pr 123
+```
+
+The CLI uses existing GitHub CLI access. The snapshot includes PR metadata, discussion and API patches; it is not a checkout. Opening one makes no repository requests. Native import re-reads the PR, checks both revisions and every staged source anchor, and saves only a new draft. It refuses an existing draft or journal; use a separate `--state-dir` for both import and subsequent native review if needed. Reinspect the draft and choose the decision again in the terminal. Neither file operation publishes anything. Never put these files under `dist/` or commit them.
+
+To try the round trip without network access, use `ght --demo --web-snapshot example.json`, export from the localhost reader, then `ght --demo --state-dir ./test-state --import-web-review review-42.json`. This is the native fixture, distinct from the browser's built-in example.
+
+## Architecture and current limits
+
+- **Rust:** [core](core/src/lib.rs) compiles the native domain, CI summary and GitHub patch validator into a worker-owned WASM comparison. It validates destination identities, hunk counts and source anchors, pages rows to the renderer, searches and checks review proposals. The JS transport never decides publication eligibility. No second GitHub writer exists.
+- **Rendering:** React uses semantic HTML, normal textareas, Markdown without raw HTML or remote images, and a virtualized list of 64-row source blocks plus neighboring blocks. Highlighting follows plain text in the worker, with up to 96 preceding patch lines per side input and size cutoffs. Split alignment is local to each block. Selection copying filters out decorations and the opposite pane within the mounted area, not arbitrary ranges across unmounted blocks. The full parsed comparison still occupies worker memory.
+- **Bounds:** Public reads validate head and base again after file pagination. At most 3,000 files, 32 Mi code units of patch text, 16 MiB per parsed patch and 1.2 million parsed rows are attempted. Snapshots are limited to 32 MiB, native review imports to 2 MiB. Missing or invalid patches are labeled. For visible public files, the reader attempts a bounded, read-only comparison of Git blobs at the merge base and head, with a 1 MiB UTF-8 limit per blob. Only complete original API patches grant anchors. There is no browser-local pack engine, worktree, full clone, or guarantee of recovering every file in an API-truncated comparison.
+- **GitHub:** Public lists are bounded first pages. Stack candidates are branch-name matches, not proven dependencies. Actions displays run, attempt, job, step status and available check output. Direct whole-job text responses stream up to 2 MiB; redirects, authorization requirements and CORS can prevent log access. There is a GitHub link, not native per-step log or live-stream parity. No direct private login or browser publishing. An authenticated gateway still needs the [D12 trust decision](../docs/questions/001-decision-register.md).
+- **Qualification:** Tested in Chromium 147 on Linux at desktop and phone-sized viewports. The synthetic million-line test opens a single added file of short lines, finds its final line and checks that fewer than 600 source nodes are mounted. This is not a Linux-scale clone, arbitrary-line-length, memory ceiling or cross-browser performance claim.
+
+## Verify
+
+```sh
+cargo fmt --manifest-path core/Cargo.toml --check
+cargo clippy --manifest-path core/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path core/Cargo.toml --locked
+npm run format:check
+npm run build
+npx playwright install chromium
+npm test
+```
+
+The browser suite uses the built site, isolated browser storage and fixture HTTP responses, not live publication. The native handoff tests run under the root Cargo suite.
