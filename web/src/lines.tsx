@@ -18,6 +18,7 @@ type Props = {
   idx: number
   file: FileInfo
   start: number
+  pendingHeight: number
   prefs: Prefs
   cursor?: Cursor
   choose: (c: Cursor) => void
@@ -51,6 +52,7 @@ export function Lines({
   idx,
   file,
   start,
+  pendingHeight,
   prefs,
   cursor,
   choose,
@@ -96,7 +98,7 @@ export function Lines({
   if (error) return <Fault error={error} />
   if (!lines)
     return (
-      <div style={{ height: Math.min(chunk, file.count - start) * (prefs.size + 10) }}>
+      <div style={{ height: pendingHeight }}>
         <Busy text="Reading lines…" />
       </div>
     )
@@ -129,16 +131,19 @@ export function Lines({
         ) : (
           <span className="source">{line.text.slice(1)}</span>
         )}
-        <button
-          className="plus"
-          title={"Comment on " + (side ? "left " : "right ") + (side ? line.old_line : line.new_line)}
-          onClick={(e) => {
-            e.stopPropagation()
-            comment(c, line)
-          }}
-        >
-          <Plus />
-        </button>
+        {(side ? line.left : line.right) && (
+          <button
+            className="plus"
+            title={"Comment on " + (side ? "left " : "right ") + (side ? line.old_line : line.new_line)}
+            onClick={(e) => {
+              e.stopPropagation()
+              comment(c, line)
+            }}
+          >
+            <Plus />
+            {selected && <kbd>c</kbd>}
+          </button>
+        )}
       </div>
     )
   }

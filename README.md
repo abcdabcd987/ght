@@ -116,6 +116,8 @@ ght OWNER/REPO --pr 123 --no-local-git
 - Full-width file headers with aligned counts and pinned local review markers:
   `○` unreviewed, `✓` reviewed, `?` unavailable.
   Markers mirror the sidebar's `V` state and stay visible when folded or scrolled.
+  When a file header scrolls out of view, the pane's top border shows the
+  filename above the first visible line or thread, without covering any code.
   Gray hunk/omitted-context bands and shaded missing split cells distinguish
   omitted content from real empty source lines.
 - Within-line changed-fragment emphasis in paired replacements, upright source

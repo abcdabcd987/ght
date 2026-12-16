@@ -141,7 +141,7 @@ export function useRecord<T>(doc: Document<T>) {
   return useSyncExternalStore(doc.subscribe, doc.get)
 }
 export class Library {
-  resume = new Map<string, { top: number; focus: boolean; folds: number[] }>()
+  resume = new Map<string, { top: number; focus: boolean; folds: number[]; activity: boolean }>()
   private db = openRecords("ght-user").catch(() => undefined)
   prefs = new Document<Prefs>(this.db, "settings", defaults, config)
   drafts = new Map<string, Document<Draft>>()

@@ -233,13 +233,8 @@ function App({ initial }: { initial: Access }) {
                   <kbd>k</kbd>Navigate
                 </span>
                 <span>
-                  <kbd>/</kbd>Search
-                </span>
-                <span>
-                  <kbd>d</kbd>Focus diff
-                </span>
-                <span>
-                  <kbd>r</kbd>Review
+                  <kbd>PgUp</kbd>
+                  <kbd>PgDn</kbd>Scroll
                 </span>
               </>
             )}
@@ -306,9 +301,14 @@ function App({ initial }: { initial: Access }) {
                 ["j k", "Move through lines or items"],
                 ["f", "Filter files"],
                 ["b", "Show or hide changed files"],
+                ["Home", "Go to PR description"],
+                ["s", "PR stack"],
                 ["[ ]", "Resize files pane"],
                 ["1 2", "Unified or split diff"],
                 ["d", "Toggle diff focus"],
+                ["w", "Wrap lines"],
+                ["F", "Fold or expand current file"],
+                ["Enter", "Reply or edit a focused comment"],
                 ["/ n N", "Find text, next or previous match"],
                 ["v", "Toggle viewed"],
                 ["c", "Comment on selected line"],

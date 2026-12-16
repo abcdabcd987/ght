@@ -83,8 +83,7 @@ fn pane<'a>(title: impl Into<Line<'a>>, focused: bool, theme: &Theme, sidebar: b
     if focused {
         title.spans.insert(0, Span::raw("▌"));
     }
-    block("", focused, theme)
-        .title(title)
+    block(title, focused, theme)
         .borders(if sidebar {
             Borders::TOP | Borders::RIGHT
         } else {
@@ -199,6 +198,51 @@ fn paint_gap_hint(
         );
     }
 }
+// Use the existing title row rather than covering a selectable source row.
+// Keep the basename on small terminals and never parse the path as a keycap.
+fn file_bar(
+    file: &crate::domain::ChangedFile,
+    width: usize,
+    theme: &Theme,
+    controls: Line<'static>,
+) -> Line<'static> {
+    let path = Line::raw(safe_text(&file.path).replace(['\n', '\t'], " "));
+    let stats = Line::from(vec![
+        Span::styled(
+            format!(" +{}", file.additions),
+            Style::default().fg(rgb(theme.added)),
+        ),
+        Span::styled(
+            format!(" −{} ", file.deletions),
+            Style::default().fg(rgb(theme.removed)),
+        ),
+    ]);
+    let budget = width.saturating_sub(3);
+    let label = budget.saturating_sub(controls.width()).max(budget.min(15));
+    let counts = file.status != "source" && label >= stats.width() + path.width().min(20);
+    let room = label - if counts { stats.width() } else { 0 };
+    let mut title = Line::raw(" ");
+    let offset = if path.width() > room {
+        path.width() - room + 1
+    } else {
+        0
+    };
+    let visible = viewport::window(&path, offset, room, Style::default().fg(rgb(theme.muted)));
+    title.push_span(Span::styled(
+        visible.to_string(),
+        Style::default()
+            .fg(rgb(theme.fg))
+            .add_modifier(Modifier::BOLD),
+    ));
+    if counts {
+        title.spans.extend(stats.spans);
+    } else {
+        title.push_span(" ");
+    }
+    title.spans.extend(controls.spans);
+    title
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     let frozen = app.selection.active();
     if let Some(geometry) = app.selection.render(frame, &app.theme().clone()) {
@@ -519,7 +563,58 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
             }
             (reply_position, inline_row, editor_height)
         };
-        let mut content_title = if !canonical_keys_available(app) {
+        let pinned = app
+            .rows
+            .get(app.content_view.top)
+            .filter(|_| !drafts)
+            .and_then(crate::document::DocRow::pinned_file);
+        let mut content_title = if let Some(file) = pinned
+            && let Some(change) = app.pr.as_ref().and_then(|pr| pr.files.get(file))
+        {
+            let width = geometry.content.width as usize;
+            let mut controls = Line::default();
+            let mut offer = |label| {
+                let action = hints(&theme, label);
+                if controls.width() + action.width() + 18 <= width {
+                    controls.spans.extend(action.spans);
+                }
+            };
+            if canonical_keys_available(app) {
+                if app.focus == Focus::Content && !app.content_view.contains(app.cursor) {
+                    offer(if width >= 40 {
+                        "`z` cursor offscreen "
+                    } else {
+                        "`z` cursor "
+                    });
+                } else if app.action_file() == Some(file) {
+                    if app.focus == Focus::Content && app.can_comment() {
+                        offer("`c` Comment ");
+                    }
+                    offer("`F` fold ");
+                    offer("`V` reviewed ");
+                }
+                offer("`/` search ");
+                if app.focus == Focus::Content
+                    && app.content_view.contains(app.cursor)
+                    && app.action_file() == Some(file)
+                    && let Some(anchor) = app.current_anchor()
+                {
+                    let location = format!(
+                        "{}:{} ",
+                        if anchor.side() == Side::Left {
+                            "L"
+                        } else {
+                            "R"
+                        },
+                        anchor.line()
+                    );
+                    if controls.width() + location.len() + 35 <= width {
+                        controls.spans.insert(0, Span::raw(location));
+                    }
+                }
+            }
+            file_bar(change, width, &theme, controls)
+        } else if !canonical_keys_available(app) {
             Line::raw(" PR page ")
         } else if drafts {
             hints(&theme, " Review drafts · `s` finish review · `A` approve ")
@@ -542,7 +637,7 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
                 },
             )
         };
-        if canonical_keys_available(app) && app.action_file().is_some() {
+        if pinned.is_none() && canonical_keys_available(app) && app.action_file().is_some() {
             content_title
                 .spans
                 .extend(hints(&theme, " · `F` fold · `V` reviewed").spans);
@@ -692,7 +787,7 @@ fn draw_view(frame: &mut Frame, app: &mut App) -> Geometry {
                     && half >= 28
                     && (side.is_some()
                         || reply_position.is_some_and(|(_, placement, _)| {
-                            placement == crate::document::RowPlacement::SplitRight
+                            matches!(placement, crate::document::RowPlacement::SplitRight { .. })
                         }));
                 let area = if split {
                     if side == Some(Side::Left) {
@@ -1195,21 +1290,36 @@ fn draw_local(
             }
         }
         Pane::Document(doc) => {
-            frame.render_widget(
-                Paragraph::new(viewport::window(
-                    &Line::raw(safe_text(&doc.title)),
-                    0,
-                    inner.width as usize,
-                    Style::default().fg(rgb(theme.muted)),
-                )),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
             let first = doc.view.height == 0;
             doc.view
                 .resize(inner.height.saturating_sub(1) as usize, doc.rows.len());
             if first {
                 doc.view.reveal(doc.cursor, doc.rows.len());
             }
+            let mut title = Line::raw(safe_text(&doc.title));
+            if let Some(file) = doc
+                .rows
+                .get(doc.view.top)
+                .and_then(crate::document::DocRow::pinned_file)
+                .and_then(|index| doc.pr.files.get(index))
+            {
+                let path = safe_text(&file.path);
+                if let Some(rest) = doc.title.strip_prefix(&path)
+                    && (rest.starts_with(" · ") || rest.starts_with(" @ "))
+                {
+                    title = Line::raw(safe_text(rest.trim_start()));
+                }
+                title = file_bar(file, inner.width as usize, theme, title);
+            }
+            frame.render_widget(
+                Paragraph::new(viewport::window(
+                    &title,
+                    0,
+                    inner.width as usize,
+                    Style::default().fg(rgb(theme.muted)),
+                )),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
             let code_width = if doc.layout == DiffLayout::Split {
                 inner.width.saturating_sub(1) as usize / 2
             } else {

@@ -40,6 +40,103 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/")
   await expect(page.locator(".source").first()).toContainText("pub async")
 })
+test("compact review pins exactly one live file bar and leaves titles in the document", async ({
+  page,
+}) => {
+  const viewport = page.locator(".viewport")
+  const pinned = page.locator(".pinned .fileHeader")
+  const delta = async () => (await pinned.boundingBox())!.y - (await viewport.boundingBox())!.y
+  expect((await page.locator(".appbar").boundingBox())!.height).toBeLessThanOrEqual(38)
+  expect((await page.locator(".fileRow").first().boundingBox())!.height).toBeLessThanOrEqual(25)
+  expect((await page.locator(".cell").first().boundingBox())!.height).toBeLessThanOrEqual(20)
+  await expect(page.locator(".toolbar kbd")).toHaveText(["b", "s", "1", "2", "w", "/", "d", "r"])
+  await expect(pinned).toHaveCount(0)
+  await viewport.hover()
+  await page.mouse.wheel(0, 360)
+  await expect(pinned).toContainText("src/cache/store.rs")
+  await expect(page.locator(".intro h1")).not.toBeInViewport()
+  await expect.poll(delta).toBe(0)
+  await expect(page.locator(".fileHeader kbd")).toHaveText(["F", "v"])
+  const line = page.getByTitle("Comment on right 51")
+  const lineTop = async () => (await line.boundingBox())!.y
+  const original = await lineTop()
+  for (const hidden of [true, false]) {
+    await page.keyboard.press("d")
+    await expect(page.locator(".intro")).toHaveCount(hidden ? 0 : 1)
+    await expect.poll(lineTop).toBe(original)
+    await expect.poll(delta).toBe(0)
+  }
+  await page.keyboard.press("v")
+  await expect(pinned.getByRole("checkbox")).toBeChecked()
+  await page.getByTitle("src/cache/policy.rs", { exact: true }).filter({ visible: true }).first().click()
+  await expect(pinned).toContainText("src/cache/policy.rs")
+  await expect.poll(delta).toBe(0)
+  await viewport.hover()
+  await page.mouse.wheel(0, -12)
+  await expect(pinned).toContainText("src/cache/store.rs")
+  await expect.poll(delta).toBe(-18)
+  await page.mouse.wheel(0, 155)
+  await expect(pinned).toContainText("src/cache/policy.rs")
+  await expect.poll(delta).toBe(0)
+  await page.keyboard.press("F")
+  await expect(pinned.getByLabel("Fold src/cache/policy.rs")).toHaveAttribute("aria-expanded", "false")
+  await expect.poll(delta).toBe(0)
+  await pinned.getByLabel("Fold src/cache/policy.rs").click()
+  await expect(pinned.getByLabel("Fold src/cache/policy.rs")).toHaveAttribute("aria-expanded", "true")
+  await page.keyboard.press("2")
+  await expect(page.locator(".split").first()).toBeVisible()
+  await page.locator(".tree").getByTitle("src/cache/store.rs", { exact: true }).click()
+  await page.getByTitle("Comment on left 44").locator("..").locator(".source").click()
+  await expect(page.locator(".plus kbd")).toHaveText(["c"])
+  await page.keyboard.press("c")
+  await expect(page.locator(".inlineDraft textarea")).toBeFocused()
+  await page.keyboard.type("retain me")
+  await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "PR description" }).click()
+  await expect(page.locator(".intro h1")).toBeInViewport()
+  await expect(pinned).toHaveCount(0)
+  await expect(page.locator("footer")).toBeInViewport()
+})
+test("comment outline opens the exact thread, keyboard reply and description from a distant file", async ({
+  page,
+}) => {
+  const messages = [
+    { identity: "root", kind: "inline", id: 7, author: "alex", body: "Root" },
+    { identity: "empty", kind: "reviewed", id: 8, author: "blair", body: "" },
+    { identity: "child", kind: "inline", id: 9, parent: 7, author: "sam", body: "Follow-up" },
+  ]
+  await load(page, {
+    ...snapshot,
+    activity: messages,
+    files: Array.from({ length: 26 }, (_, i) => ({ ...snapshot.files[0], filename: "file-" + i + ".rs" })),
+  })
+  await expect(page.locator(".preview strong")).toHaveText(["alex", "sam", "blair"])
+  await expect(page.locator(".preview").last()).toContainText("(No message)")
+  await page.locator(".tree").getByTitle("file-25.rs", { exact: true }).click()
+  await expect(page.locator(".pinned .fileHeader")).toContainText("file-25.rs")
+  await page.keyboard.press("d")
+  await expect(page.locator(".intro")).toHaveCount(0)
+  await page.locator(".preview.nested").click()
+  await expect(page.locator(".reply:focus")).toContainText("Follow-up")
+  await expect(page.locator(".reply:focus")).toBeInViewport()
+  await expect(page.locator(".reply kbd:visible")).toHaveText(["Enter"])
+  await page.keyboard.press("Enter")
+  const reply = page.locator(".reply textarea")
+  await expect(reply).toBeFocused()
+  await reply.fill("reply to Sam")
+  await page.keyboard.press("Escape")
+  await page.keyboard.press("Home")
+  await expect(page.locator("h1")).toBeInViewport()
+  await page.setViewportSize({ width: 375, height: 680 })
+  await page.getByTitle("Toggle file tree (b)").click()
+  await page.locator(".preview.nested").click()
+  await expect(page.locator(".tree")).toHaveCount(0)
+  await expect(page.locator(".reply:focus")).toContainText("Follow-up")
+  await expect(reply).toHaveValue("reply to Sam")
+  for (const selector of [".toolbar", ".viewport", "footer"]) {
+    expect(await page.locator(selector).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0)
+  }
+})
 test("sidebar keeps per-file and total counts readable in tree and flat views", async ({ page }) => {
   const path = "nested/chunk/" + "extra-long-name-".repeat(8) + ".rs"
   await load(page, {
@@ -195,6 +292,11 @@ test("million-row comparison mounts a bounded window and finds the final source 
   await expect(page.locator(".cell.selected")).toContainText("1000000", { timeout: 15000 })
   await expect(page.locator(".cell.selected")).toBeInViewport()
   expect(await page.locator(".source").count()).toBeLessThan(600)
+  await expect(page.locator(".pinned .fileHeader")).toContainText("large.txt")
+  await expect(page.locator(".fileHeader")).toHaveCount(1)
+  await page.locator(".pinned .fileHeader").getByLabel("Fold large.txt").click()
+  await expect(page.locator(".source")).toHaveCount(0)
+  await expect(page.locator(".fileHeader")).toBeInViewport()
 })
 
 const upload = "https://github.com/user-attachments/assets/e41b8450-b627-4ba7-a6bc-f1e18762600f"

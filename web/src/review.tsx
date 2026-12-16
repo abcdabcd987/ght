@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { Download, Check, X, MessageSquare, CornerDownRight } from "lucide-react"
 import { Dialog, Fault, age, Avatar, MarkdownText } from "./common"
 import { type Document, useRecord } from "./storage"
@@ -140,7 +140,16 @@ export function Inline({
     doc.edit({ notes: d.notes.map((n) => (n === note ? { ...n, ...p } : n)) })
   }
   return (
-    <div className="inlineDraft">
+    <div
+      className="inlineDraft"
+      tabIndex={edit ? undefined : 0}
+      onKeyDown={(e) => {
+        if (!edit && e.target === e.currentTarget && e.key === "Enter") {
+          e.preventDefault()
+          onEdit()
+        }
+      }}
+    >
       <div className="row">
         <MessageSquare />
         <strong>{note.staged ? "Staged" : "Draft"}</strong>
@@ -153,7 +162,9 @@ export function Inline({
             <X />
           </button>
         ) : (
-          <button onClick={onEdit}>Edit</button>
+          <button onClick={onEdit}>
+            Edit <kbd className="contextKey">Enter</kbd>
+          </button>
         )}
       </div>
       {edit ? (
@@ -183,7 +194,7 @@ export function Inline({
               Delete
             </button>
             <button className="push" onClick={done}>
-              Keep draft
+              Keep draft <kbd>Esc</kbd>
             </button>
             <button
               className="primary"
@@ -204,27 +215,38 @@ export function Inline({
     </div>
   )
 }
-export function Conversation({ pr, doc }: { pr: PR; doc: Document<Draft> }) {
+// Both outlines must use the same thread order and exact message target.
+export function discussion(activity: Activity[]) {
+  const roots = new Map(
+    activity.flatMap((a, i) => (a.kind === "inline" && a.id && !a.parent ? [[a.id, i] as const] : [])),
+  )
+  const children = new Map<number, number[]>()
+  const top: number[] = []
+  activity.forEach((a, i) => {
+    const root = a.parent ? roots.get(a.parent) : undefined
+    if (root === undefined) top.push(i)
+    else {
+      const group = children.get(root) ?? []
+      group.push(i)
+      children.set(root, group)
+    }
+  })
+  return top.flatMap((i) => [
+    { item: activity[i], index: i, nested: false },
+    ...(children.get(i) ?? []).map((index) => ({ item: activity[index], index, nested: true })),
+  ])
+}
+export type Messages = ReturnType<typeof discussion>
+export function Conversation({ messages, doc }: { messages: Messages; doc: Document<Draft> }) {
   const { value: d } = useRecord(doc)
   return (
     <section className="activity">
       <div>
-        {pr.activity
-          .filter((a) => !a.parent || !pr.activity.some((t) => t.kind === "inline" && t.id === a.parent))
-          .map((a, i) => (
-            <div key={a.identity ?? i}>
-              <Reply a={a} doc={doc} />
-              {a.kind === "inline" &&
-                a.id &&
-                pr.activity
-                  .filter((t) => t.parent === a.id)
-                  .map((t) => (
-                    <div key={t.identity} style={{ marginLeft: 24 }}>
-                      <Reply a={t} doc={doc} />
-                    </div>
-                  ))}
-            </div>
-          ))}
+        {messages.map(({ item, index, nested }) => (
+          <div key={item.identity ?? index} data-message={index} className={nested ? "nested" : ""}>
+            <Reply a={item} doc={doc} />
+          </div>
+        ))}
       </div>
       <textarea
         rows={3}
@@ -239,23 +261,45 @@ export function Reply({ a, doc }: { a: Activity; doc: Document<Draft> }) {
   const { value: d } = useRecord(doc)
   const key = "reply:" + (a.identity ?? JSON.stringify([a.kind, a.author, a.body]))
   const [edit, set] = useState(false)
+  const input = useRef<HTMLTextAreaElement>(null)
+  function reply() {
+    set(true)
+    requestAnimationFrame(() => input.current?.focus())
+  }
   return (
-    <div className="reply">
+    <div
+      className="reply"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && e.key === "Enter") {
+          e.preventDefault()
+          reply()
+        }
+      }}
+    >
       <div className="row wrap">
         <Avatar login={a.author} />
         <strong>{a.author}</strong>
         <span className="muted">
           {a.kind} {a.path && a.path + ":" + (a.line ?? "?")} · {age(a.date)}
         </span>
-        <button className="push" onClick={() => set(!edit)}>
+        <button className="push" onClick={reply}>
           <CornerDownRight />
-          Reply
+          <span>Reply</span> <kbd className="contextKey">Enter</kbd>
         </button>
       </div>
       <MarkdownText text={a.body || "(No message)"} />
       {(edit || d.replies[key]) && (
         <textarea
+          ref={input}
           rows={2}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              e.currentTarget.closest<HTMLElement>(".reply")?.focus({ preventScroll: true })
+              set(false)
+            }
+          }}
           placeholder="Reply draft (local only)…"
           value={d.replies[key] ?? ""}
           onChange={(e) => doc.edit({ replies: { ...d.replies, [key]: e.target.value } })}

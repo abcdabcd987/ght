@@ -521,6 +521,111 @@ fn assert_header_marker(
 }
 
 #[test]
+fn scrolling_pins_the_visible_file_without_moving_or_retargeting_source() {
+    for layout in [DiffLayout::Unified, DiffLayout::Split] {
+        let (_dir, mut app) = fixture();
+        app.prefs.layout = layout;
+        app.prefs.all_files = true;
+        app.prefs.show_comments = true;
+        app.rebuild_rows();
+        let mut t = Terminal::new(TestBackend::new(148, 18)).unwrap();
+        let g = render(&mut t, &mut app);
+        let bar = Rect::new(g.content.x, g.content.y - 1, g.content.width, 1);
+        let first = app
+            .rows
+            .iter()
+            .position(|r| r.band == Some(Band::File))
+            .unwrap();
+        let second = app
+            .rows
+            .iter()
+            .rposition(|r| r.band == Some(Band::File))
+            .unwrap();
+        app.focus = Focus::Content;
+        app.content_view.top = first;
+        let source = app.rows.iter().position(|r| r.right.is_some()).unwrap();
+        app.select_content(source, Some(Side::Right));
+        let anchor = app.current_anchor().cloned().unwrap();
+        render(&mut t, &mut app);
+        assert!(!text(&t, bar).contains("src/cache.rs"));
+        app.scroll_vertical((source - first) as isize);
+        let g = render(&mut t, &mut app);
+        assert_eq!(g.content_start, source);
+        assert_eq!(g.content.y, bar.y + 1);
+        let label = text(&t, bar);
+        assert!(
+            label.contains("src/cache.rs") && label.contains("+5 −1") && label.contains("Comment"),
+            "{label}"
+        );
+        assert!(
+            text(&t, Rect::new(g.content.x, g.content.y, g.content.width, 1))
+                .contains("pub fn get")
+        );
+        let thread = app
+            .rows
+            .iter()
+            .position(|r| matches!(r.band, Some(Band::Thread(_))))
+            .unwrap();
+        app.content_view.top = thread;
+        render(&mut t, &mut app);
+        assert!(text(&t, bar).contains("src/cache.rs"));
+        assert!(app.rows[thread].file.is_none());
+        app.content_view.top = second;
+        render(&mut t, &mut app);
+        assert!(!text(&t, bar).contains("cache.rs"));
+        app.scroll_vertical(1);
+        render(&mut t, &mut app);
+        let label = text(&t, bar);
+        assert!(
+            label.contains("tests/cache.rs") && label.contains("+8 −0"),
+            "{label}"
+        );
+        assert!(!label.contains("reviewed") && !label.contains("Comment"));
+        assert_eq!(app.current_anchor(), Some(&anchor));
+        app.content_view.top = app
+            .rows
+            .iter()
+            .position(|r| r.band == Some(Band::Section(Section::Discussion)))
+            .unwrap();
+        render(&mut t, &mut app);
+        assert!(!text(&t, bar).contains("cache.rs"));
+    }
+}
+
+#[test]
+fn narrow_file_bar_keeps_unicode_basename_and_never_creates_path_shortcuts() {
+    let (_dir, mut app) = fixture();
+    let mut pr = demo::pull_request();
+    pr.files[0].path = format!("{}`x`/末尾.rs", "nested/".repeat(30));
+    app.receive(0, Ok(Response::Loaded(pr)));
+    let mut t = Terminal::new(TestBackend::new(55, 12)).unwrap();
+    render(&mut t, &mut app);
+    let row = app
+        .rows
+        .iter()
+        .position(|r| r.file == Some(0) && r.right.is_some())
+        .unwrap();
+    app.content_view.top = row;
+    app.select_content(row, Some(Side::Right));
+    let g = render(&mut t, &mut app);
+    let bar = Rect::new(g.content.x, g.content.y - 1, g.content.width, 1);
+    let title = text(&t, bar);
+    // TestBackend retains a continuation cell after each wide grapheme.
+    let buffer = t.backend().buffer();
+    let first = (bar.x..bar.right())
+        .find(|&x| buffer[(x, bar.y)].symbol() == "末")
+        .unwrap();
+    assert_eq!(buffer[(first + 2, bar.y)].symbol(), "尾");
+    assert!(title.contains(".rs"), "{title}");
+    assert!(
+        g.shortcuts
+            .iter()
+            .flatten()
+            .all(|hit| hit.area.y != bar.y || hit.key.code != KeyCode::Char('x'))
+    );
+}
+
+#[test]
 fn main_file_review_markers_are_pinned_per_file_through_toggle_fold_and_scroll() {
     for layout in [DiffLayout::Unified, DiffLayout::Split] {
         for width in [55, 160] {

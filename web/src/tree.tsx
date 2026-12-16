@@ -12,9 +12,12 @@ import {
   X,
   FileCode2,
   FileText,
+  MessageSquareText,
   Settings2,
 } from "lucide-react"
 import type { FileInfo, Prefs } from "./types"
+import type { Messages } from "./review"
+import { age } from "./common"
 type FolderNode = { dirs: Map<string, FolderNode>; items: number[] }
 const folder = (): FolderNode => ({ dirs: new Map(), items: [] })
 export function Counts({ additions, deletions }: Pick<FileInfo, "additions" | "deletions">) {
@@ -78,6 +81,10 @@ type Props = {
   update: (p: Partial<Prefs>) => void
   close: () => void
   filter: React.RefObject<HTMLInputElement | null>
+  messages: Messages
+  loading: boolean
+  intro: (index?: number) => void
+  readingIntro: boolean
 }
 export function Tree({
   files,
@@ -91,8 +98,13 @@ export function Tree({
   update,
   close,
   filter,
+  messages,
+  intro,
+  readingIntro,
+  loading,
 }: Props) {
   const [query, change] = useState(""),
+    [showMessages, show] = useState(true),
     [folds, fold] = useState<string[]>([])
   const root = useMemo(() => hierarchy(files, query, prefs.tree), [files, query, prefs.tree])
   function rows(folder: FolderNode, depth = 0, path = ""): React.ReactNode {
@@ -111,7 +123,7 @@ export function Tree({
             <div key={key}>
               <button
                 className="folder"
-                style={{ paddingLeft: 14 + Math.min(depth, 3) * 16 }}
+                style={{ paddingLeft: 7 + Math.min(depth, 3) * 13 }}
                 aria-expanded={!hidden}
                 onClick={() => fold(hidden ? folds.filter((k) => k !== key) : [...folds, key])}
               >
@@ -143,7 +155,7 @@ export function Tree({
               <button
                 title={path}
                 onClick={() => select(i)}
-                style={{ paddingLeft: 20 + Math.min(depth, 3) * 16 }}
+                style={{ paddingLeft: 12 + Math.min(depth, 3) * 13 }}
               >
                 <FileIcon name={path} />
                 <span className="filename">{prefs.tree ? path.split("/").pop() : path}</span>
@@ -160,6 +172,14 @@ export function Tree({
   const progress = seen.filter((x) => files.some((f) => f.filename === x)).length
   return (
     <aside className="tree">
+      <div className="descriptionLink row">
+        <button onClick={() => intro()} aria-current={readingIntro} aria-label="PR description">
+          <FileText /> PR description <kbd className="push">Home</kbd>
+        </button>
+        <button className="icon mobile" aria-label="Close files" onClick={close}>
+          <X />
+        </button>
+      </div>
       <div className="treeTitle row">
         <strong>Changed files</strong>
         <button
@@ -178,9 +198,6 @@ export function Tree({
             {folds.length ? <ChevronsUpDown /> : <ChevronsDownUp />}
           </button>
         )}
-        <button className="icon mobile" aria-label="Close files" onClick={close}>
-          <X />
-        </button>
       </div>
       <div className="treeTotals row">
         <span>
@@ -215,6 +232,36 @@ export function Tree({
       <div className="treeList">
         {rows(root)}
         {!root.dirs.size && !root.items.length && <p className="muted">No matching files</p>}
+      </div>
+      <div className="commentNav">
+        <button className="commentsTitle" aria-expanded={showMessages} onClick={() => show(!showMessages)}>
+          <MessageSquareText /> Comments
+          {messages.length > 0 && <span className="muted">{messages.length}</span>}
+          <ChevronDown className={showMessages ? "push" : "push right"} />
+        </button>
+        {showMessages && (
+          <div className="previews">
+            {messages.map(({ item, index, nested }) => (
+              <button
+                className={nested ? "preview nested" : "preview"}
+                key={item.identity ?? index}
+                onClick={() => intro(index)}
+              >
+                <span className="row">
+                  <strong className="ellipsis">{item.author}</strong>
+                  <span className="ellipsis">
+                    {item.path ? item.path + ":" + (item.line ?? "?") : item.kind}
+                  </span>
+                  <time className="push">{age(item.date)}</time>
+                </span>
+                <span className="ellipsis">{item.body.trim() || "(No message)"}</span>
+              </button>
+            ))}
+            {!messages.length && (
+              <p className="muted">{loading ? "Loading comments…" : "No comments loaded"}</p>
+            )}
+          </div>
+        )}
       </div>
       <div className="progress">
         <div className="row">

@@ -39,7 +39,10 @@ pub enum Band {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowPlacement {
     FullWidth,
-    SplitRight,
+    /// Inline discussion stays under the file bar, but is never a source row.
+    SplitRight {
+        file: usize,
+    },
     /// Bit per supported description source ending on this visual line.
     ImageCaption(u8),
 }
@@ -110,7 +113,17 @@ impl DocRow {
             )
     }
     pub fn is_split_right(&self, layout: DiffLayout) -> bool {
-        layout == DiffLayout::Split && self.placement == RowPlacement::SplitRight
+        layout == DiffLayout::Split && matches!(self.placement, RowPlacement::SplitRight { .. })
+    }
+    /// The real file divider is already visible when it is the top row.
+    pub fn pinned_file(&self) -> Option<usize> {
+        if self.band == Some(Band::File) {
+            return None;
+        }
+        match self.placement {
+            RowPlacement::SplitRight { file } => Some(file),
+            _ => self.file,
+        }
     }
     pub fn unified_gutter(&self) -> String {
         let old = self
@@ -801,7 +814,7 @@ pub fn build_folded(
                         ThreadPresentation::Source,
                     );
                     for row in &mut rows[thread_start..] {
-                        row.placement = RowPlacement::SplitRight;
+                        row.placement = RowPlacement::SplitRight { file: index };
                     }
                 }
             }
