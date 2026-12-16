@@ -58,10 +58,41 @@ export function descriptionImages() {
   }
 }
 
+// GitHub's authenticated HTML can contain short-lived upload URLs. Use the
+// UUID, never image order or alt text. Never render the HTML or cache grants.
+export function uploads(html: string) {
+  const images: Record<string, string> = {}
+  if (html.length > 1048576 || !html.includes("user-images.githubusercontent.com")) return images
+  const stack: DefaultTreeAdapterMap["node"][] = [parseFragment(html)]
+  while (stack.length) {
+    const node = stack.pop()!
+    if ("childNodes" in node) for (const child of node.childNodes) stack.push(child)
+    if (!("tagName" in node) || node.tagName !== "img") continue
+    const src = node.attrs.find((a) => a.name === "src")?.value
+    if (!src || !URL.canParse(src)) continue
+    const url = new URL(src)
+    if (
+      ![
+        "https://private-user-images.githubusercontent.com",
+        "https://user-images.githubusercontent.com",
+      ].includes(url.origin) ||
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password
+    )
+      continue
+    const id = url.pathname.match(
+      /(?:\/|-)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})(?:\.[^/]*)?$/i,
+    )?.[1]
+    if (id) images[id.toLowerCase()] = url.href
+  }
+  return images
+}
+
 // Snapshot and demo images are always embedded. In particular a missing or
 // malformed private image must never fall through to a browser network read.
 function resolve(src: string, media: Media) {
-  if (media.origin !== "public") {
+  if (media.origin !== "github") {
     const data = media.images?.[src]
     if (
       typeof data === "string" &&
@@ -79,8 +110,8 @@ function resolve(src: string, media: Media) {
     const u = new URL(src.replace(/^\/(?!\/)/, ""), base)
     if (u.protocol !== "https:" || u.username || u.password || u.port) return
     if (u.hostname === "github.com") {
-      if (/^\/user-attachments\/assets\/[\da-f-]{36}$/i.test(u.pathname))
-        return { url: u.origin + u.pathname }
+      const upload = u.pathname.match(/^\/user-attachments\/assets\/([\da-f-]{36})$/i)
+      if (upload) return { url: media.images?.[upload[1].toLowerCase()] ?? u.origin + u.pathname }
       if (!/^\/[\w.-]+\/[\w.-]+\/(?:blob|raw)\/.+/.test(u.pathname)) return
       u.hostname = "raw.githubusercontent.com"
       u.pathname = u.pathname.replace(/^\/([^/]+\/[^/]+)\/(?:blob|raw)\//, "/$1/")
@@ -142,7 +173,7 @@ export function DescriptionImage({
         <ImageOff /> {alt} · {media.origin === "snapshot" ? "Image not included" : "Image unavailable"}
       </span>
     )
-  if ((asset.external || (defer && media.origin === "public")) && allowed !== asset.url)
+  if ((asset.external || (defer && media.origin === "github")) && allowed !== asset.url)
     return (
       <button
         className="seeImage"

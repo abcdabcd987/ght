@@ -31,6 +31,27 @@ jobs:
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm test
+      - name: Package the tested static site
+        if: github.ref == 'refs/heads/master' && github.repository == 'abcdabcd987/ght'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: web/dist
+  pages:
+    if: github.ref == 'refs/heads/master' && github.repository == 'abcdabcd987/ght'
+    needs: web
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
   macos-cookie-reader:
     runs-on: macos-latest
     steps:

@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react"
 import { Reader } from "./core"
+import { useGitHub } from "./github"
 import { cached, details, primary, remember } from "./api"
 import { message, type FileInfo, type Route, type PR } from "./types"
 export type Session = { pr: PR; files: FileInfo[]; reader: Reader; loading: boolean; generation: number }
 export function useSession(route: Route, refresh: number, cache: boolean | undefined) {
+  const github = useGitHub()
   const ready = cache !== undefined
   const [session, set] = useState<Session>(),
     [progress, say] = useState("Loading pull request…"),
@@ -17,10 +19,10 @@ export function useSession(route: Route, refresh: number, cache: boolean | undef
     say("Loading pull request…")
     fail("")
     async function start() {
-      const useCache = cache && route.origin === "public"
+      const useCache = cache && route.origin === "github" && !github.id
       let fallback = false
       const pr = {
-        ...(await primary(route, signal, (s) => {
+        ...(await primary(github, route, signal, (s) => {
           if (!signal.aborted) say(s)
         }).catch(async (e) => {
           if (signal.aborted || !useCache || session) throw e
@@ -51,14 +53,14 @@ export function useSession(route: Route, refresh: number, cache: boolean | undef
         pr: { ...pr, files: [] },
         files,
         reader,
-        loading: route.origin === "public" && !fallback,
+        loading: route.origin === "github" && !fallback,
         generation: refresh,
       }
       installed = true
       set(doc)
       say("")
       if (doc.loading) {
-        const extra = await details(pr, signal)
+        const extra = await details(github, pr, signal)
         if (!signal.aborted)
           set({
             ...doc,
@@ -78,7 +80,7 @@ export function useSession(route: Route, refresh: number, cache: boolean | undef
       controller.abort()
       if (!installed) reader.close()
     }
-  }, [route, refresh, ready])
+  }, [route, refresh, ready, github])
   useEffect(() => () => session?.reader.close(), [session?.reader])
   return { session, progress, failure }
 }

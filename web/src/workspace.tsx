@@ -21,14 +21,15 @@ import {
   ExternalLink,
 } from "lucide-react"
 import { age, Avatar, Dialog, Fault, MarkdownText, State, Status, useKey, Busy } from "./common"
-import { Tree, FileIcon, Toggle } from "./tree"
+import { Tree, FileIcon, Toggle, Counts } from "./tree"
 import { Lines, Missing, chunk, noteKey, type Cursor } from "./lines"
 import { Conversation, Finish } from "./review"
 import { Library, useRecord } from "./storage"
-import { download, message, type Route, type Item, type Prefs, type FileInfo, type Line } from "./types"
+import { download, message, type Route, type Item, type Prefs, type Line } from "./types"
 import type { Session } from "./session"
 import { demoPulls } from "./demo"
 import { list } from "./api"
+import { useGitHub } from "./github"
 import { copySource } from "./copy"
 type Props = {
   route: Route
@@ -61,7 +62,9 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
       searchId.current++
     }
   }, [files])
-  const prefix = [route.origin, pr.repo, pr.number, ""].join(":")
+  const github = useGitHub()
+  const scope = route.origin === "github" ? (github.id ? "github:" + github.id : "public") : route.origin
+  const prefix = [scope, pr.repo, pr.number, ""].join(":")
   const key = prefix + pr.head + ":" + pr.base
   const doc = lib.review(key)
   const { value: d, status } = useRecord(doc)
@@ -148,7 +151,8 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
     m.addEventListener("change", on)
     return () => m.removeEventListener("change", on)
   }, [])
-  useEffect(() => {
+  // Don't paint the previous decision's "saved" receipt during a new write.
+  useLayoutEffect(() => {
     report(status === "Ready" ? "Local drafts" : status === "Saved" ? "Draft saved" : status)
   }, [status, report, session])
   useEffect(() => {
@@ -162,7 +166,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
       return
     }
     const c = new AbortController()
-    list({ ...route, view: "pulls" }, c.signal)
+    list(github, { ...route, view: "pulls" }, c.signal)
       .then((items) => {
         if (c.signal.aborted) return
         const parents = items.filter((x) => x.branch === pr.target && x.number !== pr.number)
@@ -350,14 +354,6 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
     }
     download("ght-pr-" + pr.number + "-history.json", data)
   }
-  function layout(file?: FileInfo) {
-    return (
-      <span className="stats">
-        <b>+{file ? file.additions : changes[0]}</b>
-        <b>−{file ? file.deletions : changes[1]}</b>
-      </span>
-    )
-  }
   const successes = pr.checks?.filter((c) => c.status === "success").length
   const review = (
     <button className="primary" onClick={() => modal("review")}>
@@ -382,6 +378,8 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
           {mobile && <button className="scrim" aria-label="Hide files" onClick={() => toggle(false)} />}
           <Tree
             files={files}
+            total={pr.total}
+            totals={changes}
             active={active}
             select={select}
             toggle={viewed}
@@ -436,7 +434,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
                   {pr.branch}
                 </span>
               </span>
-              {route.origin === "public" && (
+              {route.origin === "github" && (
                 <a
                   aria-label="View on GitHub"
                   target="_blank"
@@ -553,8 +551,8 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
                     </div>
                   ) : b.type === "toolbar" ? (
                     <div className="row toolbar">
-                      <strong>Changes</strong>
-                      {layout()}
+                      <strong>{files.length === pr.total ? "Changes" : "Loaded"}</strong>
+                      <Counts additions={changes[0]} deletions={changes[1]} />
                       <div className="seg push">
                         {(["Unified", "Split"] as const).map((t, j) => (
                           <button
@@ -601,7 +599,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
                             {f.filename}
                           </strong>
                         </button>
-                        {layout(f)}
+                        <Counts additions={f.additions} deletions={f.deletions} />
                         <div className="row push">
                           <Toggle
                             label={"Viewed " + f.filename}
@@ -616,7 +614,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
                           file={f}
                           pr={pr}
                           reader={reader}
-                          remote={route.origin === "public"}
+                          remote={route.origin === "github"}
                           cache={prefs.cache}
                         />
                       )}
@@ -680,7 +678,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
       )}
       {dialog === "stack" && (
         <Dialog title="PR stack" close={close}>
-          {route.origin === "public" && (
+          {route.origin === "github" && (
             <p className="muted">Branch matches among the first 50 open PRs, not verified dependencies.</p>
           )}
           {stackError ? (

@@ -1,4 +1,4 @@
-import { get } from "./api"
+import type { GitHub } from "./github"
 import { z } from "zod"
 import type { PR, RemoteFile } from "./types"
 import type { Reader } from "./core"
@@ -42,9 +42,9 @@ async function retain(dir: FileSystemDirectoryHandle, id: string, data: Uint8Arr
     await out.close()
   })
 }
-export async function blob(repo: string, id: string, signal: AbortSignal, cache: boolean) {
+export async function blob(github: GitHub, repo: string, id: string, signal: AbortSignal, cache: boolean) {
   if (!/^[a-f0-9]{40}$/.test(id)) throw Error("Not a Git object")
-  const dir = cache ? await cacheDir().catch(() => undefined) : undefined
+  const dir = cache && !github.id ? await cacheDir().catch(() => undefined) : undefined
   if (dir)
     try {
       const f = await (await dir.getFileHandle(id)).getFile()
@@ -54,7 +54,7 @@ export async function blob(repo: string, id: string, signal: AbortSignal, cache:
     }
   const data = z
     .object({ encoding: z.literal("base64"), size: z.number().max(1048576), content: z.string() })
-    .parse(await get(repo, "git/blobs/" + id, signal, 1600000))
+    .parse(await github.get(repo, "git/blobs/" + id, signal, 1600000))
   const raw = Uint8Array.from(atob(data.content), (c) => c.charCodeAt(0))
   if (raw.length !== data.size) throw Error("Incomplete blob")
   const text = await verify(raw, id)
@@ -66,6 +66,7 @@ export function pathOf(path: string) {
   return path.split("/").map(encodeURIComponent).join("/")
 }
 export async function recover(
+  github: GitHub,
   pr: PR,
   file: RemoteFile,
   reader: Reader,
@@ -73,6 +74,7 @@ export async function recover(
   cache: boolean,
 ) {
   const { repo, base, head } = pr
+  const { get } = github
   const read = async (ref: string, path: string) => {
     const info = z
       .object({
@@ -82,7 +84,7 @@ export async function recover(
         size: z.number().max(1048576),
       })
       .parse(await get(repo, "contents/" + pathOf(path) + "?ref=" + ref, signal, 1700000))
-    return blob(repo, info.sha, signal, cache)
+    return blob(github, repo, info.sha, signal, cache)
   }
   async function old() {
     if (file.status === "added") return ""

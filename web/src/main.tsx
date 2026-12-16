@@ -21,7 +21,10 @@ import {
   Download,
   Upload,
   ShieldCheck,
+  KeyRound,
 } from "lucide-react"
+import { GitHubContext, useGitHub } from "./github"
+import { TokenPanel, restoreAccess, useForget, type Access, type AccessProps } from "./access"
 import { type Route, type View, sample, defaults, local, message, download } from "./types"
 import { config, Library, useRecord } from "./storage"
 import { clearBlobs, cacheDir } from "./objects"
@@ -39,7 +42,9 @@ const tabs = [
   ["code", "Code", Code2],
   ["ci", "Actions", CirclePlay],
 ] as const
-function App() {
+function App({ initial }: { initial: Access }) {
+  const [access, setAccess] = useState(initial)
+  const { github } = access
   const [lib] = useState(() => new Library())
   const { value: prefs, status: persist } = useRecord(lib.prefs)
   const [route, setRoute] = useState<Route>(sample),
@@ -61,19 +66,45 @@ function App() {
     setRoute(next)
     remount((n) => n + 1)
   }
+  const destinations = useRef(new Map<string, Route>())
+  function privateEntry(next: Route) {
+    const key = crypto.randomUUID()
+    destinations.current.set(key, next)
+    return { ghtKey: key }
+  }
   function go(next: Route) {
-    // History is optional in sandboxed previews. Private content never enters
-    // browser history, session restoration or address-bar state.
+    // Authenticated Back/Forward targets stay in memory. History contains only
+    // an opaque ID, invalidated on removal or full page reload.
     try {
-      history.pushState({ ght: next.origin === "snapshot" ? sample : next }, "")
+      const state =
+        next.origin === "github" && github.id
+          ? privateEntry(next)
+          : { ght: next.origin === "snapshot" ? sample : next }
+      history.pushState(state, "")
     } catch {
       /* embedded frame */
     }
     show(next)
   }
+  function changeAccess(next: Access) {
+    destinations.current.clear()
+    setAccess(next)
+    if (route.origin !== "github") return
+    // Drop all old requests and readers. Never retry a private path anonymously.
+    if (github.id) setRoute(sample)
+    try {
+      history.replaceState(github.id ? { ght: sample } : privateEntry(route), "")
+    } catch {
+      /* embedded frame */
+    }
+    report("")
+    remount((n) => n + 1)
+  }
+  useForget({ access, changeAccess })
   useEffect(() => {
     function restore() {
-      show(history.state?.ght ?? sample)
+      const prior = destinations.current.get(history.state?.ghtKey) ?? history.state?.ght
+      show(prior?.origin === "public" ? { ...prior, origin: "github" } : (prior ?? sample))
     }
     if (history.state?.ght) restore()
     window.addEventListener("popstate", restore)
@@ -132,162 +163,171 @@ function App() {
   ))
   const name = route.repo.split("/")
   return (
-    <div
-      className="shell"
-      data-theme={prefs.theme}
-      style={{ "--size": prefs.size + "px", "--prose": prefs.width + "ch" } as React.CSSProperties}
-    >
-      <header className="appbar">
-        <button className="brand" title="Open a repository" onClick={() => open("go")}>
-          <Terminal />
-          ght
-        </button>
-        <span className="rule" />
-        <button className="repo" title="Open repository or URL (g)" onClick={() => open("go")}>
-          <span>{name[0]}</span>
-          <span>/</span>
-          <strong>{name[1]}</strong>
-          <ChevronDown />
-        </button>
-        <nav>{actions}</nav>
-        <div className="push row tools">
-          <button className="goto" title="Go to… (g)" onClick={() => open("go")}>
-            <Search />
-            <span>Go to…</span>
-            <kbd>g</kbd>
+    <GitHubContext value={github}>
+      <div
+        className="shell"
+        data-theme={prefs.theme}
+        style={{ "--size": prefs.size + "px", "--prose": prefs.width + "ch" } as React.CSSProperties}
+      >
+        <header className="appbar">
+          <button className="brand" title="Open a repository" onClick={() => open("go")}>
+            <Terminal />
+            ght
           </button>
-          <button className="icon compact" title="Refresh (Shift+R)" onClick={refreshNow}>
-            <RefreshCw />
+          <span className="rule" />
+          <button className="repo" title="Open repository or URL (g)" onClick={() => open("go")}>
+            <span>{name[0]}</span>
+            <span>/</span>
+            <strong>{name[1]}</strong>
+            <ChevronDown />
           </button>
-          <button className="icon compact" title="Settings (,)" onClick={() => open("settings")}>
-            <Settings />
-          </button>
-          <button className="icon compact" title="Help (?)" onClick={() => open("help")}>
-            <CircleHelp />
-          </button>
-          <button className="icon more" title="Menu" onClick={() => open("more")}>
-            <Menu />
-          </button>
-        </div>
-      </header>
-      <main key={revision}>
-        {route.view === "pr" ? (
-          <Pull {...{ route, go, lib, say, report, refresh }} retry={refreshNow} />
-        ) : route.view === "ci" ? (
-          <CI route={route} go={go} />
-        ) : (
-          <Browser route={route} go={go} cache={prefs.cache} />
-        )}
-      </main>
-      <footer>
-        <button className="origin" onClick={() => open("go")}>
-          <span />
-          {route.origin === "demo" ? "Demo" : route.origin === "snapshot" ? "Snapshot" : "Public"}
-        </button>
-        <div className="row hints">
-          <button onClick={() => open("go")}>
-            <kbd>g</kbd>Go to
-          </button>
-          {route.view === "pr" && (
-            <>
-              <span>
-                <kbd>j</kbd>
-                <kbd>k</kbd>Navigate
-              </span>
-              <span>
-                <kbd>/</kbd>Search
-              </span>
-              <span>
-                <kbd>d</kbd>Focus diff
-              </span>
-              <span>
-                <kbd>r</kbd>Review
-              </span>
-            </>
-          )}
-          <button onClick={() => open("help")}>
-            <kbd>?</kbd>Shortcuts
-          </button>
-        </div>
-        <button
-          className={
-            "receipt push " + (["Conflict", "Unreadable", "Session only"].includes(status) ? "yellow" : "")
-          }
-          onClick={() => open("settings")}
-        >
-          <Database />
-          {status || (["Ready", "Saved"].includes(persist) ? "Local storage" : persist)}
-        </button>
-      </footer>
-      {toast && (
-        <div className="toast" role="status">
-          {toast}
-        </div>
-      )}
-      {view === "more" && (
-        <Dialog title="Menu" close={close}>
-          <div className="menu">
-            {actions}
-            <button
-              onClick={() => {
-                close()
-                refreshNow()
-              }}
-            >
+          <nav>{actions}</nav>
+          <div className="push row tools">
+            <button className="goto" title="Go to… (g)" onClick={() => open("go")}>
+              <Search />
+              <span>Go to…</span>
+              <kbd>g</kbd>
+            </button>
+            <button className="icon compact" title="Refresh (Shift+R)" onClick={refreshNow}>
               <RefreshCw />
-              Refresh
             </button>
-            <button onClick={() => open("settings")}>
+            <button className="icon compact" title="Settings (,)" onClick={() => open("settings")}>
               <Settings />
-              Settings
             </button>
-            <button onClick={() => open("help")}>
+            <button className="icon compact" title="Help (?)" onClick={() => open("help")}>
               <CircleHelp />
-              Help and shortcuts
+            </button>
+            <button className="icon more" title="Menu" onClick={() => open("more")}>
+              <Menu />
             </button>
           </div>
-        </Dialog>
-      )}
-      {view === "go" && <Go {...{ route, go, close }} />}
-      {view === "help" && (
-        <Dialog title="Getting started" close={close}>
-          <p>
-            Press <kbd>g</kbd> to open a public GitHub PR, repository or Actions URL. Click a file to jump
-            to its diff. Select text to copy, or use the + on a line to draft a comment.
-          </p>
-          <p>
-            Review drafts stay in this browser. Use Review to export a backup or hand staged comments to the
-            native app. The browser never publishes.
-          </p>
-          <h3 className="row">
-            <Keyboard /> Shortcuts
-          </h3>
-          <div className="keys">
-            {[
-              ["j k", "Move through lines or items"],
-              ["f", "Filter files"],
-              ["b", "Show or hide changed files"],
-              ["[ ]", "Resize files pane"],
-              ["1 2", "Unified or split diff"],
-              ["d", "Toggle diff focus"],
-              ["/ n N", "Find text, next or previous match"],
-              ["v", "Toggle viewed"],
-              ["c", "Comment on selected line"],
-              ["r", "Finish your review"],
-              ["Shift+R", "Refresh"],
-              [",", "Settings"],
-              ["Esc", "Dismiss or go back"],
-            ].map(([key, text]) => (
-              <div key={key}>
-                <kbd>{key}</kbd>
-                {text}
-              </div>
-            ))}
+        </header>
+        <main key={revision}>
+          {route.view === "pr" ? (
+            <Pull {...{ route, go, lib, say, report, refresh }} retry={refreshNow} />
+          ) : route.view === "ci" ? (
+            <CI route={route} go={go} />
+          ) : (
+            <Browser route={route} go={go} cache={prefs.cache} />
+          )}
+        </main>
+        <footer>
+          <button className="origin" onClick={() => open("go")}>
+            <span />
+            {route.origin === "demo"
+              ? "Demo"
+              : route.origin === "snapshot"
+                ? "Snapshot"
+                : github.login
+                  ? "@" + github.login
+                  : "Public"}
+          </button>
+          <div className="row hints">
+            <button onClick={() => open("go")}>
+              <kbd>g</kbd>Go to
+            </button>
+            {route.view === "pr" && (
+              <>
+                <span>
+                  <kbd>j</kbd>
+                  <kbd>k</kbd>Navigate
+                </span>
+                <span>
+                  <kbd>/</kbd>Search
+                </span>
+                <span>
+                  <kbd>d</kbd>Focus diff
+                </span>
+                <span>
+                  <kbd>r</kbd>Review
+                </span>
+              </>
+            )}
+            <button onClick={() => open("help")}>
+              <kbd>?</kbd>Shortcuts
+            </button>
           </div>
-        </Dialog>
-      )}
-      {view === "settings" && <SettingsPanel lib={lib} close={close} />}
-    </div>
+          <button
+            className={
+              "receipt push " +
+              (["Conflict", "Unreadable", "Session only"].includes(status) ? "yellow" : "")
+            }
+            onClick={() => open("settings")}
+          >
+            <Database />
+            {status || (["Ready", "Saved"].includes(persist) ? "Local storage" : persist)}
+          </button>
+        </footer>
+        {toast && (
+          <div className="toast" role="status">
+            {toast}
+          </div>
+        )}
+        {view === "more" && (
+          <Dialog title="Menu" close={close}>
+            <div className="menu">
+              {actions}
+              <button
+                onClick={() => {
+                  close()
+                  refreshNow()
+                }}
+              >
+                <RefreshCw />
+                Refresh
+              </button>
+              <button onClick={() => open("settings")}>
+                <Settings />
+                Settings
+              </button>
+              <button onClick={() => open("help")}>
+                <CircleHelp />
+                Help and shortcuts
+              </button>
+            </div>
+          </Dialog>
+        )}
+        {view === "go" && <Go {...{ route, go, close }} settings={() => open("settings")} />}
+        {view === "help" && (
+          <Dialog title="Getting started" close={close}>
+            <p>
+              Press <kbd>g</kbd> to open a GitHub PR, repository or Actions URL. Click a file to jump to its
+              diff. Select text to copy, or use the + on a line to draft a comment.
+            </p>
+            <p>
+              Review drafts stay in this browser. Use Review to export a backup or hand staged comments to
+              the native app. The browser never publishes.
+            </p>
+            <h3 className="row">
+              <Keyboard /> Shortcuts
+            </h3>
+            <div className="keys">
+              {[
+                ["j k", "Move through lines or items"],
+                ["f", "Filter files"],
+                ["b", "Show or hide changed files"],
+                ["[ ]", "Resize files pane"],
+                ["1 2", "Unified or split diff"],
+                ["d", "Toggle diff focus"],
+                ["/ n N", "Find text, next or previous match"],
+                ["v", "Toggle viewed"],
+                ["c", "Comment on selected line"],
+                ["r", "Finish your review"],
+                ["Shift+R", "Refresh"],
+                [",", "Settings"],
+                ["Esc", "Dismiss or go back"],
+              ].map(([key, text]) => (
+                <div key={key}>
+                  <kbd>{key}</kbd>
+                  {text}
+                </div>
+              ))}
+            </div>
+          </Dialog>
+        )}
+        {view === "settings" && <SettingsPanel {...{ lib, close, access, changeAccess }} />}
+      </div>
+    </GitHubContext>
   )
 }
 function Pull({
@@ -339,7 +379,18 @@ function Pull({
     </>
   )
 }
-function Go({ route, go, close }: { route: Route; go: (r: Route) => void; close: () => void }) {
+function Go({
+  route,
+  go,
+  close,
+  settings,
+}: {
+  route: Route
+  go: (r: Route) => void
+  close: () => void
+  settings: () => void
+}) {
+  const github = useGitHub()
   const [error, fail] = useState(""),
     [text, edit] = useState(""),
     [busy, wait] = useState(false)
@@ -349,7 +400,7 @@ function Go({ route, go, close }: { route: Route; go: (r: Route) => void; close:
     wait(true)
     try {
       const short = value.match(/^#?(\d+)$/)
-      if (short && route.origin === "snapshot") throw Error("Enter a public repository or full URL.")
+      if (short && route.origin === "snapshot") throw Error("Enter a repository or full URL.")
       if (short) value = "https://github.com/" + route.repo + "/pull/" + short[1]
       const simple = value.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/)
       if (simple) value = "https://github.com/" + simple[1] + "/pull/" + simple[2]
@@ -360,7 +411,7 @@ function Go({ route, go, close }: { route: Route; go: (r: Route) => void; close:
       if (issue && !Number.isSafeInteger(+issue[2])) throw Error("Invalid issue number")
       go({
         ...dest,
-        origin: short && route.origin === "demo" ? "demo" : "public",
+        origin: short && route.origin === "demo" ? "demo" : "github",
         view: issue ? "issues" : dest.pr ? "pr" : dest.run ? "ci" : "pulls",
         issue: issue ? +issue[2] : undefined,
       })
@@ -391,9 +442,11 @@ function Go({ route, go, close }: { route: Route; go: (r: Route) => void; close:
         </button>
       </form>
       {error && <Fault error={error} />}
-      <p className="muted">
-        Public GitHub repositories, pull requests, issues and Actions runs. No sign-in or access token.
-      </p>
+      <button className="listOption" onClick={settings}>
+        <KeyRound />
+        {github.login ? "Manage GitHub token" : "Add GitHub token"}
+        <span className="push muted">{github.login ? "@" + github.login : "Private access"}</span>
+      </button>
       <button className="listOption" onClick={() => go(sample)}>
         <Terminal />
         orbit-labs/relay #128 <span className="push muted">Offline demo</span>
@@ -421,15 +474,11 @@ function Go({ route, go, close }: { route: Route; go: (r: Route) => void; close:
           </label>
           <code className="hint">ght OWNER/REPO --pr 123 --web-snapshot pr.json</code>
         </>
-      ) : (
-        <small>
-          Private review: open a snapshot in your own localhost build. Do not upload private code here.
-        </small>
-      )}
+      ) : null}
     </Dialog>
   )
 }
-function SettingsPanel({ lib, close }: { lib: Library; close: () => void }) {
+function SettingsPanel({ lib, close, ...auth }: { lib: Library; close: () => void } & AccessProps) {
   const { value: p, status } = useRecord(lib.prefs)
   const change = lib.prefs.edit
   const [storage, show] = useState("Checking storage…"),
@@ -453,6 +502,7 @@ function SettingsPanel({ lib, close }: { lib: Library; close: () => void }) {
   }, [])
   return (
     <Dialog title="Settings" close={close}>
+      <TokenPanel {...auth} />
       <div className="row muted">
         <Monitor />
         Appearance<span className="push">{status}</span>
@@ -490,7 +540,7 @@ function SettingsPanel({ lib, close }: { lib: Library; close: () => void }) {
           <input type="checkbox" checked={p.wrap} onChange={() => change({ wrap: !p.wrap })} />
         </label>
         <label>
-          Cache public code and PR · 40 MiB
+          Cache anonymous reads · 40 MiB
           <input type="checkbox" checked={p.cache} onChange={() => change({ cache: !p.cache })} />
         </label>
       </div>
@@ -566,4 +616,5 @@ function SettingsPanel({ lib, close }: { lib: Library; close: () => void }) {
     </Dialog>
   )
 }
-createRoot(document.getElementById("root")!).render(<App />)
+const root = createRoot(document.getElementById("root")!)
+void restoreAccess().then((initial) => root.render(<App initial={initial} />))

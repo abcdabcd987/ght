@@ -17,6 +17,14 @@ import {
 import type { FileInfo, Prefs } from "./types"
 type FolderNode = { dirs: Map<string, FolderNode>; items: number[] }
 const folder = (): FolderNode => ({ dirs: new Map(), items: [] })
+export function Counts({ additions, deletions }: Pick<FileInfo, "additions" | "deletions">) {
+  return (
+    <span className="stats">
+      <b>+{additions}</b>
+      <b>−{deletions}</b>
+    </span>
+  )
+}
 function hierarchy(files: FileInfo[], filter: string, tree: boolean) {
   const root = folder()
   files.forEach((file, i) => {
@@ -60,6 +68,8 @@ export function Toggle({ value, toggle, label }: { value: boolean; toggle: () =>
 }
 type Props = {
   files: FileInfo[]
+  total: number
+  totals: number[]
   active: number
   select: (i: number) => void
   toggle: (path: string) => void
@@ -69,7 +79,19 @@ type Props = {
   close: () => void
   filter: React.RefObject<HTMLInputElement | null>
 }
-export function Tree({ files, active, select, toggle, seen, prefs, update, close, filter }: Props) {
+export function Tree({
+  files,
+  total,
+  totals,
+  active,
+  select,
+  toggle,
+  seen,
+  prefs,
+  update,
+  close,
+  filter,
+}: Props) {
   const [query, change] = useState(""),
     [folds, fold] = useState<string[]>([])
   const root = useMemo(() => hierarchy(files, query, prefs.tree), [files, query, prefs.tree])
@@ -89,7 +111,7 @@ export function Tree({ files, active, select, toggle, seen, prefs, update, close
             <div key={key}>
               <button
                 className="folder"
-                style={{ paddingLeft: 14 + depth * 16 }}
+                style={{ paddingLeft: 14 + Math.min(depth, 3) * 16 }}
                 aria-expanded={!hidden}
                 onClick={() => fold(hidden ? folds.filter((k) => k !== key) : [...folds, key])}
               >
@@ -118,9 +140,14 @@ export function Tree({ files, active, select, toggle, seen, prefs, update, close
               className={"fileRow " + (active === i ? "active " : "") + (viewed ? "viewed" : "")}
               data-file={i}
             >
-              <button title={path} onClick={() => select(i)} style={{ paddingLeft: 20 + depth * 16 }}>
+              <button
+                title={path}
+                onClick={() => select(i)}
+                style={{ paddingLeft: 20 + Math.min(depth, 3) * 16 }}
+              >
                 <FileIcon name={path} />
-                <span>{prefs.tree ? path.split("/").pop() : path}</span>
+                <span className="filename">{prefs.tree ? path.split("/").pop() : path}</span>
+                <Counts additions={f.additions} deletions={f.deletions} />
                 <b className={"letter " + letter}>{letter}</b>
               </button>
               <Toggle label={"Mark " + path + " viewed"} value={viewed} toggle={() => toggle(path)} />
@@ -135,7 +162,6 @@ export function Tree({ files, active, select, toggle, seen, prefs, update, close
     <aside className="tree">
       <div className="treeTitle row">
         <strong>Changed files</strong>
-        <span className="badge">{files.length}</span>
         <button
           className="icon push"
           title={prefs.tree ? "Flat list" : "File tree"}
@@ -155,6 +181,16 @@ export function Tree({ files, active, select, toggle, seen, prefs, update, close
         <button className="icon mobile" aria-label="Close files" onClick={close}>
           <X />
         </button>
+      </div>
+      <div className="treeTotals row">
+        <span>
+          {files.length !== total
+            ? files.length + " of " + total + " files"
+            : files.length === 1
+              ? "1 file"
+              : files.length + " files"}
+        </span>
+        <Counts additions={totals[0]} deletions={totals[1]} />
       </div>
       <div className="field">
         <Search />

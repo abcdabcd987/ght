@@ -6,6 +6,7 @@ import { Inline, Reply } from "./review"
 import { type Document, useRecord } from "./storage"
 import { Busy, Fault } from "./common"
 import { recover } from "./objects"
+import { useGitHub } from "./github"
 import type { Reader } from "./core"
 export const chunk = 64
 export type Cursor = { file: number; row: number; left: boolean }
@@ -199,6 +200,7 @@ export function Missing({
   cache: boolean
   remote: boolean
 }) {
+  const github = useGitHub()
   const [diff, set] = useState<string>(),
     [reason, fail] = useState("")
   const allowed = remote && (file.status !== "renamed" || !!(file.additions + file.deletions))
@@ -207,7 +209,7 @@ export function Missing({
     set(undefined)
     fail("")
     const ctrl = new AbortController()
-    recover(pr, file, reader, ctrl.signal, cache)
+    recover(github, pr, file, reader, ctrl.signal, cache)
       .then((value) => {
         if (!ctrl.signal.aborted) set(value)
       })
@@ -215,7 +217,7 @@ export function Missing({
         if (!ctrl.signal.aborted) fail(message(e))
       })
     return () => ctrl.abort()
-  }, [file, reader, allowed, cache, pr.head, pr.base])
+  }, [file, reader, allowed, cache, pr.head, pr.base, github])
   if (diff !== undefined)
     return (
       <>

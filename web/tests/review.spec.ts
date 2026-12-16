@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test"
 import { readFileSync } from "node:fs"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 const snapshot = {
   version: 1,
   repo: "test/fixture",
@@ -40,6 +40,36 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/")
   await expect(page.locator(".source").first()).toContainText("pub async")
 })
+test("sidebar keeps per-file and total counts readable in tree and flat views", async ({ page }) => {
+  const path = "nested/chunk/" + "extra-long-name-".repeat(8) + ".rs"
+  await load(page, {
+    ...snapshot,
+    total: 20,
+    files: [
+      ...snapshot.files,
+      { filename: path, status: "modified", additions: 1234567, deletions: 8765432 },
+    ],
+  })
+  const row = page.locator(".tree").getByTitle(path, { exact: true })
+  await expect(row.locator(".stats b")).toHaveText(["+1234567", "−8765432"])
+  await expect(page.locator(".treeTotals .stats b")).toHaveText(["+1234568", "−8765433"])
+  await expect(page.locator(".treeTotals")).toContainText("2 of 20 files")
+  await expect(page.locator(".tree").getByTitle("src/one.rs").locator(".stats b")).toHaveText(["+1", "−1"])
+  for (let i = 0; i < 3; i++) await page.keyboard.press("[")
+  for (const mode of ["Flat list", "File tree"]) {
+    await page.getByTitle(mode, { exact: true }).click()
+    await expect(row.locator(".stats")).toBeInViewport({ ratio: 1 })
+    expect(
+      await row.evaluate((b) => {
+        const a = b.querySelector(".filename")!.getBoundingClientRect()
+        const n = b.querySelector(".stats")!.getBoundingClientRect()
+        return a.width > 15 && a.right <= n.left && n.right <= b.getBoundingClientRect().right
+      }),
+    ).toBe(true)
+  }
+  await page.getByLabel("Mark " + path + " viewed").click()
+  await expect(page.getByLabel("Mark " + path + " viewed")).toBeChecked()
+})
 test("review keeps line side, staged text, decision, and viewed progress across reload", async ({
   page,
 }) => {
@@ -52,13 +82,17 @@ test("review keeps line side, staged text, decision, and viewed progress across 
   await page.getByLabel("Mark src/cache/store.rs viewed").click()
   await page.keyboard.press("r")
   await page.locator("dialog textarea").fill("Please check the boundary.")
-  await page.getByText("Request changes").click()
-  await expect(page.locator(".receipt")).toContainText("saved")
+  const changes = page.getByRole("radio", { name: "Request changes" })
+  await changes.check()
+  await expect(changes).toBeChecked()
+  await expect(page.getByRole("dialog").getByRole("status")).toContainText("Saved")
+  await expect(page.locator(".receipt")).toHaveText("Draft saved")
   await page.keyboard.press("Escape")
   await page.reload()
   await expect(page.getByLabel("Mark src/cache/store.rs viewed")).toBeChecked()
   await page.keyboard.press("r")
   await expect(page.locator("dialog textarea")).toHaveValue("Please check the boundary.")
+  await expect(changes).toBeChecked()
   const downloaded = page.waitForEvent("download")
   await page.getByText("Export review").click()
   const data = JSON.parse(readFileSync(await (await downloaded).path(), "utf8"))
@@ -165,6 +199,161 @@ test("million-row comparison mounts a bounded window and finds the final source 
 
 const upload = "https://github.com/user-attachments/assets/e41b8450-b627-4ba7-a6bc-f1e18762600f"
 const diagram = readFileSync("src/cache-read.svg")
+test("saved GitHub access survives reload, isolates reviews and never reaches downloads or images", async ({
+  page,
+  context,
+}) => {
+  const token = randomUUID()
+  const cdn =
+    "https://private-user-images.githubusercontent.com/123/45-" +
+    upload.split("/").pop() +
+    ".svg?temporary=1"
+  const meta = {
+    number: 21,
+    title: "Private comparison",
+    user: { login: "author" },
+    state: "open",
+    created_at: "2026-01-01",
+    head: { ref: "topic", sha: "1".repeat(40) },
+    base: { ref: "main", sha: "2".repeat(40), repo: { full_name: "test/fixture" } },
+    changed_files: 1,
+    body: "![Diagram](" + upload + ")\n\n![Logo](https://example.org/logo.svg)",
+  }
+  const media: string[] = []
+  let exposed = false,
+    privateReads = 0,
+    publicReads = 0
+  await context.route(/^https:/, async (r) => {
+    const req = r.request(),
+      url = new URL(req.url())
+    const auth = req.headers().authorization
+    if (req.method() !== "GET" || req.url().includes(token)) exposed = true
+    if (url.origin !== "https://api.github.com") {
+      if (auth || req.headers().referer) exposed = true
+      media.push(url.href)
+      return r.fulfill({ contentType: "image/svg+xml", body: diagram })
+    }
+    if (url.pathname === "/user")
+      return auth === "Bearer " + token
+        ? r.fulfill({ json: { login: "reader", id: 123 } })
+        : r.fulfill({ status: 401 })
+    if (auth === "Bearer " + token) privateReads++
+    else if (!auth) publicReads++
+    else exposed = true
+    const full = req.headers().accept === "application/vnd.github.full+json"
+    const json = url.pathname.endsWith("pulls/21")
+      ? {
+          ...meta,
+          title: auth ? meta.title : "Public comparison",
+          body: auth ? meta.body : "",
+          body_html: auth && full ? '<img src="' + cdn + '">' : null,
+        }
+      : url.pathname.endsWith("/files")
+        ? snapshot.files
+        : url.pathname.endsWith("/check-runs")
+          ? { total_count: 0, check_runs: [] }
+          : []
+    return r.fulfill({ json })
+  })
+  await page.locator(".goto").click()
+  await page.getByText("Add GitHub token").click()
+  const field = page.getByLabel("GitHub personal access token")
+  await expect(field).toHaveAttribute("type", "password")
+  await field.fill(randomUUID())
+  await page.getByText("Save token", { exact: true }).click()
+  await expect(page.getByRole("alert")).toContainText("rejected")
+  await expect(field).toHaveValue("")
+  await field.fill(token)
+  await page.getByText("Save token", { exact: true }).click()
+  await expect(page.locator(".tokenPanel")).toContainText("@reader · Saved locally")
+  const download = page.waitForEvent("download")
+  await page.getByRole("button", { name: "Export", exact: true }).click()
+  expect(readFileSync(await (await download).path(), "utf8").includes(token)).toBe(false)
+  await page.reload()
+  await open(page, "test/fixture#21")
+  await expect(page.locator("h1")).toContainText(meta.title)
+  await expect(page.getByAltText("Diagram")).toBeVisible()
+  await page.getByRole("button", { name: "Load Logo from example.org" }).click()
+  await expect(page.getByAltText("Logo")).toBeVisible()
+  expect(media).toEqual([cdn, "https://example.org/logo.svg"])
+  expect(privateReads).toBeGreaterThan(2)
+  expect(publicReads).toBe(0)
+  await page.getByLabel("Mark src/one.rs viewed").click()
+  await expect(page.locator(".receipt")).toContainText("saved")
+  const stored = await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory()
+    const downloads: string[] = []
+    for await (const path of root.keys()) if (path.includes("last-public")) downloads.push(path)
+    async function records(name: string) {
+      const db = await new Promise<IDBDatabase>((resolve) => {
+        const q = indexedDB.open(name)
+        q.onsuccess = () => resolve(q.result)
+      })
+      const values = await new Promise<any[]>((resolve) => {
+        const q = db.transaction("records").objectStore("records").getAll()
+        q.onsuccess = () => resolve(q.result)
+      })
+      db.close()
+      return values
+    }
+    const [saved] = await records("ght-github")
+    return {
+      downloads,
+      key: saved.key.extractable,
+      encrypted: saved.data instanceof ArrayBuffer,
+      history: JSON.stringify(history.state),
+      text: JSON.stringify([localStorage, sessionStorage, await records("ght-user"), saved]),
+    }
+  })
+  expect(stored.downloads).toEqual([])
+  expect(stored.key).toBe(false)
+  expect(stored.encrypted).toBe(true)
+  expect(stored.history).not.toContain("test/fixture")
+  expect(stored.text.includes(token) || stored.text.includes(cdn)).toBe(false)
+  await page.getByRole("button", { name: "Pull requests", exact: true }).click()
+  await expect(page.getByPlaceholder("Filter by title, author or number…")).toBeVisible()
+  await page.goBack()
+  await expect(page.locator("h1")).toContainText(meta.title)
+  await expect(page.getByLabel("Mark src/one.rs viewed")).toBeChecked()
+  const second = await context.newPage()
+  await second.goto("/")
+  await second.getByTitle("Settings (,)").click()
+  await second.getByText("Remove token").click()
+  await expect(page.locator(".origin")).toContainText("Demo")
+  await expect(second.getByLabel("GitHub personal access token")).toBeVisible()
+  await page.reload()
+  await open(page, "test/fixture#21")
+  await expect(page.locator("h1")).toContainText("Public comparison")
+  await expect(page.getByLabel("Mark src/one.rs viewed")).not.toBeChecked()
+  expect(publicReads).toBeGreaterThan(2)
+  expect(exposed).toBe(false)
+})
+test("tab-only access is not restored and an API redirect is never followed", async ({ page }) => {
+  let redirected = false,
+    deny = true
+  await page.route(/^https:/, async (r) => {
+    if (r.request().url() !== "https://api.github.com/user") {
+      redirected = true
+      return r.abort()
+    }
+    if (deny) return r.fulfill({ status: 302, headers: { location: "https://example.org/redirect" } })
+    return r.fulfill({ json: { login: "reader", id: 123 } })
+  })
+  await page.getByTitle("Settings (,)").click()
+  await page.getByLabel("Save in this browser").uncheck()
+  const field = page.getByLabel("GitHub personal access token")
+  await field.fill(randomUUID())
+  await page.getByText("Use token", { exact: true }).click()
+  await expect(page.getByRole("alert")).toBeVisible()
+  expect(redirected).toBe(false)
+  deny = false
+  await field.fill(randomUUID())
+  await page.getByText("Use token", { exact: true }).click()
+  await expect(page.locator(".tokenPanel")).toContainText("This tab only")
+  await page.reload()
+  await page.getByTitle("Settings (,)").click()
+  await expect(field).toBeVisible()
+})
 test("offline GitHub attachments work in Markdown and HTML without external reads or active markup", async ({
   page,
 }) => {

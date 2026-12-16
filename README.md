@@ -3,9 +3,10 @@
 A Rust terminal client and [browser/WASM reader](web/README.md) for reviewing GitHub pull requests.
 This is an **iterating prototype**, not the whole [product specification](docs/000-index.md).
 
-The browser opens public GitHub content directly and supports locally saved review drafts.
-For private reviews, use the [localhost snapshot and native handoff](web/README.md#private-reviews-and-native-handoff).
-Browser navigation and draft export never post to GitHub.
+[Open ght on GitHub Pages](https://abcdabcd987.github.io/ght/). Press `g` to open a PR.
+For private reviews, use a [read-only token saved in your browser](web/README.md#github-access)
+or a [localhost snapshot](web/README.md#private-reviews-and-native-handoff).
+Drafts stay local. The browser never posts to GitHub.
 
 ## Try it
 

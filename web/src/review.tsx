@@ -37,7 +37,7 @@ export function Finish({ doc, pr, reader, close, isDemo, older }: ReviewProps) {
   }
   return (
     <Dialog title="Finish your review" close={close}>
-      <div className="muted">
+      <div className="muted" role="status">
         {pr.repo} #{pr.number} · {pr.head.slice(0, 8)} · {status}
       </div>
       <textarea
@@ -50,7 +50,13 @@ export function Finish({ doc, pr, reader, close, isDemo, older }: ReviewProps) {
       <div className="decisions">
         {(["Comment", "Approve", "RequestChanges"] as const).map((v) => (
           <label key={v}>
-            <input type="radio" checked={d.decision === v} onChange={() => doc.edit({ decision: v })} />
+            <input
+              type="radio"
+              name="review-decision"
+              value={v}
+              checked={d.decision === v}
+              onChange={() => doc.edit({ decision: v })}
+            />
             {v === "RequestChanges" ? "Request changes" : v}
           </label>
         ))}

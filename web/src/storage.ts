@@ -31,15 +31,15 @@ const draft = z.strictObject({
     }),
   ),
 })
-function open(): Promise<IDBDatabase> {
+export function openRecords(name: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open("ght-user", 1)
+    const request = indexedDB.open(name, 1)
     request.onupgradeneeded = () => request.result.createObjectStore("records")
     request.onerror = request.onblocked = () => reject(Error("Browser storage unavailable"))
     request.onsuccess = () => resolve(request.result)
   })
 }
-function read(db: IDBDatabase, key: string): Promise<unknown> {
+export function read(db: IDBDatabase, key: string): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const q = db.transaction("records").objectStore("records").get(key)
     q.onsuccess = () => resolve(q.result)
@@ -142,7 +142,7 @@ export function useRecord<T>(doc: Document<T>) {
 }
 export class Library {
   resume = new Map<string, { top: number; focus: boolean; folds: number[] }>()
-  private db = open().catch(() => undefined)
+  private db = openRecords("ght-user").catch(() => undefined)
   prefs = new Document<Prefs>(this.db, "settings", defaults, config)
   drafts = new Map<string, Document<Draft>>()
   review(key: string) {

@@ -1,4 +1,4 @@
-export type Origin = "demo" | "public" | "snapshot"
+export type Origin = "demo" | "github" | "snapshot"
 export type View = "pr" | "pulls" | "issues" | "code" | "ci"
 export type Route = {
   origin: Origin

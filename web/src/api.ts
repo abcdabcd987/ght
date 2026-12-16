@@ -1,4 +1,6 @@
 import { z } from "zod"
+import type { GitHub } from "./github"
+import { uploads } from "./description"
 import {
   local,
   message,
@@ -30,6 +32,7 @@ const item = z.object({
 })
 const revision = z.object({ ref: str, sha })
 const header = item.extend({
+  body_html: str.nullish(),
   head: revision,
   base: revision.extend({ repo: z.object({ full_name: str }) }),
   changed_files: num,
@@ -90,7 +93,7 @@ const snapshot = z.object({
   activity: z.array(activityItem),
   warnings: z.array(str),
 })
-const publicCache = snapshot.extend({ head: sha, base: sha, date: str, stored: num })
+const publicCache = snapshot.omit({ images: true }).extend({ head: sha, base: sha, date: str, stored: num })
 // One replaceable public comparison. This is not the draft store or an
 // authorization source. Show its timestamp and re-parse every patch in WASM.
 export async function cached(r: Route): Promise<PR | undefined> {
@@ -148,50 +151,6 @@ export async function offline(input: File, reader: Reader): Promise<Route> {
     },
   }
 }
-export async function response(repo: string, path: string, signal: AbortSignal) {
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error("Invalid repository")
-  let r: Response
-  try {
-    r = await fetch("https://api.github.com/repos/" + repo + "/" + path, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
-      credentials: "omit",
-      referrerPolicy: "no-referrer",
-      redirect: "error",
-    })
-  } catch {
-    throw Error("GitHub did not respond. Check network access or use the example repository.")
-  }
-  if (!r.ok)
-    throw Error(
-      r.status === 404
-        ? "Not found or not public. Private PRs require a local snapshot."
-        : r.status === 403 || r.status === 429
-          ? "GitHub denied this request or the public API limit was reached. Try later."
-          : "GitHub returned HTTP " + r.status,
-    )
-  return r
-}
-export async function bytes(r: Response, limit: number, progress?: (text: string) => void) {
-  const stream = r.body?.getReader()
-  if (!stream) throw Error("No response body")
-  let size = 0,
-    text = ""
-  const decoder = new TextDecoder("utf-8", { fatal: true })
-  for (;;) {
-    const { done, value } = await stream.read()
-    if (done) return text + decoder.decode()
-    size += value.length
-    if (size > limit) {
-      await stream.cancel()
-      throw Error("Read stopped at the browser size limit.")
-    }
-    text += decoder.decode(value, { stream: true })
-    progress?.(text)
-  }
-}
-export async function get(repo: string, path: string, signal: AbortSignal, limit = 8388608) {
-  return JSON.parse(await bytes(await response(repo, path, signal), limit))
-}
 function toItem(p: z.infer<typeof item>): Item {
   return {
     head: p.head?.sha,
@@ -205,7 +164,7 @@ function toItem(p: z.infer<typeof item>): Item {
     target: p.base?.ref,
   }
 }
-export async function list(route: Route, signal: AbortSignal) {
+export async function list({ get }: GitHub, route: Route, signal: AbortSignal) {
   const issues = route.view === "issues"
   if (route.issue) return [toItem(item.parse(await get(route.repo, "issues/" + route.issue, signal)))]
   const entries = z
@@ -214,6 +173,7 @@ export async function list(route: Route, signal: AbortSignal) {
   return entries.filter((p) => !issues || !p.pull_request).map(toItem)
 }
 export async function primary(
+  github: GitHub,
   r: Route,
   signal: AbortSignal,
   progress: (state: string) => void,
@@ -221,8 +181,9 @@ export async function primary(
   if (r.snapshot) return r.snapshot
   if (r.origin === "demo") return example(r.pr!)
   const route = "pulls/" + r.pr
-  const load = async () => header.parse(await get(r.repo, route, signal))
-  const p = await load()
+  const { get } = github
+  const load = async (full = false) => header.parse(await get(r.repo, route, signal, 8388608, full))
+  const p = await load(!!github.id)
   if (p.number !== r.pr || p.base.repo.full_name.toLowerCase() !== r.repo)
     throw Error("GitHub returned a different PR.")
   const files: RemoteFile[] = [],
@@ -256,6 +217,7 @@ export async function primary(
     throw Error("Comparison changed while reading. Refresh to load the new head.")
   return {
     ...toItem(p),
+    images: github.id && p.body_html ? uploads(p.body_html) : undefined,
     head: p.head.sha,
     base: p.base.sha,
     branch: p.head.ref,
@@ -267,7 +229,7 @@ export async function primary(
     warnings,
   }
 }
-export async function details(pr: PR, signal: AbortSignal) {
+export async function details({ get }: GitHub, pr: PR, signal: AbortSignal) {
   const { repo, number, head } = pr
   const warnings: string[] = [],
     activity: Activity[] = []

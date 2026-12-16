@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { z } from "zod"
 import { ArrowLeft, ExternalLink, ChevronDown } from "lucide-react"
-import { get, bytes, response } from "./api"
+import { useGitHub, bytes } from "./github"
 import { Busy, Fault, Status } from "./common"
 import { demoPR } from "./demo"
 import { message, type Route } from "./types"
@@ -30,6 +30,7 @@ const exampleJobs = demoPR.checks!.map((c) => ({
   steps: ["Checkout", "Install Rust", "Run " + c.name].map((name) => ({ name, ...done })),
 }))
 export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
+  const { get } = useGitHub()
   const [runs, set] = useState<Run[]>(),
     [selected, pick] = useState<Run>(),
     [jobs, load] = useState<Job[]>(),
@@ -173,6 +174,7 @@ export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
   )
 }
 function Output({ job, route }: { job: Job; route: Route }) {
+  const { response } = useGitHub()
   const [text, set] = useState(""),
     [notice, say] = useState("Reading job log…")
   useEffect(() => {
@@ -212,7 +214,7 @@ function Output({ job, route }: { job: Job; route: Route }) {
       <h3>Job log</h3>
       {text && <pre className="plain">{text}</pre>}
       <p className="muted">{notice}</p>
-      {route.origin === "public" && (
+      {route.origin === "github" && (
         <a
           target="_blank"
           rel="noreferrer"

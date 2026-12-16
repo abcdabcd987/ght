@@ -10,7 +10,8 @@ import {
 } from "lucide-react"
 import { z } from "zod"
 import { age, Avatar, Busy, Fault, MarkdownText, State, useKey } from "./common"
-import { get, list } from "./api"
+import { list } from "./api"
+import { useGitHub } from "./github"
 import { demoPulls, demoIssues, demoPR } from "./demo"
 import { message, type Route, type Item } from "./types"
 import { blob, pathOf } from "./objects"
@@ -20,6 +21,7 @@ export function Browser({ route, go, cache }: Props) {
   return <Inbox route={route} go={go} />
 }
 function Inbox({ route, go }: Omit<Props, "cache">) {
+  const github = useGitHub()
   const issue = route.view === "issues"
   const [items, set] = useState<Item[]>(),
     [index, pick] = useState(0),
@@ -34,7 +36,9 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
   useEffect(() => {
     const c = new AbortController()
     const load =
-      route.origin === "demo" ? Promise.resolve(issue ? demoIssues : demoPulls) : list(route, c.signal)
+      route.origin === "demo"
+        ? Promise.resolve(issue ? demoIssues : demoPulls)
+        : list(github, route, c.signal)
     load
       .then((items) => {
         if (!c.signal.aborted) set(items)
@@ -97,7 +101,7 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
             </button>
           ))
         )}
-        {route.origin === "public" && !route.issue && (
+        {route.origin === "github" && !route.issue && (
           <small>First 50 open {issue ? "issue feed entries, PRs excluded" : "PRs"}</small>
         )}
       </aside>
@@ -141,6 +145,7 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
   )
 }
 function IssueThread({ repo, number, demo }: { repo: string; number: number; demo: boolean }) {
+  const { get } = useGitHub()
   const [comments, set] = useState<{ user?: { login: string } | null; body: string }[]>(),
     [error, fail] = useState("")
   useEffect(() => {
@@ -197,6 +202,8 @@ const entry = z.object({
 })
 type Entry = z.infer<typeof entry>
 function Code({ route, cache }: { route: Route; cache: boolean }) {
+  const github = useGitHub()
+  const { get } = github
   const [dir, cd] = useState(""),
     [files, set] = useState<Entry[]>(),
     [current, select] = useState<Entry>(),
@@ -262,7 +269,7 @@ function Code({ route, cache }: { route: Route; cache: boolean }) {
     else if (current.size > 1048576 || current.type !== "file")
       fail("Read-only code browsing supports UTF-8 files up to 1 MiB.")
     else
-      blob(route.repo, current.sha, controller.signal, cache)
+      blob(github, route.repo, current.sha, controller.signal, cache)
         .then((t) => {
           if (!controller.signal.aborted) read(t)
         })

@@ -500,6 +500,12 @@ main,
   width: 26px;
   height: 26px;
 }
+.treeTotals {
+  margin: -5px 18px 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--mid);
+}
 .field {
   display: flex;
   gap: 9px;
@@ -549,10 +555,11 @@ main,
 }
 .fileRow {
   display: flex;
+  container-type: inline-size;
   align-items: center;
   box-shadow: inset 3px 0 transparent;
   padding-right: 18px;
-  gap: 12px;
+  gap: 10px;
 }
 .fileRow:hover {
   background: var(--soft);
@@ -566,15 +573,31 @@ main,
 }
 .fileRow > button:first-child {
   flex: 1;
+  min-width: 0;
   padding-right: 0;
-  gap: 9px;
+  gap: 7px;
 }
 .fileRow > button:first-child:hover {
   background: transparent;
 }
-.fileRow > button:first-child span {
+.fileRow .filename {
   overflow: hidden;
   text-overflow: ellipsis;
+  margin-right: auto;
+}
+.fileRow .stats {
+  flex: none;
+  font-size: 12px;
+  gap: 5px;
+}
+@container (width < 255px) {
+  .fileRow > button:first-child {
+    max-inline-size: 100%;
+    padding-left: 18px !important;
+  }
+  .fileRow > button:first-child svg {
+    display: none;
+  }
 }
 .fileRow.viewed:not(.active) > button:first-child {
   opacity: 0.72;
@@ -588,7 +611,7 @@ main,
   height: 16px;
 }
 .letter {
-  margin-left: auto;
+  flex: none;
   font: 600 12px var(--mono);
   color: var(--dim);
 }
@@ -1211,6 +1234,19 @@ dialog::backdrop {
   letter-spacing: -0.2px;
 }
 .dialogInner .muted {
+  font-size: 13px;
+}
+.tokenPanel,
+.tokenPanel form {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+.tokenPanel {
+  border-bottom: 1px solid var(--edge);
+  padding-bottom: 15px;
+}
+.tokenPanel label {
   font-size: 13px;
 }
 .dialogInner .hint {
