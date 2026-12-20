@@ -137,6 +137,108 @@ test("comment outline opens the exact thread, keyboard reply and description fro
     expect(await page.locator(selector).evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0)
   }
 })
+test("tree aligns siblings and indents each visible level even at minimum width", async ({ page }) => {
+  const paths = [
+    "root.md",
+    "src/lib.rs",
+    "src/a/mod.rs",
+    "src/a/b/api.rs",
+    "src/a/b/c/run.rs",
+    "src/a/b/c/d/run.rs",
+  ]
+  await load(page, { ...snapshot, files: paths.map((filename) => ({ ...snapshot.files[0], filename })) })
+  const tree = page.locator(".treeList")
+  const names = tree.locator(".filename, .folder span")
+  const positions = (selector = ".filename, .folder span") =>
+    tree.locator(selector).evaluateAll((items) => items.map((item) => item.getBoundingClientRect().left))
+  async function checkLevels() {
+    await expect(names).toHaveText([
+      "src",
+      "a",
+      "b",
+      "c",
+      "d",
+      "run.rs",
+      "run.rs",
+      "api.rs",
+      "mod.rs",
+      "lib.rs",
+      "root.md",
+    ])
+    // Each directory aligns with its file sibling on the way back out.
+    for (const x of [
+      await positions(),
+      await positions(".fileRow button:first-child svg, .folder svg + svg"),
+    ]) {
+      expect(x.slice(0, 5)).toEqual(x.slice(6).reverse())
+      for (let i = 1; i <= 5; i++) expect(x[i] - x[i - 1]).toBeGreaterThanOrEqual(10)
+    }
+    expect(new Set(await positions(".fileRow .tick")).size).toBe(1)
+    expect(await tree.evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0)
+  }
+  await checkLevels()
+  for (let i = 0; i < 3; i++) await page.keyboard.press("[")
+  await checkLevels()
+  await page.getByTitle("Flat list").click()
+  await expect(names).toHaveText(paths)
+  expect(new Set(await positions()).size).toBe(1)
+  await page.getByTitle("File tree", { exact: true }).click()
+  await checkLevels()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByTitle("Toggle file tree (b)").click()
+  await checkLevels()
+  await tree.getByTitle(paths[5], { exact: true }).click()
+  await expect(tree).toHaveCount(0)
+  await expect(page.locator(".pinned .fileHeader strong")).toHaveText(paths[5])
+})
+test("an oversized branch leaves shallow counts visible and its own controls reachable", async ({
+  page,
+}) => {
+  const files = Array.from({ length: 9 }, (_, depth) => ({
+    ...snapshot.files[0],
+    filename: "dir/".repeat(depth) + "index.ts",
+  }))
+  const deep = files.at(-1)!
+  deep.additions = 1234567
+  deep.deletions = 8765432
+  await load(page, { ...snapshot, files })
+  const tree = page.locator(".treeList")
+  const check = tree.getByLabel("Mark " + deep.filename + " viewed")
+  await expect(check).toBeAttached()
+  for (let i = 0; i < 3; i++) await page.keyboard.press("[")
+  await expect(tree.getByTitle("index.ts", { exact: true }).locator(".stats")).toBeInViewport({ ratio: 1 })
+  await expect(tree.getByLabel("Mark index.ts viewed")).toBeInViewport({ ratio: 1 })
+  await check.click()
+  await expect(check).toBeChecked()
+  await expect(check).toBeInViewport({ ratio: 1 })
+  await expect(tree.getByTitle(deep.filename, { exact: true }).locator(".stats")).toBeInViewport({
+    ratio: 1,
+  })
+})
+test("compact folders collapse by their displayed paths and filtering preserves folds", async ({
+  page,
+}) => {
+  const paths = ["src/cache/index.rs", "tests/unit/cache/index.rs", "README.md"]
+  await load(page, { ...snapshot, files: paths.map((filename) => ({ ...snapshot.files[0], filename })) })
+  const tree = page.locator(".treeList")
+  const files = tree.locator(".filename")
+  const tests = tree.getByRole("button", { name: "tests/unit/cache", exact: true })
+  await expect(tests).toBeVisible()
+  await page.getByTitle("Collapse directories").click()
+  await expect(files).toHaveText(["README.md"])
+  await tests.click()
+  await expect(tree.getByTitle(paths[1], { exact: true })).toBeVisible()
+  await page.getByLabel("Filter files").fill("index")
+  await expect(files).toHaveCount(2)
+  await tests.click()
+  await expect(tests).toHaveAttribute("aria-expanded", "false")
+  await expect(tree.getByTitle(paths[0], { exact: true })).toBeVisible()
+  await page.getByLabel("Clear filter").click()
+  await expect(tests).toHaveAttribute("aria-expanded", "true")
+  await expect(tree.getByTitle(paths[0], { exact: true })).toHaveCount(0)
+  await page.getByTitle("Expand directories").click()
+  await expect(files).toHaveCount(3)
+})
 test("sidebar keeps per-file and total counts readable in tree and flat views", async ({ page }) => {
   const path = "nested/chunk/" + "extra-long-name-".repeat(8) + ".rs"
   await load(page, {

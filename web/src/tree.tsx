@@ -40,6 +40,21 @@ function hierarchy(files: FileInfo[], filter: string, tree: boolean) {
       }
     parent.items.push(i)
   })
+  // Fold and render the same visible paths, including single-child chains.
+  function compact(parent: FolderNode) {
+    const dirs = new Map<string, FolderNode>()
+    for (let [name, node] of parent.dirs) {
+      while (node.dirs.size === 1 && !node.items.length) {
+        const [child, sub] = node.dirs.entries().next().value!
+        name += "/" + child
+        node = sub
+      }
+      dirs.set(name, node)
+      compact(node)
+    }
+    parent.dirs = dirs
+  }
+  compact(root)
   return root
 }
 export function FileIcon({ name }: { name: string }) {
@@ -103,33 +118,36 @@ export function Tree({
   readingIntro,
   loading,
 }: Props) {
-  const [query, change] = useState(""),
-    [showMessages, show] = useState(true),
-    [folds, fold] = useState<string[]>([])
+  const [query, setQuery] = useState("")
+  const [showMessages, show] = useState(true)
+  // Searching reveals matches without changing the unfiltered tree's folds.
+  const [saved, setSaved] = useState<string[]>([])
+  const [filtered, setFiltered] = useState<string[]>([])
+  const folds = query ? filtered : saved
+  const fold = query ? setFiltered : setSaved
+  function change(value: string) {
+    setQuery(value)
+    setFiltered([])
+  }
   const root = useMemo(() => hierarchy(files, query, prefs.tree), [files, query, prefs.tree])
   function rows(folder: FolderNode, depth = 0, path = ""): React.ReactNode {
     return (
-      <>
+      <div className="treeLevel" style={{ "--depth": depth } as React.CSSProperties}>
         {[...folder.dirs].map(([name, node]) => {
-          while (node.dirs.size === 1 && !node.items.length) {
-            const [child, sub] = node.dirs.entries().next().value!
-            name += "/" + child
-            node = sub
-          }
-          const key = path + "/" + name,
-            hidden = folds.includes(key) && !query
+          const key = path ? path + "/" + name : name,
+            hidden = folds.includes(key)
           const Icon = hidden ? Folder : FolderOpen
           return (
-            <div key={key}>
+            <div className="branch" key={key + "/"}>
               <button
                 className="folder"
-                style={{ paddingLeft: 7 + Math.min(depth, 3) * 13 }}
+                title={key + "/"}
                 aria-expanded={!hidden}
                 onClick={() => fold(hidden ? folds.filter((k) => k !== key) : [...folds, key])}
               >
                 <ChevronDown className={hidden ? "right" : ""} />
                 <Icon />
-                {name}
+                <span className="ellipsis">{name}</span>
               </button>
               {!hidden && rows(node, depth + 1, key)}
             </div>
@@ -152,11 +170,7 @@ export function Tree({
               className={"fileRow " + (active === i ? "active " : "") + (viewed ? "viewed" : "")}
               data-file={i}
             >
-              <button
-                title={path}
-                onClick={() => select(i)}
-                style={{ paddingLeft: 12 + Math.min(depth, 3) * 13 }}
-              >
+              <button title={path} onClick={() => select(i)}>
                 <FileIcon name={path} />
                 <span className="filename">{prefs.tree ? path.split("/").pop() : path}</span>
                 <Counts additions={f.additions} deletions={f.deletions} />
@@ -166,7 +180,7 @@ export function Tree({
             </div>
           )
         })}
-      </>
+      </div>
     )
   }
   const progress = seen.filter((x) => files.some((f) => f.filename === x)).length
@@ -193,7 +207,8 @@ export function Tree({
           <button
             className="icon"
             title={folds.length ? "Expand directories" : "Collapse directories"}
-            onClick={() => fold(folds.length ? [] : [...root.dirs.keys()].map((k) => "/" + k))}
+            disabled={!root.dirs.size}
+            onClick={() => fold(folds.length ? [] : [...root.dirs.keys()])}
           >
             {folds.length ? <ChevronsUpDown /> : <ChevronsDownUp />}
           </button>
@@ -229,7 +244,7 @@ export function Tree({
           <kbd>f</kbd>
         )}
       </div>
-      <div className="treeList">
+      <div className={prefs.tree ? "treeList" : "treeList flat"}>
         {rows(root)}
         {!root.dirs.size && !root.items.length && <p className="muted">No matching files</p>}
       </div>

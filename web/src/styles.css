@@ -607,14 +607,40 @@ button:focus-visible .contextKey {
   color: var(--text);
 }
 .treeList {
+  container-type: inline-size;
   overflow: auto;
   flex: 1;
   padding: 1px 0 6px;
   min-height: 48px;
 }
+/* A deep branch can scroll without pushing every other row's counts away. */
+.folder,
+.fileRow {
+  min-width: max-content;
+}
+/* Reserve the disclosure column on files as well as directories. */
+.treeLevel {
+  --inset: calc(23px + var(--depth) * 14px);
+}
+.flat .treeLevel {
+  --inset: 11px;
+}
+.branch {
+  position: relative;
+}
+.branch::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--inset) - 11px);
+  top: 24px;
+  bottom: 0;
+  border-left: 1px solid var(--edge);
+  pointer-events: none;
+}
 .folder,
 .fileRow > button:first-child {
   width: 100%;
+  padding-left: var(--inset);
   justify-content: flex-start;
   height: 24px;
   border-radius: 0;
@@ -627,6 +653,7 @@ button:focus-visible .contextKey {
   margin-top: 0;
 }
 .folder svg:first-child {
+  margin-left: -18px;
   width: 13px;
   color: var(--dim);
 }
@@ -634,9 +661,13 @@ button:focus-visible .contextKey {
   color: #91a7c5;
   fill: #91a7c527;
 }
+.folder svg + svg,
+.fileRow > button:first-child svg {
+  width: 16px;
+  height: 16px;
+}
 .fileRow {
   display: flex;
-  container-type: inline-size;
   align-items: center;
   box-shadow: inset 3px 0 transparent;
   padding-right: 10px;
@@ -661,23 +692,38 @@ button:focus-visible .contextKey {
 .fileRow > button:first-child:hover {
   background: transparent;
 }
+.folder .ellipsis,
 .fileRow .filename {
+  flex: 1;
+  width: 0;
+  min-width: 3ch;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-right: auto;
 }
 .fileRow .stats {
   flex: none;
   font-size: 12px;
   gap: 5px;
 }
-@container (width < 255px) {
-  .fileRow > button:first-child {
-    max-inline-size: 100%;
-    padding-left: 18px !important;
+@container (width < 265px) {
+  .treeLevel {
+    --inset: calc(19px + var(--depth) * 12px);
   }
-  .fileRow > button:first-child svg {
-    display: none;
+  .folder,
+  .fileRow > button:first-child {
+    gap: 4px;
+  }
+  .folder svg:first-child {
+    margin-left: -16px;
+    width: 12px;
+  }
+  .fileRow {
+    padding-right: 7px;
+    gap: 4px;
+  }
+  .fileRow .stats {
+    gap: 3px;
   }
 }
 .fileRow.viewed:not(.active) > button:first-child {
@@ -685,11 +731,6 @@ button:focus-visible .contextKey {
 }
 .rust {
   color: var(--orange);
-}
-.fileRow .rust,
-.fileRow .blue {
-  width: 16px;
-  height: 16px;
 }
 .letter {
   flex: none;
