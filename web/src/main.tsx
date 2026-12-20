@@ -31,7 +31,8 @@ import { clearBlobs, cacheDir } from "./objects"
 import { offline } from "./api"
 import { Reader } from "./core"
 import { address, currentPath, destination, fromPath } from "./routes"
-import { Busy, Dialog, Fault, useKey } from "./common"
+import { Avatar, Busy, Dialog, Fault, useKey } from "./common"
+import { Avatars, useClearPhotos } from "./avatars"
 import { Workspace } from "./workspace"
 import { useSession } from "./session"
 import { Browser } from "./browse"
@@ -43,6 +44,21 @@ const tabs = [
   ["code", "Code", Code2],
   ["ci", "Actions", CirclePlay],
 ] as const
+function Providers({
+  github,
+  cache,
+  children,
+}: {
+  github: Access["github"]
+  cache: boolean
+  children: React.ReactNode
+}) {
+  return (
+    <GitHubContext value={github}>
+      <Avatars cache={cache}>{children}</Avatars>
+    </GitHubContext>
+  )
+}
 function App({ initial }: { initial: Access }) {
   const [access, setAccess] = useState(initial)
   const { github } = access
@@ -162,7 +178,7 @@ function App({ initial }: { initial: Access }) {
     go({ view, origin: route.origin, repo: route.repo, ...(view === "ci" ? { pr: route.pr } : {}) })
   }
   function refreshNow() {
-    if (route.view === "pr") reload((n) => n + 1)
+    if (route.view === "pr" || route.view === "issues" || route.view === "pulls") reload((n) => n + 1)
     else remount((n) => n + 1)
   }
   useEffect(() => {
@@ -207,7 +223,7 @@ function App({ initial }: { initial: Access }) {
   ))
   const name = route.repo.split("/")
   return (
-    <GitHubContext value={github}>
+    <Providers github={github} cache={persist !== "Opening" && prefs.cache}>
       <div
         className="shell"
         data-theme={prefs.theme}
@@ -252,16 +268,31 @@ function App({ initial }: { initial: Access }) {
           ) : linkError ? (
             <Fault error={linkError} />
           ) : route.view === "pr" ? (
-            <Pull {...{ route, go, lib, say, report, refresh, focusFiles }} retry={refreshNow} />
+            <Pull
+              {...{ route, go, lib, say, report, refresh, focusFiles }}
+              retry={refreshNow}
+              settings={() => open("settings")}
+            />
           ) : route.view === "ci" ? (
             <CI route={route} go={go} select={select} />
           ) : (
-            <Browser route={route} go={go} select={select} cache={prefs.cache} />
+            <Browser
+              route={route}
+              go={go}
+              select={select}
+              refresh={refresh}
+              cache={persist !== "Opening" && prefs.cache}
+              lib={lib}
+            />
           )}
         </main>
         <footer>
           <button className="origin" onClick={() => open("go")}>
-            <span />
+            {route.origin === "github" && github.login && github.avatar ? (
+              <Avatar login={github.login} url={github.avatar} />
+            ) : (
+              <span />
+            )}
             {route.origin === "demo"
               ? "Demo"
               : route.origin === "snapshot"
@@ -339,7 +370,7 @@ function App({ initial }: { initial: Access }) {
             </p>
             <p>
               Review drafts stay in this browser. Use Review to export a backup or hand staged comments to
-              the native app. The browser never publishes.
+              the native app. Only a separately confirmed PR status change writes to GitHub.
             </p>
             <h3 className="row">
               <Keyboard /> Shortcuts
@@ -354,6 +385,7 @@ function App({ initial }: { initial: Access }) {
                 ["[ ]", "Resize files pane"],
                 ["1 2", "Unified or split diff"],
                 ["d", "Toggle diff focus"],
+                ["D", "Change PR draft status…"],
                 ["w", "Wrap lines"],
                 ["F", "Fold or expand current file"],
                 ["Enter", "Reply or edit a focused comment"],
@@ -375,10 +407,11 @@ function App({ initial }: { initial: Access }) {
         )}
         {view === "settings" && <SettingsPanel {...{ lib, close, access, changeAccess }} />}
       </div>
-    </GitHubContext>
+    </Providers>
   )
 }
 function Pull({
+  settings,
   route,
   go,
   focusFiles,
@@ -396,11 +429,12 @@ function Pull({
   report: (s: string) => void
   refresh: number
   retry: () => void
+  settings: () => void
 }) {
   const { value: prefs, status } = useRecord(lib.prefs)
   // Switching between a PR and its /files view is not a new data source.
   const [source] = useState(route)
-  const { session, progress, failure } = useSession(
+  const { session, progress, failure, changeState } = useSession(
     source,
     refresh,
     status === "Opening" ? undefined : prefs.cache,
@@ -417,7 +451,8 @@ function Pull({
       {session ? (
         <Workspace
           key={session.pr.head + ":" + session.pr.base}
-          {...{ session, route, go, lib, prefs, say, report, focusFiles }}
+          refreshing={!!progress || !!failure}
+          {...{ session, route, go, lib, prefs, say, report, focusFiles, changeState, settings }}
         />
       ) : progress ? (
         <Busy text={progress} />
@@ -516,6 +551,7 @@ function Go({
   )
 }
 function SettingsPanel({ lib, close, ...auth }: { lib: Library; close: () => void } & AccessProps) {
+  const clearPhotos = useClearPhotos()
   const { value: p, status } = useRecord(lib.prefs)
   const change = lib.prefs.edit
   const [storage, show] = useState("Checking storage…"),
@@ -577,7 +613,7 @@ function SettingsPanel({ lib, close, ...auth }: { lib: Library; close: () => voi
           <input type="checkbox" checked={p.wrap} onChange={() => change({ wrap: !p.wrap })} />
         </label>
         <label>
-          Cache anonymous reads · 40 MiB
+          Cache lists, public files and avatars
           <input type="checkbox" checked={p.cache} onChange={() => change({ cache: !p.cache })} />
         </label>
       </div>
@@ -613,9 +649,9 @@ function SettingsPanel({ lib, close, ...auth }: { lib: Library; close: () => voi
         {storage}
       </div>
       <p className="muted">
-        Drafts and viewed files use IndexedDB, separate from public downloads. If saving is unavailable or
-        conflicts with another tab, export your draft before leaving. Clearing site data removes local
-        drafts.
+        Filters, including repository names and search text, are saved locally like drafts. Signed-in lists
+        are encrypted with a saved connection or kept in memory for a tab-only connection. Clearing site
+        data removes drafts. Export them before leaving if saving fails.
       </p>
       <div className="row wrap">
         <button
@@ -638,9 +674,9 @@ function SettingsPanel({ lib, close, ...auth }: { lib: Library; close: () => voi
         </button>
         <button
           onClick={() =>
-            clearBlobs()
+            Promise.all([clearBlobs(), clearPhotos(), auth.access.github.inboxes.clear()])
               .then(() => {
-                set("Public downloads cleared. Drafts kept.")
+                set("Downloads cleared. Filters and drafts kept.")
                 void probe()
               })
               .catch(() => set("Cache unavailable."))

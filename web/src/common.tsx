@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, type ReactNode } from "react"
 import Markdown from "react-markdown"
 import gfm from "remark-gfm"
 import { descriptionImages, DescriptionImage, type Media } from "./description"
+import { Photo } from "./avatars"
 import { X, CheckCircle2, CircleDashed, XCircle, GitPullRequest, GitMerge, CircleDot } from "lucide-react"
 export function age(iso?: string) {
   if (!iso) return ""
@@ -18,10 +19,10 @@ export function age(iso?: string) {
           ? Math.floor(m / 1440) + "d ago"
           : new Date(iso).toLocaleDateString()
 }
-export function Avatar({ login }: { login: string }) {
+export function Avatar({ login, url }: { login: string; url?: string }) {
   let n = 0
   for (const c of login) n = (Math.imul(n, 37) + c.charCodeAt(0)) | 0
-  return (
+  const fallback = (
     <svg
       aria-hidden
       width="22"
@@ -38,6 +39,13 @@ export function Avatar({ login }: { login: string }) {
         ) : null
       })}
     </svg>
+  )
+  return url ? (
+    <Photo key={url} url={url}>
+      {fallback}
+    </Photo>
+  ) : (
+    fallback
   )
 }
 export const MarkdownText = memo(

@@ -62,11 +62,15 @@ export function useSession(route: Route, refresh: number, cache: boolean | undef
       if (doc.loading) {
         const extra = await details(github, pr, signal)
         if (!signal.aborted)
-          set({
-            ...doc,
-            pr: { ...doc.pr, ...extra, warnings: [...pr.warnings, ...extra.warnings] },
-            loading: false,
-          })
+          set((current) =>
+            current?.reader !== reader
+              ? current
+              : {
+                  ...current,
+                  pr: { ...current.pr, ...extra, warnings: [...pr.warnings, ...extra.warnings] },
+                  loading: false,
+                },
+          )
       }
     }
     start().catch((e) => {
@@ -82,5 +86,12 @@ export function useSession(route: Route, refresh: number, cache: boolean | undef
     }
   }, [route, refresh, ready, github])
   useEffect(() => () => session?.reader.close(), [session?.reader])
-  return { session, progress, failure }
+  function changeState(state: string) {
+    set((current) =>
+      current && current.reader === session?.reader
+        ? { ...current, pr: { ...current.pr, state } }
+        : current,
+    )
+  }
+  return { session, progress, failure, changeState }
 }

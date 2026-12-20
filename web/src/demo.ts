@@ -150,6 +150,8 @@ export const demoPR: PR = {
   title: "Add stale-while-revalidate to the cache",
   author: "maya",
   state: "Open",
+  labels: ["cache"],
+  assignees: ["noah"],
   body: "Serve stale entries while refreshing them in the background. This avoids blocking reads on cache misses and keeps refreshes deduplicated per key.",
   branch: "feat/stale-cache",
   target: "main",
@@ -200,6 +202,7 @@ export const demoPulls: Item[] = [
     body: "Report fresh, stale, and missed reads separately.\n\n![Cache read timeline](cache-read.svg)",
     images: { "cache-read.svg": "data:image/svg+xml;base64," + btoa(readPath) },
     state: "Draft",
+    labels: ["metrics"],
     date: ago(64),
   },
 ]
@@ -207,6 +210,8 @@ export const demoIssues: Item[] = [
   {
     number: 86,
     title: "Avoid blocking reads during a refresh",
+    labels: ["cache", "bug"],
+    assignees: ["maya"],
     author: "elin",
     body: "A slow upstream can stall concurrent readers. Serve stale entries for a bounded interval instead.",
     state: "Open",
@@ -215,6 +220,7 @@ export const demoIssues: Item[] = [
   {
     number: 82,
     title: "Document the cache eviction policy",
+    labels: ["documentation"],
     author: "noah",
     body: "Add a short example for the default policy and disabling stale reads.",
     state: "Open",

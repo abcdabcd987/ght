@@ -278,7 +278,7 @@ export function Reply({ a, doc }: { a: Activity; doc: Document<Draft> }) {
       }}
     >
       <div className="row wrap">
-        <Avatar login={a.author} />
+        <Avatar login={a.author} url={a.avatar} />
         <strong>{a.author}</strong>
         <span className="muted">
           {a.kind} {a.path && a.path + ":" + (a.line ?? "?")} · {age(a.date)}

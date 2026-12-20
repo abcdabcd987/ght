@@ -17,7 +17,7 @@ import {
 } from "lucide-react"
 import type { FileInfo, Prefs } from "./types"
 import type { Messages } from "./review"
-import { age } from "./common"
+import { age, Avatar } from "./common"
 type FolderNode = { dirs: Map<string, FolderNode>; items: number[] }
 const folder = (): FolderNode => ({ dirs: new Map(), items: [] })
 export function Counts({ additions, deletions }: Pick<FileInfo, "additions" | "deletions">) {
@@ -263,6 +263,7 @@ export function Tree({
                 onClick={() => intro(index)}
               >
                 <span className="row">
+                  {item.avatar && <Avatar login={item.author} url={item.avatar} />}
                   <strong className="ellipsis">{item.author}</strong>
                   <span className="ellipsis">
                     {item.path ? item.path + ":" + (item.line ?? "?") : item.kind}

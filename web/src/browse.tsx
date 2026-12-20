@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import {
   Folder,
   ArrowUp,
@@ -7,62 +7,158 @@ import {
   FileText,
   GitPullRequest,
   CircleDot,
+  ListFilter,
+  X,
 } from "lucide-react"
 import { z } from "zod"
 import { age, Avatar, Busy, Fault, MarkdownText, State, useKey } from "./common"
-import { list } from "./api"
-import { useGitHub } from "./github"
+import { type Library, useRecord } from "./storage"
+import { fetchResults, initial, matches, results, type Results, type Filter } from "./filters"
+import { AccessDenied, useGitHub } from "./github"
 import { demoPulls, demoIssues, demoPR } from "./demo"
 import { message, type Route, type Item } from "./types"
 import { blob, pathOf } from "./objects"
-type Props = { route: Route; go: (r: Route) => void; select: (r: Route) => void; cache: boolean }
-export function Browser({ route, go, cache, select }: Props) {
-  if (route.view === "code") return <Code {...{ route, cache, go, select }} />
-  return <Inbox {...{ route, go, select }} />
+type Props = {
+  route: Route
+  refresh: number
+  go: (r: Route) => void
+  select: (r: Route) => void
+  cache: boolean
+  lib: Library
 }
-function Inbox({ route, go, select }: Omit<Props, "cache">) {
+export function Browser(props: Props) {
+  if (props.route.view === "code") return <Code {...props} />
+  return <Inbox {...props} />
+}
+
+function Inbox({ route, go, select, lib, cache, refresh }: Props) {
   const github = useGitHub()
-  // Selecting a row updates the address but keeps the current list and filter.
   const [inbox] = useState(route)
-  const issue = route.view === "issues"
-  const [items, set] = useState<Item[]>(),
-    [index, pick] = useState(0),
-    [error, fail] = useState(""),
-    [q, search] = useState("")
-  const filtered = items?.filter((item) =>
-    (item.title + " " + item.number + " " + item.author).toLowerCase().includes(q.toLowerCase()),
-  )
-  const item = filtered?.[index]
-  function choose(i: number) {
-    pick(i)
-    if (issue && filtered?.[i]) select({ ...route, issue: filtered[i].number })
+  const issue = inbox.view === "issues"
+  const direct = !!inbox.issue
+  const scope = [
+    inbox.origin,
+    inbox.origin === "github" ? (github.id ?? "public") : "",
+    inbox.repo,
+    inbox.view,
+  ].join(":")
+  const doc = lib.filter(scope)
+  const { value: saved, status } = useRecord(doc)
+  const f = direct ? initial : saved
+  const ready = direct || status !== "Opening"
+  const [data, set] = useState<Results>()
+  const [selected, pick] = useState<number>()
+  const [extra, expand] = useState(false)
+  const [error, fail] = useState("")
+  const [busy, wait] = useState(true)
+  const [cached, flag] = useState(false)
+  const edited = useRef(false)
+  const search = useRef<HTMLInputElement>(null)
+  const active = f.author || f.label || f.assignee || f.review
+  const changed = active || f.text || f.state !== "Open"
+  const index = selected === undefined ? 0 : (data?.items.findIndex((p) => p.number === selected) ?? -1)
+  const item: Item | undefined = data?.items[index]
+  function update(change: Partial<Filter>) {
+    if (direct || !ready) return
+    edited.current = true
+    doc.edit(change)
+    if (route.issue) select(inbox)
+    set(undefined)
+    fail("")
+    wait(true)
+    pick(undefined)
   }
-  const open = (p: Item) => go({ ...route, view: "pr", pr: p.number, issue: undefined })
+  function choose(i: number) {
+    pick(data?.items[i]?.number)
+    if (issue && data?.items[i]) select({ ...route, issue: data.items[i].number })
+  }
+  const open = (p: Item) => go({ origin: route.origin, repo: route.repo, view: "pr", pr: p.number })
   const Icon = issue ? CircleDot : GitPullRequest
   useEffect(() => {
+    if (!ready) return
     const c = new AbortController()
-    const load =
-      inbox.origin === "demo"
-        ? Promise.resolve(
-            issue ? demoIssues.filter((p) => !inbox.issue || p.number === inbox.issue) : demoPulls,
-          )
-        : list(github, inbox, c.signal)
-    load
-      .then((items) => {
-        if (!c.signal.aborted) set(items)
-      })
-      .catch((e) => {
-        if (!c.signal.aborted) fail(message(e))
-      })
-    return () => c.abort()
-  }, [inbox, issue, github])
+    const { signal } = c
+    const key = JSON.stringify([scope, inbox.issue, f])
+    const demo = inbox.origin === "demo"
+    const version = github.inboxes.version
+    const debounce = edited.current && changed
+    edited.current = false
+    let finished = false
+    wait(true)
+    fail("")
+    flag(!!data)
+    if (!direct && f.text.trim().startsWith("@") && f.author.trim()) {
+      fail("Use either @author or the Author filter, not both.")
+      wait(false)
+      return
+    }
+    if (demo) {
+      const rows = issue
+        ? demoIssues
+        : demoPulls.map((p) => ({ ...p, state: lib.demoStates.get(p.number) ?? p.state }))
+      const items = rows.filter((p) => (direct ? p.number === inbox.issue : matches(p, f)))
+      set({ items, time: Date.now(), total: items.length })
+      flag(false)
+      wait(false)
+      return
+    }
+    // A manual refresh must not replace the currently displayed list with
+    // an older cached copy or discard the reader's selection.
+    if (cache && !direct && !data)
+      void github.inboxes
+        .get(key)
+        .then((raw) => {
+          if (!raw || signal.aborted || finished) return
+          const prior = results.parse(JSON.parse(raw))
+          if (Date.now() - prior.time > 7 * 86400000) return
+          set(prior)
+          pick((current) => current ?? prior.items[0]?.number)
+          flag(true)
+        })
+        .catch(() => {})
+    const timer = window.setTimeout(
+      async () => {
+        try {
+          const fresh = await fetchResults(github, inbox, f, signal)
+          if (signal.aborted) return
+          finished = true
+          set(fresh)
+          pick((current) => current ?? fresh.items[0]?.number)
+          flag(false)
+          if (cache && !direct)
+            void github.inboxes.set(key, JSON.stringify(fresh), signal, version).catch(() => {})
+        } catch (e) {
+          if (signal.aborted) return
+          if (e instanceof AccessDenied) {
+            finished = true
+            set(undefined)
+            flag(false)
+            void github.inboxes.evict(key).catch(() => {})
+          }
+          fail(message(e))
+        } finally {
+          if (!signal.aborted) wait(false)
+        }
+      },
+      debounce ? 400 : 0,
+    )
+    return () => {
+      c.abort()
+      clearTimeout(timer)
+    }
+  }, [inbox, ready, f, refresh, lib, github, cache, scope, direct, issue, changed])
   useKey((e) => {
-    if (!filtered?.length) return
+    if (e.key === "f" && !direct) {
+      e.preventDefault()
+      search.current?.focus()
+      return
+    }
+    if (!data?.items.length) return
     if (["j", "k", "ArrowUp", "ArrowDown"].includes(e.key)) {
       e.preventDefault()
       const next = Math.max(
         0,
-        Math.min(filtered.length - 1, index + ("j ArrowDown".includes(e.key) ? 1 : -1)),
+        Math.min(data.items.length - 1, index + ("j ArrowDown".includes(e.key) ? 1 : -1)),
       )
       choose(next)
       document.querySelector('[data-item="' + next + '"]')?.scrollIntoView({ block: "nearest" })
@@ -70,26 +166,124 @@ function Inbox({ route, go, select }: Omit<Props, "cache">) {
   })
   return (
     <div className="browse">
-      <aside>
-        <h2>{issue ? "Issues" : "Pull requests"}</h2>
-        <input
-          className="searchBox"
-          placeholder="Filter by title, author or number…"
-          value={q}
-          onChange={(e) => {
-            search(e.target.value)
-            pick(0)
-            if (route.issue && !inbox.issue) select(inbox)
-          }}
-        />
-        {error ? (
-          <Fault error={error} />
-        ) : !filtered ? (
+      <aside className="inbox">
+        <div className="row inboxTitle">
+          <h2>{issue ? "Issues" : "Pull requests"}</h2>
+          {data && (
+            <span className="muted">
+              {data.items.length}
+              {data.total !== undefined && data.total > data.items.length ? " of " + data.total : ""}
+            </span>
+          )}
+          {direct ? (
+            <button
+              className="push"
+              onClick={() => go({ origin: inbox.origin, repo: inbox.repo, view: "issues" })}
+            >
+              All issues
+            </button>
+          ) : (
+            changed && (
+              <button className="push" onClick={() => update(initial)}>
+                Reset
+              </button>
+            )
+          )}
+        </div>
+        {!direct && (
+          <>
+            <div className="row inboxSearch" title="Search titles, @author or #number">
+              <input
+                ref={search}
+                className="searchBox"
+                type="search"
+                aria-label="Filter by title, @author or number"
+                placeholder="Filter by title, @author or #number…"
+                maxLength={120}
+                value={f.text}
+                disabled={!ready}
+                onChange={(e) => update({ text: e.target.value })}
+              />
+              <kbd>f</kbd>
+            </div>
+            <div className="row inboxControls">
+              <select
+                aria-label="State"
+                value={f.state}
+                onChange={(e) => update({ state: e.target.value as Filter["state"] })}
+              >
+                {["Open", "Closed", "All", ...(issue ? [] : ["Draft", "Ready", "Merged"])].map((s) => (
+                  <option key={s} value={s}>
+                    {s === "Ready" ? "Ready for review" : s}
+                  </option>
+                ))}
+              </select>
+              <button className="bordered" aria-expanded={extra} onClick={() => expand(!extra)}>
+                <ListFilter />
+                Filters
+                {active
+                  ? " (" + [f.author, f.label, f.assignee, f.review].filter(Boolean).length + ")"
+                  : ""}
+              </button>
+            </div>
+            {extra && (
+              <div className="moreFilters">
+                {(["author", "label", "assignee"] as const).map((name) => (
+                  <label key={name}>
+                    {name[0].toUpperCase() + name.slice(1)}
+                    <input
+                      aria-label={name[0].toUpperCase() + name.slice(1)}
+                      maxLength={64}
+                      placeholder={name === "label" ? "Label name" : "GitHub login"}
+                      value={f[name]}
+                      onChange={(e) => update({ [name]: e.target.value })}
+                    />
+                  </label>
+                ))}
+                {!issue && inbox.origin === "github" && github.id && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={f.review}
+                      onChange={(e) => update({ review: e.target.checked })}
+                    />
+                    Review requested from me
+                  </label>
+                )}
+              </div>
+            )}
+            {active && !extra && (
+              <div className="row wrap filterChips">
+                {(["author", "label", "assignee", "review"] as const).map((k) =>
+                  f[k] ? (
+                    <button
+                      className="bordered"
+                      key={k}
+                      onClick={() => update({ [k]: k === "review" ? false : "" })}
+                    >
+                      {k === "review" ? "Review requested" : k + ":" + f[k]} <X />
+                    </button>
+                  ) : null,
+                )}
+              </div>
+            )}
+            {status === "Conflict" || status === "Unreadable" || status === "Session only" ? (
+              <small>Filters are session only · {status}</small>
+            ) : null}
+          </>
+        )}
+        {cached && data && (
+          <small>
+            Cached {new Date(data.time).toLocaleString()} {busy ? "· Refreshing…" : ""}
+          </small>
+        )}
+        {error && <Fault error={error} />}
+        {busy && !data ? (
           <Busy text="Reading GitHub…" />
-        ) : !filtered.length ? (
+        ) : data && !data.items.length ? (
           <p className="muted">No matching items in this list.</p>
         ) : (
-          filtered.map((p, i) => (
+          data?.items.map((p, i) => (
             <button
               className="item"
               onClick={() => choose(i)}
@@ -100,26 +294,31 @@ function Inbox({ route, go, select }: Omit<Props, "cache">) {
                 if (!issue) open(p)
               }}
             >
-              <Icon />
+              <Icon className={"statusIcon " + p.state} />
               <div>
                 {p.title}
-                <small>
-                  #{p.number} · {p.author} · {age(p.date)}
+                <small className="row wrap">
+                  <Avatar login={p.author} url={p.avatar} />
+                  {p.author} · #{p.number} · {p.state} · {age(p.date)}
                 </small>
               </div>
             </button>
           ))
         )}
-        {route.origin === "github" && !inbox.issue && (
+        {data?.partial && <small>GitHub returned incomplete search results.</small>}
+        {inbox.origin === "github" && !direct && data && data.total === undefined && (
           <small>First 50 open {issue ? "issue feed entries, PRs excluded" : "PRs"}</small>
         )}
       </aside>
       <article>
+        {selected !== undefined && data && !item && (
+          <p className="muted">#{selected} is no longer in these results. Choose another item.</p>
+        )}
         {item && (
           <>
             <div className="row wrap">
               <State issue={issue} value={item.state} />
-              <Avatar login={item.author} />
+              <Avatar login={item.author} url={item.avatar} />
               {item.author}
               <span className="muted">{age(item.date)}</span>
             </div>
@@ -141,7 +340,7 @@ function Inbox({ route, go, select }: Omit<Props, "cache">) {
             />
             {issue && (
               <IssueThread
-                key={item.number}
+                key={item.number + ":" + refresh}
                 repo={route.repo}
                 number={item.number}
                 demo={route.origin === "demo"}
@@ -155,7 +354,8 @@ function Inbox({ route, go, select }: Omit<Props, "cache">) {
 }
 function IssueThread({ repo, number, demo }: { repo: string; number: number; demo: boolean }) {
   const { get } = useGitHub()
-  const [comments, set] = useState<{ user?: { login: string } | null; body: string }[]>(),
+  const [comments, set] =
+      useState<{ user?: { login: string; avatar_url?: string | null } | null; body: string }[]>(),
     [error, fail] = useState("")
   useEffect(() => {
     const ctrl = new AbortController()
@@ -174,7 +374,12 @@ function IssueThread({ repo, number, demo }: { repo: string; number: number; dem
         .then((data) =>
           set(
             z
-              .array(z.object({ user: z.object({ login: z.string() }).nullish(), body: z.string() }))
+              .array(
+                z.object({
+                  user: z.object({ login: z.string(), avatar_url: z.string().nullish() }).nullish(),
+                  body: z.string(),
+                }),
+              )
               .parse(data),
           ),
         )
@@ -191,7 +396,10 @@ function IssueThread({ repo, number, demo }: { repo: string; number: number; dem
       ) : comments.length ? (
         comments.map((p, i) => (
           <div key={i} className="reply">
-            <strong>{p.user?.login ?? "deleted"}</strong>
+            <strong className="user">
+              <Avatar login={p.user?.login ?? "deleted"} url={p.user?.avatar_url ?? undefined} />
+              {p.user?.login ?? "deleted"}
+            </strong>
             <MarkdownText text={p.body} />
           </div>
         ))

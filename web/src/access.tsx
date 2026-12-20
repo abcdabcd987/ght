@@ -33,7 +33,7 @@ export async function restoreAccess(): Promise<Access> {
     if (v !== 1 || !observed) throw Error()
     const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data)
     const user = account.parse(JSON.parse(new TextDecoder().decode(plain)))
-    return { github: client(user), saved: observed }
+    return { github: client(user, { key, scope: observed }), saved: observed }
   } catch {
     return { github: client(), unreadable: true, saved: observed }
   } finally {
@@ -63,7 +63,7 @@ async function save(user: Account, signal: AbortSignal) {
       tx.oncomplete = () => resolve()
       tx.onabort = () => reject(Error())
     })
-    return id
+    return { scope: id, key }
   } finally {
     db.close()
   }
@@ -150,7 +150,7 @@ export function TokenPanel({ access, changeAccess }: AccessProps) {
             )
           })
         : undefined
-      changeAccess({ github: client(user), saved })
+      changeAccess({ github: client(user, saved), saved: saved?.scope })
     } catch (e) {
       if (!controller.signal.aborted) fail(message(e))
     } finally {
@@ -225,7 +225,8 @@ export function TokenPanel({ access, changeAccess }: AccessProps) {
             Save in this browser
           </label>
           <p className="muted">
-            Use a read-only token for selected repositories. Only GitHub’s API receives it.
+            Use read-only access for browsing. Changing PR status requires Pull requests write access. Only
+            GitHub’s API receives the token.
             {remember &&
               " Scripts on this origin can use a saved token. Trust all sites on this host or use a dedicated local build."}
           </p>

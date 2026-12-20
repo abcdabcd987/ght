@@ -24,6 +24,7 @@ export type RemoteFile = {
 }
 export type FileInfo = RemoteFile & { count: number; notice: string | null }
 export type Activity = {
+  avatar?: string
   author: string
   body: string
   kind: string
@@ -38,6 +39,10 @@ export type Activity = {
 }
 export type Check = { name: string; status: string; output?: string; run?: number; job?: number }
 export type PR = {
+  labels?: string[]
+  assignees?: string[]
+  avatar?: string
+  node?: string
   images?: Record<string, string>
   repo: string
   number: number
@@ -82,6 +87,9 @@ export type Draft = {
   replies: Record<string, string>
 }
 export type Item = {
+  avatar?: string
+  labels?: string[]
+  assignees?: string[]
   images?: PR["images"]
   head?: string
   number: number

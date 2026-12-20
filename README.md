@@ -6,7 +6,8 @@ This is an **iterating prototype**, not the whole [product specification](docs/0
 [Open ght on GitHub Pages](https://abcdabcd987.github.io/ght/). Press `g` to open a PR.
 For private reviews, use a [read-only token saved in your browser](web/README.md#github-access)
 or a [localhost snapshot](web/README.md#private-reviews-and-native-handoff).
-Drafts stay local. The browser never posts to GitHub.
+Review drafts stay local. The browser can [mark an open PR ready or convert it to draft](web/README.md#github-access)
+only with write access and explicit confirmation.
 
 ## Try it
 

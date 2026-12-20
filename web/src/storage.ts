@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react"
 import { z } from "zod"
 import { defaults, emptyDraft, type Draft, type Prefs } from "./types"
+import { form, initial, type Filter } from "./filters"
 export const config = z.strictObject({
   theme: z.enum(["dark", "light"]),
   size: z.number().int().min(12).max(20),
@@ -141,9 +142,19 @@ export function useRecord<T>(doc: Document<T>) {
   return useSyncExternalStore(doc.subscribe, doc.get)
 }
 export class Library {
+  demoStates = new Map<number, string>()
   resume = new Map<string, { top: number; focus: boolean; folds: number[]; activity: boolean }>()
   private db = openRecords("ght-user").catch(() => undefined)
   prefs = new Document<Prefs>(this.db, "settings", defaults, config)
+  private filters = new Map<string, Document<Filter>>()
+  filter(key: string) {
+    let doc = this.filters.get(key)
+    if (!doc) {
+      doc = new Document(this.db, "filter:" + key, initial, form)
+      this.filters.set(key, doc)
+    }
+    return doc
+  }
   drafts = new Map<string, Document<Draft>>()
   review(key: string) {
     let item = this.drafts.get(key)

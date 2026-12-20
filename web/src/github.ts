@@ -1,12 +1,18 @@
 import { createContext, useContext } from "react"
 import { z } from "zod"
+import { ListCache } from "./downloads"
 
-const identity = z.object({ login: z.string().min(1).max(100), id: z.number().int().positive() })
+const identity = z.object({
+  login: z.string().min(1).max(100),
+  id: z.number().int().positive(),
+  avatar_url: z.string().optional(),
+})
 export const account = identity.extend({ token: z.string().regex(/^[!-~]{1,1024}$/) })
 export type Account = z.infer<typeof account>
+export class AccessDenied extends Error {}
 
-// The only credential-bearing transport. Neither a Route nor the React context
-// value contains the raw token. Never follow a redirect with credentials.
+// This module owns the credential. The UI gets only bounded operations, never
+// the token or a general-purpose GraphQL transport.
 async function read(path: string, signal: AbortSignal, token?: string, full = false) {
   const url = new URL("https://api.github.com/" + path)
   if (url.origin !== "https://api.github.com") throw Error("Invalid API destination")
@@ -26,15 +32,18 @@ async function read(path: string, signal: AbortSignal, token?: string, full = fa
   } catch {
     throw Error("GitHub did not respond. Check network access or use the example repository.")
   }
-  if (r.status === 401) throw Error("GitHub rejected the token. Check it in Settings.")
+  if (r.status === 401) throw new AccessDenied("GitHub rejected the token. Check it in Settings.")
   if (r.status === 404)
-    throw Error(
+    throw new AccessDenied(
       token
         ? "Not found or your token lacks access."
         : "Not found or not public. Add a GitHub token in Settings for private repositories.",
     )
-  if (r.status === 403 || r.status === 429)
-    throw Error("GitHub denied access or the API limit was reached.")
+  if (r.status === 403 && r.headers.get("x-ratelimit-remaining") !== "0")
+    throw new AccessDenied("GitHub denied access or the API limit was reached.")
+  if (r.status === 429 || r.status === 403) throw Error("GitHub API limit reached.")
+  if (r.status === 422)
+    throw new AccessDenied("GitHub could not search this repository. Check access and filters.")
   if (!r.ok) throw Error("GitHub returned HTTP " + r.status)
   return r
 }
@@ -68,7 +77,8 @@ export async function identify(token: string, signal: AbortSignal): Promise<Acco
   }
 }
 
-export function client(user?: Account) {
+export function client(user?: Account, saved?: { key: CryptoKey; scope: string }) {
+  const inboxes = new ListCache(!!user, saved)
   function response(repo: string, path: string, signal: AbortSignal, full = false) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((p) => p === "." || p === ".."))
       throw Error("Invalid repository")
@@ -77,7 +87,60 @@ export function client(user?: Account) {
   async function get(repo: string, path: string, signal: AbortSignal, limit = 8388608, full = false) {
     return JSON.parse(await bytes(await response(repo, path, signal, full), limit))
   }
-  return { login: user?.login, id: user?.id, get, response }
+  async function search(query: string, signal: AbortSignal) {
+    const params = new URLSearchParams({ q: query, per_page: "50", sort: "updated", order: "desc" })
+    const r = await read("search/issues?" + params, signal, user?.token)
+    return JSON.parse(await bytes(r, 8388608))
+  }
+  async function setDraft(node: string, draft: boolean, intent: string, signal: AbortSignal) {
+    if (!user) throw Error("Connect a GitHub account first.")
+    const action = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview"
+    const query =
+      "mutation Readiness($id: ID!, $intent: String!) { change: " +
+      action +
+      "(input: {pullRequestId: $id, clientMutationId: $intent}) { clientMutationId pullRequest { id isDraft } } }"
+    const r = await fetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + user.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ query, variables: { id: node, intent } }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
+      cache: "no-store",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+    })
+    if (r.status === 401 || r.status === 403) return "denied"
+    if (!r.ok) throw Error()
+    const result = JSON.parse(await bytes(r, 65536))
+    const change = result?.data?.change
+    if (
+      change == null &&
+      Array.isArray(result?.errors) &&
+      result.errors.length === 1 &&
+      result.errors[0]?.type === "FORBIDDEN" &&
+      result.errors[0]?.path?.length === 1 &&
+      result.errors[0].path[0] === "change"
+    )
+      return "denied"
+    if (
+      (result?.errors !== undefined && (!Array.isArray(result.errors) || result.errors.length)) ||
+      change?.clientMutationId !== intent ||
+      change?.pullRequest?.id !== node ||
+      change?.pullRequest?.isDraft !== draft
+    )
+      throw Error()
+    return "confirmed"
+  }
+  return {
+    login: user?.login,
+    id: user?.id,
+    avatar: user?.avatar_url,
+    get,
+    response,
+    search,
+    setDraft,
+    inboxes,
+  }
 }
 export type GitHub = ReturnType<typeof client>
 export const GitHubContext = createContext<GitHub | null>(null)

@@ -31,7 +31,11 @@ import { demoPulls } from "./demo"
 import { list } from "./api"
 import { useGitHub } from "./github"
 import { copySource } from "./copy"
+import { Readiness, readinessLabel } from "./readiness"
 type Props = {
+  refreshing: boolean
+  settings: () => void
+  changeState: (state: string) => void
   route: Route
   go: (r: Route) => void
   focusFiles: (value: boolean) => void
@@ -43,8 +47,29 @@ type Props = {
 }
 type Block = { type: "intro" | "header" | "notice" | "lines"; file: number; start: number; header: number }
 const headerHeight = 30
-export function Workspace({ route, go, lib, session, prefs, say, report, focusFiles }: Props) {
-  const { pr, reader, files, loading } = session
+export function Workspace({
+  route,
+  go,
+  lib,
+  session,
+  prefs,
+  say,
+  report,
+  focusFiles,
+  settings,
+  changeState,
+  refreshing,
+}: Props) {
+  const { reader, files, loading } = session
+  const pr = useMemo(
+    () =>
+      route.origin === "demo"
+        ? { ...session.pr, state: lib.demoStates.get(session.pr.number) ?? session.pr.state }
+        : session.pr,
+    [session.pr, lib, route.origin],
+  )
+  const canChange =
+    !refreshing && route.origin !== "snapshot" && (pr.state === "Draft" || pr.state === "Open")
   const searchId = useRef(0)
   const filesBefore = useRef(files)
   useEffect(() => {
@@ -74,6 +99,9 @@ export function Workspace({ route, go, lib, session, prefs, say, report, focusFi
   const focus = route.filesOnly ?? false
   const [dialog, modal] = useState(""),
     [folds, fold] = useState<number[]>(saved?.folds ?? [])
+  useEffect(() => {
+    if (refreshing && dialog === "status") modal("")
+  }, [refreshing, dialog])
   const [query, search] = useState(""),
     [finding, openSearch] = useState(false)
   const [activity, expand] = useState(saved?.activity ?? false)
@@ -220,7 +248,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report, focusFi
     }
     const c = new AbortController()
     list(github, { ...route, view: "pulls" }, c.signal)
-      .then((items) => {
+      .then(({ items }) => {
         if (c.signal.aborted) return
         const parents = items.filter((x) => x.branch === pr.target && x.number !== pr.number)
         const next = items.filter((x) => x.target === pr.branch && x.number !== pr.number)
@@ -345,6 +373,9 @@ export function Workspace({ route, go, lib, session, prefs, say, report, focusFi
       case "d":
         setFocus()
         break
+      case "D":
+        if (canChange) modal("status")
+        break
       case "v":
         if (inView(main.current?.querySelector(".fileHeader[data-current]"))) viewed(files[active].filename)
         break
@@ -394,7 +425,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report, focusFi
         else if (edit) setEdit("")
         else if (cursor) choose(undefined)
         else if (focus) setFocus()
-        else if (route.origin !== "snapshot") go({ ...route, view: "pulls", pr: undefined })
+        else if (route.origin !== "snapshot") go({ origin: route.origin, repo: route.repo, view: "pulls" })
         break
       default:
         return
@@ -596,8 +627,13 @@ export function Workspace({ route, go, lib, session, prefs, say, report, focusFi
                       </h1>
                       <div className="row metadata">
                         <State value={pr.state} />
+                        {canChange && (
+                          <button className="statusAction" onClick={() => modal("status")}>
+                            {readinessLabel(pr)} <kbd>D</kbd>
+                          </button>
+                        )}
                         <span className="user">
-                          <Avatar login={pr.author} />
+                          <Avatar login={pr.author} url={pr.avatar} />
                           {pr.author}
                         </span>
                         <time title={pr.date && new Date(pr.date).toLocaleString()}>{age(pr.date)}</time>
@@ -739,6 +775,27 @@ export function Workspace({ route, go, lib, session, prefs, say, report, focusFi
       {dialog === "review" && (
         <Finish {...{ pr, doc, reader, close, older }} isDemo={route.origin === "demo"} />
       )}
+      {dialog === "status" && canChange && (
+        <Readiness
+          pr={pr}
+          demo={route.origin === "demo"}
+          close={close}
+          settings={settings}
+          done={(state, checked) => {
+            if (route.origin === "demo") lib.demoStates.set(pr.number, state)
+            else void github.inboxes.clear().catch(() => {})
+            changeState(state)
+            setStack(undefined)
+            close()
+            say(
+              (route.origin === "demo" ? "Demo · " : checked ? "Checked GitHub · " : "GitHub · ") +
+                "#" +
+                pr.number +
+                (state === "Draft" ? " is a draft." : " is ready for review."),
+            )
+          }}
+        />
+      )}
       {dialog === "checks" && (
         <Dialog title="Checks" close={close}>
           {pr.checks?.map((c, i) => (
@@ -786,7 +843,11 @@ export function Workspace({ route, go, lib, session, prefs, say, report, focusFi
                     go({ origin: route.origin, repo: route.repo, view: "pr", pr: item.number })
                 }}
               >
-                <State value={item.state} />
+                <State
+                  value={
+                    route.origin === "demo" ? (lib.demoStates.get(item.number) ?? item.state) : item.state
+                  }
+                />
                 <span className="ellipsis">{item.title}</span>
                 <span className="muted push">#{item.number}</span>
               </button>

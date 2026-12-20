@@ -436,7 +436,7 @@ footer svg {
   font-weight: 600;
   gap: 7px;
 }
-.origin span {
+.origin span:not(.avatar) {
   width: 7px;
   height: 7px;
   background: currentColor;
@@ -803,9 +803,28 @@ button:focus-visible .contextKey {
   font-size: 14px;
 }
 .avatar {
-  height: 17px;
-  width: 17px;
+  height: 20px;
+  width: 20px;
+  flex: none;
+  object-fit: cover;
   border-radius: 50%;
+}
+.photo {
+  display: inline-flex;
+  overflow: hidden;
+}
+:is(.preview, .item, footer) .avatar {
+  height: 16px;
+  width: 16px;
+}
+.statusAction {
+  border: 1px solid var(--strong);
+  padding: 1px 6px;
+  color: var(--text);
+}
+.statusAction kbd {
+  color: var(--accent);
+  font-weight: 600;
 }
 .state {
   display: inline-flex;
@@ -1486,6 +1505,86 @@ dialog::backdrop {
 }
 .browse .item small {
   font-weight: 400;
+}
+.inbox .inboxTitle {
+  margin-bottom: 6px;
+  min-height: 24px;
+}
+.inbox .inboxTitle h2,
+.inbox .searchBox {
+  margin: 0;
+}
+.inboxTitle .muted {
+  font-size: 12px;
+  font-family: var(--mono);
+}
+.inboxSearch {
+  position: relative;
+}
+.inboxSearch kbd {
+  position: absolute;
+  right: 8px;
+  pointer-events: none;
+}
+.inboxSearch input:focus + kbd {
+  display: none;
+}
+.inboxControls {
+  margin: 6px 0;
+  font-size: 13px;
+}
+.inboxControls select {
+  flex: 1;
+  padding-block: 3px;
+}
+.inboxControls [aria-expanded="true"] {
+  color: var(--accent);
+  background: var(--active);
+}
+.moreFilters {
+  display: grid;
+  gap: 5px;
+  margin: 6px 0 9px;
+}
+.moreFilters label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--mid);
+}
+.moreFilters input:not([type="checkbox"]) {
+  width: calc(100% - 75px);
+  margin-left: auto;
+  padding-block: 3px;
+}
+.filterChips {
+  margin: 4px 0 6px;
+}
+.filterChips button {
+  font-size: 12px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  padding-block: 1px;
+}
+.filterChips svg {
+  width: 13px;
+}
+.inbox .item small {
+  gap: 4px;
+}
+.statusIcon.Open {
+  color: var(--green);
+}
+.statusIcon.Merged {
+  color: var(--accent);
+}
+.statusIcon.Closed {
+  color: var(--red);
+}
+.statusIcon.Draft {
+  color: var(--dim);
 }
 .browse .jobs {
   margin: 3px 0 9px 18px;

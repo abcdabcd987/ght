@@ -16,7 +16,7 @@ import type { Reader } from "./core"
 const sha = z.string().regex(/^[a-f0-9]{40}$/)
 const str = z.string(),
   num = z.number().int().nonnegative(),
-  user = z.object({ login: str }).nullish()
+  user = z.object({ login: str, avatar_url: str.nullish() }).nullish()
 const item = z.object({
   title: str,
   number: num,
@@ -26,12 +26,16 @@ const item = z.object({
   draft: z.boolean().optional(),
   merged_at: str.nullish(),
   created_at: str,
-  pull_request: z.unknown().optional(),
+  pull_request: z.object({ merged_at: str.nullish() }).nullish(),
+  repository_url: str.optional(),
+  labels: z.array(z.object({ name: str })).optional(),
+  assignees: z.array(z.object({ login: str })).nullish(),
   head: z.object({ ref: str, sha: sha.optional() }).optional(),
   base: z.object({ ref: str }).optional(),
 })
 const revision = z.object({ ref: str, sha })
 const header = item.extend({
+  node_id: str.min(1).max(256).optional(),
   body_html: str.nullish(),
   head: revision,
   base: revision.extend({ repo: z.object({ full_name: str }) }),
@@ -93,7 +97,9 @@ const snapshot = z.object({
   activity: z.array(activityItem),
   warnings: z.array(str),
 })
-const publicCache = snapshot.omit({ images: true }).extend({ head: sha, base: sha, date: str, stored: num })
+const publicCache = snapshot
+  .omit({ images: true })
+  .extend({ head: sha, base: sha, date: str, stored: num, avatar: str.optional() })
 // One replaceable public comparison. This is not the draft store or an
 // authorization source. Show its timestamp and re-parse every patch in WASM.
 export async function cached(r: Route): Promise<PR | undefined> {
@@ -157,20 +163,60 @@ function toItem(p: z.infer<typeof item>): Item {
     title: p.title,
     number: p.number,
     author: p.user?.login ?? "deleted",
+    avatar: p.user?.avatar_url ?? undefined,
+    labels: p.labels?.map((l) => l.name),
+    assignees: p.assignees?.map((u) => u.login),
     date: p.created_at,
     body: p.body ?? "",
-    state: p.merged_at ? "Merged" : p.draft ? "Draft" : p.state === "open" ? "Open" : "Closed",
+    state:
+      p.merged_at || p.pull_request?.merged_at
+        ? "Merged"
+        : p.state !== "open"
+          ? "Closed"
+          : p.draft
+            ? "Draft"
+            : "Open",
     branch: p.head?.ref,
     target: p.base?.ref,
   }
 }
-export async function list({ get }: GitHub, route: Route, signal: AbortSignal) {
+export async function list(github: GitHub, route: Route, signal: AbortSignal) {
+  const { get } = github
   const issues = route.view === "issues"
-  if (route.issue) return [toItem(item.parse(await get(route.repo, "issues/" + route.issue, signal)))]
+  if (route.issue) return { items: await numbered(github, route, route.issue, signal) }
   const entries = z
     .array(item)
+    .max(50)
     .parse(await get(route.repo, (issues ? "issues" : "pulls") + "?per_page=50", signal))
-  return entries.filter((p) => !issues || !p.pull_request).map(toItem)
+  const items = entries.filter((p) => !issues || !p.pull_request).map(toItem)
+  // GitHub's issue feed also includes PRs. A full page of PRs alone
+  // says nothing about whether there are open issues in this repository.
+  if (issues && !items.length && entries.length === 50) return searchItems(github, route, "is:open", signal)
+  return { items }
+}
+export async function searchItems(github: GitHub, r: Route, query: string, signal: AbortSignal) {
+  const issues = r.view === "issues"
+  const results = z
+    .object({ items: z.array(item).max(50), total_count: num, incomplete_results: z.boolean() })
+    .parse(await github.search("repo:" + r.repo + " is:" + (issues ? "issue" : "pr") + " " + query, signal))
+  if (
+    results.items.some(
+      (p) =>
+        p.repository_url?.toLowerCase() !== "https://api.github.com/repos/" + r.repo ||
+        !!p.pull_request === issues,
+    )
+  )
+    throw Error("GitHub returned results outside this list.")
+  return {
+    items: results.items.map(toItem),
+    total: results.total_count,
+    partial: results.incomplete_results,
+  }
+}
+export async function numbered(github: GitHub, r: Route, n: number, signal: AbortSignal) {
+  const issues = r.view === "issues"
+  const p = item.parse(await github.get(r.repo, (issues ? "issues/" : "pulls/") + n, signal))
+  return p.number !== n || (issues && p.pull_request) ? [] : [toItem(p)]
 }
 export async function primary(
   github: GitHub,
@@ -216,7 +262,8 @@ export async function primary(
   )
     throw Error("Comparison changed while reading. Refresh to load the new head.")
   return {
-    ...toItem(p),
+    ...toItem(end),
+    node: end.node_id,
     images: github.id && p.body_html ? uploads(p.body_html) : undefined,
     head: p.head.sha,
     base: p.base.sha,
@@ -250,6 +297,7 @@ export async function details({ get }: GitHub, pr: PR, signal: AbortSignal) {
               identity: kind + ":" + c.id,
               parent: c.in_reply_to_id ?? undefined,
               author: c.user?.login ?? "deleted",
+              avatar: c.user?.avatar_url ?? undefined,
               kind: c.state ?? kind,
               date: c.submitted_at ?? c.created_at ?? undefined,
               body: c.body ?? "",
