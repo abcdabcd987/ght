@@ -7,13 +7,13 @@ import {
   FileText,
   GitPullRequest,
   CircleDot,
-  ListFilter,
   X,
 } from "lucide-react"
 import { z } from "zod"
 import { age, Avatar, Busy, Fault, MarkdownText, State, useKey } from "./common"
 import { type Library, useRecord } from "./storage"
-import { fetchResults, initial, matches, results, type Results, type Filter } from "./filters"
+import { fetchResults, forViewer, initial, matches, results, type Results, type Filter } from "./filters"
+import { FilterMenu, facets, type Suggestion } from "./filter-menu"
 import { AccessDenied, useGitHub } from "./github"
 import { demoPulls, demoIssues, demoPR } from "./demo"
 import { message, type Route, type Item } from "./types"
@@ -21,6 +21,7 @@ import { blob, pathOf } from "./objects"
 type Props = {
   route: Route
   refresh: number
+  settings: () => void
   go: (r: Route) => void
   select: (r: Route) => void
   cache: boolean
@@ -31,7 +32,7 @@ export function Browser(props: Props) {
   return <Inbox {...props} />
 }
 
-function Inbox({ route, go, select, lib, cache, refresh }: Props) {
+function Inbox({ route, go, select, lib, cache, refresh, settings }: Props) {
   const github = useGitHub()
   const [inbox] = useState(route)
   const issue = inbox.view === "issues"
@@ -48,18 +49,27 @@ function Inbox({ route, go, select, lib, cache, refresh }: Props) {
   const ready = direct || status !== "Opening"
   const [data, set] = useState<Results>()
   const [selected, pick] = useState<number>()
-  const [extra, expand] = useState(false)
+  const [suggestions, remember] = useState<Suggestion[]>([])
+  const rows = [...(data?.items ?? []), ...suggestions]
+  const viewer =
+    inbox.origin === "demo"
+      ? { login: demoPR.author }
+      : github.login
+        ? { login: github.login, avatar: github.avatar }
+        : undefined
   const [error, fail] = useState("")
   const [busy, wait] = useState(true)
   const [cached, flag] = useState(false)
   const edited = useRef(false)
   const search = useRef<HTMLInputElement>(null)
-  const active = f.author || f.label || f.assignee || f.review
-  const changed = active || f.text || f.state !== "Open"
+  const active = f.author || f.label
+  const changed = active || f.review || f.text || f.state !== "Open"
   const index = selected === undefined ? 0 : (data?.items.findIndex((p) => p.number === selected) ?? -1)
   const item: Item | undefined = data?.items[index]
   function update(change: Partial<Filter>) {
     if (direct || !ready) return
+    if (!active && data)
+      remember(data.items.map(({ author, avatar, labels }) => ({ author, avatar, labels })))
     edited.current = true
     doc.edit(change)
     if (route.issue) select(inbox)
@@ -96,7 +106,8 @@ function Inbox({ route, go, select, lib, cache, refresh }: Props) {
       const rows = issue
         ? demoIssues
         : demoPulls.map((p) => ({ ...p, state: lib.demoStates.get(p.number) ?? p.state }))
-      const items = rows.filter((p) => (direct ? p.number === inbox.issue : matches(p, f)))
+      const filters = forViewer(f, demoPR.author)
+      const items = rows.filter((p) => (direct ? p.number === inbox.issue : matches(p, filters)))
       set({ items, time: Date.now(), total: items.length })
       flag(false)
       wait(false)
@@ -131,6 +142,7 @@ function Inbox({ route, go, select, lib, cache, refresh }: Props) {
           if (signal.aborted) return
           if (e instanceof AccessDenied) {
             finished = true
+            remember([])
             set(undefined)
             flag(false)
             void github.inboxes.evict(key).catch(() => {})
@@ -206,69 +218,62 @@ function Inbox({ route, go, select, lib, cache, refresh }: Props) {
               />
               <kbd>f</kbd>
             </div>
-            <div className="row inboxControls">
+            <div className="inboxControls">
               <select
                 aria-label="State"
+                disabled={!ready}
                 value={f.state}
                 onChange={(e) => update({ state: e.target.value as Filter["state"] })}
               >
                 {["Open", "Closed", "All", ...(issue ? [] : ["Draft", "Ready", "Merged"])].map((s) => (
                   <option key={s} value={s}>
-                    {s === "Ready" ? "Ready for review" : s}
+                    {s}
                   </option>
                 ))}
               </select>
-              <button className="bordered" aria-expanded={extra} onClick={() => expand(!extra)}>
-                <ListFilter />
-                Filters
-                {active
-                  ? " (" + [f.author, f.label, f.assignee, f.review].filter(Boolean).length + ")"
-                  : ""}
-              </button>
+              {(["author", "label"] as const).map((field) => (
+                <FilterMenu
+                  key={field}
+                  field={field}
+                  value={f[field]}
+                  viewer={viewer}
+                  disabled={!ready}
+                  connect={settings}
+                  rows={rows}
+                  apply={(value) =>
+                    update(
+                      field === "author" && value && f.text.trim().startsWith("@")
+                        ? { author: value, text: "" }
+                        : { [field]: value },
+                    )
+                  }
+                />
+              ))}
             </div>
-            {extra && (
-              <div className="moreFilters">
-                {(["author", "label", "assignee"] as const).map((name) => (
-                  <label key={name}>
-                    {name[0].toUpperCase() + name.slice(1)}
-                    <input
-                      aria-label={name[0].toUpperCase() + name.slice(1)}
-                      maxLength={64}
-                      placeholder={name === "label" ? "Label name" : "GitHub login"}
-                      value={f[name]}
-                      onChange={(e) => update({ [name]: e.target.value })}
-                    />
-                  </label>
-                ))}
-                {!issue && inbox.origin === "github" && github.id && (
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={f.review}
-                      onChange={(e) => update({ review: e.target.checked })}
-                    />
-                    Review requested from me
-                  </label>
-                )}
-              </div>
+            {!issue && inbox.origin === "github" && github.id && (
+              <label className="row reviewFilter">
+                <input
+                  type="checkbox"
+                  checked={f.review}
+                  disabled={!ready}
+                  onChange={(e) => update({ review: e.target.checked })}
+                />
+                Review requested from me
+              </label>
             )}
-            {active && !extra && (
+            {active && (
               <div className="row wrap filterChips">
-                {(["author", "label", "assignee", "review"] as const).map((k) =>
+                {(["author", "label"] as const).map((k) =>
                   f[k] ? (
-                    <button
-                      className="bordered"
-                      key={k}
-                      onClick={() => update({ [k]: k === "review" ? false : "" })}
-                    >
-                      {k === "review" ? "Review requested" : k + ":" + f[k]} <X />
+                    <button className="bordered" key={k} onClick={() => update({ [k]: "" })}>
+                      {facets[k]}: {k !== "label" && f[k] === "@me" ? "Me" : f[k]} <X />
                     </button>
                   ) : null,
                 )}
               </div>
             )}
             {status === "Conflict" || status === "Unreadable" || status === "Session only" ? (
-              <small>Filters are session only · {status}</small>
+              <small>Filters are session only{status === "Session only" ? "" : " · " + status}</small>
             ) : null}
           </>
         )}

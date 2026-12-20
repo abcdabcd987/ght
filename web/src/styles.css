@@ -1530,33 +1530,82 @@ dialog::backdrop {
   display: none;
 }
 .inboxControls {
+  anchor-name: --inbox-controls;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
   margin: 6px 0;
   font-size: 13px;
 }
 .inboxControls select {
-  flex: 1;
-  padding-block: 3px;
+  padding: 3px 5px;
 }
-.inboxControls [aria-expanded="true"] {
+.inboxControls .facet {
+  justify-content: space-between;
+  padding: 3px 6px;
+  gap: 2px;
+}
+.facet svg {
+  width: 13px;
+  height: 13px;
+}
+.inboxControls .facet:is([aria-expanded="true"], [data-active="true"]) {
   color: var(--accent);
   background: var(--active);
+  border-color: var(--accent);
 }
-.moreFilters {
-  display: grid;
-  gap: 5px;
-  margin: 6px 0 9px;
+.facetMenu {
+  position: fixed;
+  margin: 0;
+  inset: auto;
+  top: min(calc(anchor(bottom) + 4px), max(5px, 100dvh - 210px));
+  left: clamp(6px, anchor(left), anchor(--inbox-controls right, 100vw) - 268px);
+  width: min(268px, 100vw - 12px);
+  background: var(--panel);
+  color: var(--text);
+  padding: 5px;
+  border: 1px solid var(--strong);
+  border-radius: 7px;
+  box-shadow: 0 6px 20px #0004;
+  overflow: hidden;
 }
-.moreFilters label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.facetMenu [role="listbox"] {
+  margin-top: 4px;
+  max-height: clamp(83px, 100dvh - 216px, 278px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.facetMenu [role="option"] {
+  width: 100%;
+  min-height: 28px;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+  justify-content: flex-start;
+  color: var(--text);
+  gap: 7px;
+}
+.facetMenu [role="option"][data-cursor="true"] {
+  background: var(--active);
+}
+.facetMenu [role="option"][aria-selected="true"] {
+  color: var(--accent);
+}
+.facetMenu .avatar {
+  width: 17px;
+  height: 17px;
+}
+.facetMenu small {
+  font-size: 12px;
+}
+.reviewFilter {
+  cursor: pointer;
   font-size: 13px;
   color: var(--mid);
+  margin-bottom: 5px;
 }
-.moreFilters input:not([type="checkbox"]) {
-  width: calc(100% - 75px);
-  margin-left: auto;
-  padding-block: 3px;
+.reviewFilter input {
+  margin: 0;
 }
 .filterChips {
   margin: 4px 0 6px;

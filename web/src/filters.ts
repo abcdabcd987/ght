@@ -3,21 +3,23 @@ import { list, numbered, searchItems } from "./api"
 import type { GitHub } from "./github"
 import type { Item, Route } from "./types"
 
-export const form = z.strictObject({
-  state: z.enum(["All", "Open", "Closed", "Merged", "Draft", "Ready"]),
-  text: z.string().max(120),
-  author: z.string().max(64),
-  label: z.string().max(64),
-  assignee: z.string().max(64),
-  review: z.boolean(),
-})
+export const form = z
+  .strictObject({
+    state: z.enum(["All", "Open", "Closed", "Merged", "Draft", "Ready"]),
+    text: z.string().max(120),
+    author: z.string().max(64),
+    label: z.string().max(64),
+    // Accept the previous saved shape without applying an invisible filter.
+    assignee: z.string().max(64).optional(),
+    review: z.boolean(),
+  })
+  .transform(({ assignee: _, ...visible }) => visible)
 export type Filter = z.infer<typeof form>
 export const initial: Filter = {
   state: "Open",
   text: "",
   author: "",
   label: "",
-  assignee: "",
   review: false,
 }
 export const results = z.object({
@@ -36,7 +38,6 @@ export const results = z.object({
         body: z.string(),
         head: z.string().optional(),
         labels: z.array(z.string()).optional(),
-        assignees: z.array(z.string()).optional(),
       }),
     )
     .max(50),
@@ -48,6 +49,16 @@ function login(value: string) {
 }
 function author(f: Filter) {
   return login(f.author || (f.text.trim().startsWith("@") ? f.text : ""))
+}
+// Keep the shortcut in the saved filter. Resolve it only within the active
+// account so direct #number checks and repository searches agree.
+export function forViewer(f: Filter, viewer?: string): Filter {
+  function resolve(value: string) {
+    if (value.trim().toLowerCase() !== "@me") return value
+    if (!viewer) throw Error("Connect a GitHub account in Settings to filter by Me.")
+    return "@" + viewer
+  }
+  return { ...f, text: resolve(f.text), author: resolve(f.author) }
 }
 export function matches(p: Item, f: Filter) {
   const text = f.text.trim().toLowerCase()
@@ -61,7 +72,6 @@ export function matches(p: Item, f: Filter) {
     status &&
     (!author(f) || login(p.author) === author(f)) &&
     (!f.label.trim() || p.labels?.some((l) => l.toLowerCase() === f.label.trim().toLowerCase())) &&
-    (!login(f.assignee) || p.assignees?.some((u) => login(u) === login(f.assignee))) &&
     (!text ||
       text.startsWith("@") ||
       (/^#?\d+$/.test(text) ? +text.replace("#", "") === p.number : p.title.toLowerCase().includes(text)))
@@ -81,11 +91,11 @@ function quoted(text: string) {
 export async function fetchResults(
   github: GitHub,
   r: Route,
-  f: Filter,
+  saved: Filter,
   signal: AbortSignal,
 ): Promise<Results> {
-  const simple =
-    !f.text.trim() && !author(f) && !f.label.trim() && !login(f.assignee) && !f.review && f.state === "Open"
+  const f = forViewer(saved, github.login)
+  const simple = !f.text.trim() && !author(f) && !f.label.trim() && !f.review && f.state === "Open"
   if (r.issue || simple) return { ...(await list(github, r, signal)), time: Date.now() }
   const text = f.text.trim()
   if (/^#?\d+$/.test(text)) {
@@ -96,14 +106,11 @@ export async function fetchResults(
     return { items, total: items.length, time: Date.now() }
   }
   const who = author(f)
-  const assigned = login(f.assignee)
-  if ([who, assigned].some((v) => v && !/^[\w-]+(?:\[bot\])?$/.test(v)))
-    throw Error("Enter a GitHub username.")
+  if (who && !/^[\w-]+(?:\[bot\])?$/.test(who)) throw Error("Enter a GitHub username.")
   if (f.review && !github.login) throw Error("Connect a GitHub account to filter review requests.")
   const terms = [
     states[f.state],
     who && "author:" + who,
-    assigned && "assignee:" + assigned,
     f.label.trim() && "label:" + quoted(f.label),
     f.review && "review-requested:@me",
     text && !text.startsWith("@") && "in:title " + quoted(text),

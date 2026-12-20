@@ -40,7 +40,6 @@ export type Activity = {
 export type Check = { name: string; status: string; output?: string; run?: number; job?: number }
 export type PR = {
   labels?: string[]
-  assignees?: string[]
   avatar?: string
   node?: string
   images?: Record<string, string>
@@ -89,7 +88,6 @@ export type Draft = {
 export type Item = {
   avatar?: string
   labels?: string[]
-  assignees?: string[]
   images?: PR["images"]
   head?: string
   number: number

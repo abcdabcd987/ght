@@ -29,7 +29,6 @@ const item = z.object({
   pull_request: z.object({ merged_at: str.nullish() }).nullish(),
   repository_url: str.optional(),
   labels: z.array(z.object({ name: str })).optional(),
-  assignees: z.array(z.object({ login: str })).nullish(),
   head: z.object({ ref: str, sha: sha.optional() }).optional(),
   base: z.object({ ref: str }).optional(),
 })
@@ -165,7 +164,6 @@ function toItem(p: z.infer<typeof item>): Item {
     author: p.user?.login ?? "deleted",
     avatar: p.user?.avatar_url ?? undefined,
     labels: p.labels?.map((l) => l.name),
-    assignees: p.assignees?.map((u) => u.login),
     date: p.created_at,
     body: p.body ?? "",
     state:

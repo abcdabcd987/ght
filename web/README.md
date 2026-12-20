@@ -25,7 +25,7 @@ An opened PR can use temporary GitHub image URLs matched to attachment UUIDs fro
 
 ## Filter pull requests and issues
 
-Press `f` in either list to search a title, an `@author` or an exact `#number`. Choose Open, Closed or All; PRs also offer Draft, Ready for review and Merged. **Filters** adds author, label, assignee and, for signed-in PRs, review requests for you. **Reset** restores the open list. Direct issue links bypass filters.
+Press `f` in either list to search a title, an `@author` or an exact `#number`. Choose Open, Closed or All; PRs also offer Draft, Ready and Merged. **Author** and **Label** sit beside the status selector. Pick a suggestion from the list, or type a login or label and press Enter. **Author → Me** uses your connected GitHub account (maya in the demo). Signed-in PRs also offer **Review requested from me**. Click a filter chip to remove it or **Reset** to restore the open list. Direct issue links bypass filters.
 
 The default view reads the first 50 open feed entries (the issues feed excludes PRs after loading). Other searches use [GitHub Search](https://docs.github.com/en/rest/search/search) across the repository, showing up to 50 matches and the reported total. Number lookups go directly to the item and apply your filters. Filters are saved as plaintext in IndexedDB by account, repository and list, separately from downloads, settings exports and URLs.
 

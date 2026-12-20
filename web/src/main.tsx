@@ -280,6 +280,7 @@ function App({ initial }: { initial: Access }) {
               route={route}
               go={go}
               select={select}
+              settings={() => open("settings")}
               refresh={refresh}
               cache={persist !== "Opening" && prefs.cache}
               lib={lib}

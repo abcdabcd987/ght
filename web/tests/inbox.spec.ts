@@ -18,6 +18,14 @@ const meta = {
 }
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
 const statusButton = (page: Page) => page.locator(".statusAction")
+async function enterFilter(page: Page, name: string, text: string) {
+  await button(page, name).click()
+  const input = page.getByRole("combobox", { name, exact: true })
+  await expect(input).toBeFocused()
+  await input.fill(text)
+  await input.press("Enter")
+  await expect(input).not.toBeVisible()
+}
 async function connect(page: Page) {
   await page.goto("./")
   await page.getByTitle("Settings (,)").click()
@@ -192,8 +200,8 @@ test("demo status, scoped filters and direct issue links work offline on mobile"
   await expect(page.locator(".item")).toContainText("#129")
   await button(page, "Issues").click()
   await expect(text).toHaveValue("")
-  await button(page, "Filters").click()
-  await page.getByLabel("Label", { exact: true }).fill("bug")
+  await button(page, "Label").click()
+  await page.getByRole("option", { name: "bug", exact: true }).click()
   await expect(page.locator(".item")).toHaveCount(1)
   await expect(page.locator(".item")).toContainText("#86")
   await page.goto("./orbit-labs/relay/issues/82?demo=1")
@@ -216,6 +224,194 @@ test("demo status, scoped filters and direct issue links work offline on mobile"
 async function size(page: Page, name: string) {
   return page.evaluate(async (n) => (await (await caches.open(n)).keys()).length, name)
 }
+
+test("Author and Label stay beside status; Me is scoped and menus support keyboard and click-away", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 680 })
+  await page.goto("./orbit-labs/relay/pulls?demo=1")
+  const controls = page.locator(".inboxControls")
+  await expect(controls.locator("button.facet")).toHaveText(["Author", "Label"])
+  await expect(page.locator(".item")).toHaveCount(2)
+  expect(
+    await controls
+      .locator("select, button.facet")
+      .evaluateAll((els) => new Set(els.map((el) => el.getBoundingClientRect().top)).size),
+  ).toBe(1)
+  const author = button(page, "Author")
+  const menu = page.locator(".facetMenu:popover-open")
+  await author.click()
+  await expect(menu.getByRole("combobox")).toBeFocused()
+  await expect(menu.getByRole("option")).toHaveText(["Any author", "Me@maya", "noah"])
+  await page.keyboard.press("ArrowDown")
+  await page.keyboard.press("ArrowDown")
+  await page.keyboard.press("Enter")
+  await expect(page.locator(".filterChips")).toContainText("Author: Me")
+  await expect(page.locator(".item")).toContainText("#128")
+  await button(page, "Label").click()
+  const box = await menu.boundingBox()
+  expect(box!.x + box!.width).toBeLessThanOrEqual(360)
+  await menu.getByRole("combobox").fill("metrics")
+  await page.keyboard.press("Escape")
+  await expect(menu).toHaveCount(0)
+  await expect(page.locator(".item")).toContainText("#128")
+  await author.click()
+  await menu.getByRole("combobox").fill("noah")
+  await page.locator(".inboxTitle h2").click()
+  await expect(menu).toHaveCount(0)
+  await expect(page.locator(".item")).toContainText("#128")
+  await page.reload()
+  await expect(page.locator(".item")).toContainText("#128")
+  await author.click()
+  await expect(menu.getByRole("option", { selected: true })).toContainText("Me")
+  await menu.getByRole("option", { name: "Any author" }).click()
+  await expect(page.locator(".item")).toHaveCount(2)
+  await page.goto("./orbit-labs/relay/issues?demo=1")
+  await author.click()
+  await menu.getByRole("option", { name: /^Me/ }).click()
+  await expect(page.locator(".item")).toContainText("#82")
+  await button(page, "Author: Me").click()
+  await expect(page.locator(".item")).toHaveCount(2)
+})
+
+test("Me uses the connected login for repository search and exact numbers, never partial matches", async ({
+  page,
+}) => {
+  const queries: string[] = []
+  const row = { ...meta, user: actor, labels: [{ name: "bugfix" }, { name: "bug" }] }
+  await page.route("https://api.github.com/**", (r) => {
+    const url = new URL(r.request().url())
+    if (url.pathname === "/user") return r.fulfill({ json: actor })
+    if (url.pathname === "/search/issues") {
+      const q = url.searchParams.get("q")!
+      queries.push(q)
+      return r.fulfill({
+        json: {
+          total_count: 1,
+          incomplete_results: false,
+          items: [
+            {
+              ...row,
+              repository_url: "https://api.github.com/repos/" + repo,
+              pull_request: q.includes("is:pr") ? {} : undefined,
+              title: q,
+            },
+          ],
+        },
+      })
+    }
+    return r.fulfill({ json: url.pathname.endsWith("/pulls/43") ? row : [row] })
+  })
+  await connect(page)
+  await page.goto("./" + repo + "/pulls")
+  await expect(page.locator(".item")).toContainText(meta.title)
+  await button(page, "Author").click()
+  await page.getByRole("option", { name: /^Me.*reader/ }).click()
+  await expect(page.locator(".item")).toContainText("author:reader")
+  await page.reload()
+  await expect(page.locator(".filterChips")).toContainText("Author: Me")
+  await page.locator(".searchBox").fill("#43")
+  await expect(page.locator(".item")).toContainText(meta.title)
+  await button(page, "Reset").click()
+  await expect(page.locator(".item")).toContainText(meta.title)
+  await enterFilter(page, "Author", "read")
+  await expect(page.locator("article h1")).toHaveText("repo:test/inbox is:pr is:open author:read #43")
+  await enterFilter(page, "Label", "bug")
+  await expect(page.locator(".item")).toContainText('label:"bug"')
+  expect(queries.at(-1)).toBe('repo:test/inbox is:pr is:open author:read label:"bug"')
+  await page.goto("./" + repo + "/issues")
+  await expect(page.locator(".item")).toContainText(meta.title)
+  await enterFilter(page, "Author", "@me")
+  await expect(page.locator(".item")).toContainText("is:issue is:open author:reader")
+})
+
+test("old saved filters keep the author selection without applying a hidden assignee", async ({ page }) => {
+  await page.goto("./orbit-labs/relay/pulls?demo=1")
+  await expect(page.locator(".item")).toHaveCount(2)
+  await page.evaluate(async () => {
+    const saved = {
+      state: "Open",
+      text: "",
+      author: "@noah",
+      label: "",
+      review: false,
+      assignee: "someone-else",
+    }
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open("ght-user")
+      req.onsuccess = () => {
+        const tx = req.result.transaction("records", "readwrite")
+        tx.objectStore("records").put(
+          JSON.stringify({ v: 1, data: saved }),
+          "filter:demo::orbit-labs/relay:pulls",
+        )
+        tx.oncomplete = () => {
+          req.result.close()
+          resolve()
+        }
+        tx.onabort = () => reject(tx.error)
+      }
+      req.onerror = () => reject(req.error)
+    })
+  })
+  await page.reload()
+  await expect(page.locator(".item")).toContainText("#129")
+  await expect(page.locator(".inbox")).not.toContainText(/assignee|someone-else/i)
+  await button(page, "Author").click()
+  await expect(
+    page.locator(".facetMenu:popover-open").getByRole("option", { selected: true }),
+  ).toContainText("noah")
+  await page.keyboard.press("Escape")
+  await button(page, "Reset").click()
+  await expect(page.locator(".item")).toHaveCount(2)
+})
+
+test("a long menu scrolls within short screens and Enter honors the keyboard selection", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 340, height: 355 })
+  const labels = Array.from({ length: 35 }, (_, i) => ({ name: "area-" + i }))
+  await page.route("https://api.github.com/**", (r) =>
+    r.fulfill({
+      json: r.request().url().includes("/search/issues")
+        ? { total_count: 0, incomplete_results: false, items: [] }
+        : [{ ...meta, labels }],
+    }),
+  )
+  await page.goto("./" + repo + "/pulls")
+  await expect(page.locator(".item")).toContainText(meta.title)
+  await button(page, "Label").click()
+  const menu = page.locator(".facetMenu:popover-open")
+  await menu.getByRole("combobox").fill("area")
+  await page.keyboard.press("ArrowUp")
+  const last = menu.getByRole("option", { name: "area-34", exact: true })
+  await expect(last).toBeInViewport({ ratio: 0.99 })
+  await expect(menu).toBeInViewport({ ratio: 0.99 })
+  await page.keyboard.press("Enter")
+  await expect(page.locator(".filterChips")).toContainText("Label: area-34")
+})
+
+test("signed-out Me offers GitHub settings without issuing a search for a user named me", async ({
+  page,
+}) => {
+  const paths: string[] = []
+  await page.route("https://api.github.com/**", (r) => {
+    paths.push(new URL(r.request().url()).pathname)
+    return r.fulfill({ json: [] })
+  })
+  await page.goto("./" + repo + "/pulls")
+  await expect(page.locator(".inbox")).toContainText("No matching items")
+  await button(page, "Author").click()
+  await page.getByRole("option", { name: /Me.*Connect GitHub/ }).click()
+  await expect(page.getByLabel("GitHub personal access token")).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.locator(".filterChips")).toHaveCount(0)
+  expect(paths).toEqual(["/repos/test/inbox/pulls"])
+  await enterFilter(page, "Author", "m")
+  await expect(page.locator(".filterChips")).toContainText("Author: m")
+  await expect(page.getByLabel("GitHub personal access token")).not.toBeVisible()
+})
+
 test("search spans the repository and reuses encrypted results offline", async ({ page }) => {
   let mode = "ok"
   const calls: string[] = []
@@ -239,10 +435,9 @@ test("search spans the repository and reuses encrypted results offline", async (
   await connect(page)
   await page.goto("./" + repo + "/pulls")
   await expect(page.locator(".inbox")).toContainText("No matching items")
-  await button(page, "Filters").click()
   await page.getByLabel("State", { exact: true }).selectOption("Draft")
-  await page.getByLabel("Author", { exact: true }).fill("writer")
-  await page.getByLabel("Label", { exact: true }).fill("needs triage")
+  await enterFilter(page, "Author", "writer")
+  await enterFilter(page, "Label", "needs triage")
   await page.getByLabel("Review requested from me").check()
   await expect(page.locator(".item")).toContainText(entry.title)
   expect(calls.at(-1)).toBe(
@@ -262,11 +457,12 @@ test("search spans the repository and reuses encrypted results offline", async (
   await expect(page.locator(".inbox")).toContainText("Cached")
   await expect(page.getByRole("alert")).toContainText("did not respond")
   await expect(page.locator(".item")).toContainText(entry.title)
+  const cachedCount = await size(page, "ght-inboxes-v1")
   mode = "denied"
   await page.reload()
   await expect(page.getByRole("alert")).toContainText("denied")
   await expect(page.locator(".item")).toHaveCount(0)
-  await expect.poll(() => size(page, "ght-inboxes-v1")).toBe(1)
+  await expect.poll(() => size(page, "ght-inboxes-v1")).toBe(cachedCount - 1)
 })
 
 test("refresh and late search results preserve the selected PR, including when it disappears", async ({
@@ -321,7 +517,7 @@ test("an all-PR issue feed falls back to issue search; filters apply beyond that
         ...meta,
         draft: false,
         repository_url: "https://api.github.com/repos/" + repo,
-        number: q.includes("assignee") ? 702 : 701,
+        number: q.includes("author:") ? 702 : 701,
       }
       return r.fulfill({ json: { total_count: 1, incomplete_results: false, items: [row] } })
     }
@@ -331,12 +527,11 @@ test("an all-PR issue feed falls back to issue search; filters apply beyond that
   })
   await page.goto("./" + repo + "/issues")
   await expect(page.locator(".item")).toContainText("#701")
-  await button(page, "Filters").click()
-  await page.getByLabel("Assignee", { exact: true }).fill("reader")
+  await enterFilter(page, "Author", "reader")
   await expect(page.locator(".item")).toContainText("#702")
   expect(query).toEqual([
     "repo:test/inbox is:issue is:open",
-    "repo:test/inbox is:issue is:open assignee:reader",
+    "repo:test/inbox is:issue is:open author:reader",
   ])
 })
 
