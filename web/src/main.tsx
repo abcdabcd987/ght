@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react"
+import { useEffect, useEffectEvent, useState, useRef } from "react"
 import { createRoot } from "react-dom/client"
 import {
   GitPullRequest,
@@ -30,6 +30,7 @@ import { config, Library, useRecord } from "./storage"
 import { clearBlobs, cacheDir } from "./objects"
 import { offline } from "./api"
 import { Reader } from "./core"
+import { address, currentPath, destination, fromPath } from "./routes"
 import { Busy, Dialog, Fault, useKey } from "./common"
 import { Workspace } from "./workspace"
 import { useSession } from "./session"
@@ -53,62 +54,105 @@ function App({ initial }: { initial: Access }) {
     [toast, announce] = useState("")
   const [refresh, reload] = useState(0),
     [revision, remount] = useState(0)
+  const [opening, pending] = useState(true)
+  const [linkError, linkFailed] = useState("")
+  const resolving = useRef<Reader | null>(null)
+  const [scope, setScope] = useState(initial.github.id ? initial.saved : undefined)
   const timer = useRef(0)
   function say(text: string) {
     announce(text)
     clearTimeout(timer.current)
     timer.current = window.setTimeout(() => announce(""), 5200)
   }
-  function show(next: Route) {
-    open("")
+  function show(next: Route, keepSettings = false) {
+    resolving.current?.close()
+    resolving.current = null
+    pending(false)
+    linkFailed("")
+    if (!keepSettings || view !== "settings") open("")
     report("")
     announce("")
     setRoute(next)
     remount((n) => n + 1)
   }
-  const destinations = useRef(new Map<string, Route>())
-  function privateEntry(next: Route) {
-    const key = crypto.randomUUID()
-    destinations.current.set(key, next)
-    return { ghtKey: key }
+  function record(next: Route, replace = false, accessId = scope) {
+    // Only the non-secret access generation belongs in state. A stale signed-in
+    // entry must never trigger an anonymous read after token removal.
+    const state = next.origin === "github" && accessId ? { ghtAccess: accessId } : null
+    const url = address(next)
+    try {
+      if (replace || location.href === location.origin + url) history.replaceState(state, "", url)
+      else history.pushState(state, "", url)
+    } catch {
+      /* embedded frame */
+    }
   }
   function go(next: Route) {
-    // Authenticated Back/Forward targets stay in memory. History contains only
-    // an opaque ID, invalidated on removal or full page reload.
-    try {
-      const state =
-        next.origin === "github" && github.id
-          ? privateEntry(next)
-          : { ght: next.origin === "snapshot" ? sample : next }
-      history.pushState(state, "")
-    } catch {
-      /* embedded frame */
-    }
+    record(next)
     show(next)
   }
+  function select(next: Route) {
+    record(next)
+    setRoute(next)
+  }
+  function focusFiles(filesOnly: boolean) {
+    const next = { ...route, filesOnly }
+    record(next, true)
+    setRoute(next)
+  }
   function changeAccess(next: Access) {
-    destinations.current.clear()
+    const nextScope = next.github.id ? (next.saved ?? crypto.randomUUID()) : undefined
+    setScope(nextScope)
     setAccess(next)
-    if (route.origin !== "github") return
-    // Drop all old requests and readers. Never retry a private path anonymously.
-    if (github.id) setRoute(sample)
-    try {
-      history.replaceState(github.id ? { ght: sample } : privateEntry(route), "")
-    } catch {
-      /* embedded frame */
+    if (route.origin !== "github" && !opening) return
+    if (github.id) {
+      record(sample, true)
+      show(sample, true)
+    } else {
+      record(route, true, nextScope)
+      report("")
+      remount((n) => n + 1)
     }
-    report("")
-    remount((n) => n + 1)
   }
   useForget({ access, changeAccess })
-  useEffect(() => {
-    function restore() {
-      const prior = destinations.current.get(history.state?.ghtKey) ?? history.state?.ght
-      show(prior?.origin === "public" ? { ...prior, origin: "github" } : (prior ?? sample))
+  const restore = useEffectEvent(async () => {
+    resolving.current?.close()
+    open("")
+    if (history.state?.ghtAccess && history.state.ghtAccess !== scope) {
+      record(sample, true)
+      show(sample)
+      say("This link belonged to a previous GitHub session. Reopen it with Go to.")
+      return
     }
-    if (history.state?.ght) restore()
-    window.addEventListener("popstate", restore)
-    return () => window.removeEventListener("popstate", restore)
+    let reader: Reader | null = null
+    resolving.current = null
+    try {
+      const path = currentPath()
+      if (!path) {
+        show(sample)
+        return
+      }
+      pending(true)
+      reader = new Reader()
+      resolving.current = reader
+      const next = await fromPath(reader, path)
+      if (resolving.current !== reader) return
+      record(next, true)
+      show(next)
+    } catch (e) {
+      if (resolving.current !== reader) return
+      show(sample)
+      linkFailed(message(e))
+    }
+  })
+  useEffect(() => {
+    const read = () => void restore()
+    read()
+    window.addEventListener("popstate", read)
+    return () => {
+      window.removeEventListener("popstate", read)
+      resolving.current?.close()
+    }
   }, [])
   function tab(view: View) {
     if (route.origin === "snapshot") {
@@ -203,12 +247,16 @@ function App({ initial }: { initial: Access }) {
           </div>
         </header>
         <main key={revision}>
-          {route.view === "pr" ? (
-            <Pull {...{ route, go, lib, say, report, refresh }} retry={refreshNow} />
+          {opening ? (
+            <Busy text="Opening link…" />
+          ) : linkError ? (
+            <Fault error={linkError} />
+          ) : route.view === "pr" ? (
+            <Pull {...{ route, go, lib, say, report, refresh, focusFiles }} retry={refreshNow} />
           ) : route.view === "ci" ? (
-            <CI route={route} go={go} />
+            <CI route={route} go={go} select={select} />
           ) : (
-            <Browser route={route} go={go} cache={prefs.cache} />
+            <Browser route={route} go={go} select={select} cache={prefs.cache} />
           )}
         </main>
         <footer>
@@ -333,6 +381,7 @@ function App({ initial }: { initial: Access }) {
 function Pull({
   route,
   go,
+  focusFiles,
   lib,
   say,
   report,
@@ -341,6 +390,7 @@ function Pull({
 }: {
   route: Route
   go: (r: Route) => void
+  focusFiles: (value: boolean) => void
   lib: Library
   say: (s: string) => void
   report: (s: string) => void
@@ -348,8 +398,10 @@ function Pull({
   retry: () => void
 }) {
   const { value: prefs, status } = useRecord(lib.prefs)
+  // Switching between a PR and its /files view is not a new data source.
+  const [source] = useState(route)
   const { session, progress, failure } = useSession(
-    route,
+    source,
     refresh,
     status === "Opening" ? undefined : prefs.cache,
   )
@@ -365,7 +417,7 @@ function Pull({
       {session ? (
         <Workspace
           key={session.pr.head + ":" + session.pr.base}
-          {...{ session, route, go, lib, prefs, say, report }}
+          {...{ session, route, go, lib, prefs, say, report, focusFiles }}
         />
       ) : progress ? (
         <Busy text={progress} />
@@ -399,22 +451,7 @@ function Go({
   async function submit(value: string) {
     wait(true)
     try {
-      const short = value.match(/^#?(\d+)$/)
-      if (short && route.origin === "snapshot") throw Error("Enter a repository or full URL.")
-      if (short) value = "https://github.com/" + route.repo + "/pull/" + short[1]
-      const simple = value.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/)
-      if (simple) value = "https://github.com/" + simple[1] + "/pull/" + simple[2]
-      const issue = value.match(
-        /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/([1-9]\d*)\/?(?:#.*)?$/,
-      )
-      const dest = await reader.call("target", issue ? issue[1] : value)
-      if (issue && !Number.isSafeInteger(+issue[2])) throw Error("Invalid issue number")
-      go({
-        ...dest,
-        origin: short && route.origin === "demo" ? "demo" : "github",
-        view: issue ? "issues" : dest.pr ? "pr" : dest.run ? "ci" : "pulls",
-        issue: issue ? +issue[2] : undefined,
-      })
+      go(await destination(reader, value, route))
     } catch (e) {
       fail(message(e))
       wait(false)

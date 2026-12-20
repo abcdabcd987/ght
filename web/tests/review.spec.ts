@@ -37,7 +37,7 @@ async function load(page: Page, doc: unknown) {
   })
 }
 test.beforeEach(async ({ page }) => {
-  await page.goto("/")
+  await page.goto("./")
   await expect(page.locator(".source").first()).toContainText("pub async")
 })
 test("compact review pins exactly one live file bar and leaves titles in the document", async ({
@@ -305,7 +305,7 @@ test("review keeps line side, staged text, decision, and viewed progress across 
 })
 test("same profile write conflict does not overwrite or hide either writer", async ({ context, page }) => {
   const b = await context.newPage()
-  await b.goto("/")
+  await b.goto("./")
   await b.waitForSelector(".source")
   await page.keyboard.press("r")
   await b.keyboard.press("r")
@@ -337,6 +337,7 @@ test("file jump, search, focus, stack, split and narrow layout", async ({ page }
   await page.getByTitle("PR stack").click()
   await page.locator("dialog").getByText("Expose cache hit metrics").click()
   await expect(page.locator("h1")).toContainText("#129")
+  await expect(page).toHaveURL(/\/orbit-labs\/relay\/pull\/129\?demo=1$/)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByTitle("Toggle file tree (b)").click()
   await expect(page.locator(".tree")).toBeVisible()
@@ -368,6 +369,7 @@ test("snapshot loading never fetches a private repository and binds drafts to re
   })
   await load(page, snapshot)
   await expect(page.locator("h1")).toContainText("Unicode review")
+  expect(page.url()).not.toContain(snapshot.repo)
   await page.getByTitle("Comment on right 18").click()
   await page.locator(".inlineDraft textarea").fill("Private text")
   await page.getByText("Stage comment").click()
@@ -484,6 +486,12 @@ test("saved GitHub access survives reload, isolates reviews and never reaches do
   expect(publicReads).toBe(0)
   await page.getByLabel("Mark src/one.rs viewed").click()
   await expect(page.locator(".receipt")).toContainText("saved")
+  expect(new URL(page.url()).pathname).toMatch(/\/test\/fixture\/pull\/21$/)
+  expect(page.url().includes(token)).toBe(false)
+  await page.reload()
+  await expect(page.locator("h1")).toContainText(meta.title)
+  await expect(page.getByLabel("Mark src/one.rs viewed")).toBeChecked()
+  expect(publicReads).toBe(0)
   const stored = await page.evaluate(async () => {
     const root = await navigator.storage.getDirectory()
     const downloads: string[] = []
@@ -520,11 +528,15 @@ test("saved GitHub access survives reload, isolates reviews and never reaches do
   await expect(page.locator("h1")).toContainText(meta.title)
   await expect(page.getByLabel("Mark src/one.rs viewed")).toBeChecked()
   const second = await context.newPage()
-  await second.goto("/")
+  await second.goto("./")
   await second.getByTitle("Settings (,)").click()
   await second.getByText("Remove token").click()
   await expect(page.locator(".origin")).toContainText("Demo")
   await expect(second.getByLabel("GitHub personal access token")).toBeVisible()
+  expect(page.url()).not.toContain("test/fixture")
+  await page.goForward()
+  await expect(page.getByText(/previous GitHub session/)).toBeVisible()
+  expect(publicReads).toBe(0)
   await page.reload()
   await open(page, "test/fixture#21")
   await expect(page.locator("h1")).toContainText("Public comparison")

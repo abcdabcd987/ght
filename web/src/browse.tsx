@@ -15,13 +15,15 @@ import { useGitHub } from "./github"
 import { demoPulls, demoIssues, demoPR } from "./demo"
 import { message, type Route, type Item } from "./types"
 import { blob, pathOf } from "./objects"
-type Props = { route: Route; go: (r: Route) => void; cache: boolean }
-export function Browser({ route, go, cache }: Props) {
-  if (route.view === "code") return <Code route={route} cache={cache} />
-  return <Inbox route={route} go={go} />
+type Props = { route: Route; go: (r: Route) => void; select: (r: Route) => void; cache: boolean }
+export function Browser({ route, go, cache, select }: Props) {
+  if (route.view === "code") return <Code {...{ route, cache, go, select }} />
+  return <Inbox {...{ route, go, select }} />
 }
-function Inbox({ route, go }: Omit<Props, "cache">) {
+function Inbox({ route, go, select }: Omit<Props, "cache">) {
   const github = useGitHub()
+  // Selecting a row updates the address but keeps the current list and filter.
+  const [inbox] = useState(route)
   const issue = route.view === "issues"
   const [items, set] = useState<Item[]>(),
     [index, pick] = useState(0),
@@ -31,14 +33,20 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
     (item.title + " " + item.number + " " + item.author).toLowerCase().includes(q.toLowerCase()),
   )
   const item = filtered?.[index]
+  function choose(i: number) {
+    pick(i)
+    if (issue && filtered?.[i]) select({ ...route, issue: filtered[i].number })
+  }
   const open = (p: Item) => go({ ...route, view: "pr", pr: p.number, issue: undefined })
   const Icon = issue ? CircleDot : GitPullRequest
   useEffect(() => {
     const c = new AbortController()
     const load =
-      route.origin === "demo"
-        ? Promise.resolve(issue ? demoIssues : demoPulls)
-        : list(github, route, c.signal)
+      inbox.origin === "demo"
+        ? Promise.resolve(
+            issue ? demoIssues.filter((p) => !inbox.issue || p.number === inbox.issue) : demoPulls,
+          )
+        : list(github, inbox, c.signal)
     load
       .then((items) => {
         if (!c.signal.aborted) set(items)
@@ -47,7 +55,7 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
         if (!c.signal.aborted) fail(message(e))
       })
     return () => c.abort()
-  }, [route, issue])
+  }, [inbox, issue, github])
   useKey((e) => {
     if (!filtered?.length) return
     if (["j", "k", "ArrowUp", "ArrowDown"].includes(e.key)) {
@@ -56,7 +64,7 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
         0,
         Math.min(filtered.length - 1, index + ("j ArrowDown".includes(e.key) ? 1 : -1)),
       )
-      pick(next)
+      choose(next)
       document.querySelector('[data-item="' + next + '"]')?.scrollIntoView({ block: "nearest" })
     } else if (e.key === "Enter" && item && !issue && !(e.target instanceof HTMLButtonElement)) open(item)
   })
@@ -71,6 +79,7 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
           onChange={(e) => {
             search(e.target.value)
             pick(0)
+            if (route.issue && !inbox.issue) select(inbox)
           }}
         />
         {error ? (
@@ -83,7 +92,7 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
           filtered.map((p, i) => (
             <button
               className="item"
-              onClick={() => pick(i)}
+              onClick={() => choose(i)}
               data-item={i}
               aria-current={i === index}
               key={p.number}
@@ -101,7 +110,7 @@ function Inbox({ route, go }: Omit<Props, "cache">) {
             </button>
           ))
         )}
-        {route.origin === "github" && !route.issue && (
+        {route.origin === "github" && !inbox.issue && (
           <small>First 50 open {issue ? "issue feed entries, PRs excluded" : "PRs"}</small>
         )}
       </aside>
@@ -201,22 +210,27 @@ const entry = z.object({
   size: z.number(),
 })
 type Entry = z.infer<typeof entry>
-function Code({ route, cache }: { route: Route; cache: boolean }) {
+function Code({ route, cache, go, select }: Props) {
   const github = useGitHub()
   const { get } = github
-  const [dir, cd] = useState(""),
-    [files, set] = useState<Entry[]>(),
-    [current, select] = useState<Entry>(),
+  const dir = route.code?.dir ?? ""
+  const [files, set] = useState<Entry[]>(),
     [text, read] = useState<string>(),
     [error, fail] = useState(""),
     [revision, pin] = useState("")
+  const current = files?.find((f) => f.path === route.code?.file && f.type !== "dir")
+  const ref = route.code?.ref ?? (route.origin === "demo" ? "main" : revision)
+  function cd(dir: string) {
+    go({ ...route, code: { ref, dir } })
+  }
+  const [source] = useState(route)
   useEffect(() => {
     const ctrl = new AbortController()
     fail("")
     set(undefined)
-    select(undefined)
     async function children() {
-      if (route.origin === "demo") {
+      if (source.origin === "demo") {
+        if (source.code && source.code.ref !== "main") throw Error("Unknown example revision.")
         const result = new Map<string, Entry>()
         for (const f of demoPR.files) {
           if (dir && !f.filename.startsWith(dir + "/")) continue
@@ -227,19 +241,23 @@ function Code({ route, cache }: { route: Route; cache: boolean }) {
         }
         return [...result.values()]
       }
-      let ref = revision
-      if (!ref) {
-        const res = await get(route.repo, "commits?per_page=1", ctrl.signal)
-        ref = z
+      let sha = source.code?.ref
+      if (!sha || !/^[0-9a-f]{40}$/.test(sha)) {
+        const res = await get(
+          source.repo,
+          "commits?per_page=1" + (sha ? "&sha=" + encodeURIComponent(sha) : ""),
+          ctrl.signal,
+        )
+        sha = z
           .string()
           .regex(/^[0-9a-f]{40}$/)
-          .parse(res[0].sha)
-        if (!ctrl.signal.aborted) pin(ref)
+          .parse(res[0]?.sha)
       }
+      if (!ctrl.signal.aborted) pin(sha)
       return z
         .array(entry)
         .parse(
-          await get(route.repo, "contents" + (dir ? "/" + pathOf(dir) : "") + "?ref=" + ref, ctrl.signal),
+          await get(source.repo, "contents" + (dir ? "/" + pathOf(dir) : "") + "?ref=" + sha, ctrl.signal),
         )
     }
     children()
@@ -250,7 +268,7 @@ function Code({ route, cache }: { route: Route; cache: boolean }) {
         if (!ctrl.signal.aborted) fail(message(e))
       })
     return () => ctrl.abort()
-  }, [dir, route])
+  }, [dir, source, get])
   useEffect(() => {
     if (!current) return
     const controller = new AbortController()
@@ -297,7 +315,9 @@ function Code({ route, cache }: { route: Route; cache: boolean }) {
             className="listOption"
             aria-current={current?.path === f.path}
             key={f.name}
-            onClick={() => (f.type === "dir" ? cd(f.path) : select(f))}
+            onClick={() =>
+              f.type === "dir" ? cd(f.path) : select({ ...route, code: { ref, dir, file: f.path } })
+            }
           >
             {f.type === "dir" ? <Folder /> : <FileText />}
             {f.name}
@@ -319,6 +339,8 @@ function Code({ route, cache }: { route: Route; cache: boolean }) {
               <pre className="plain">{text || "Empty file"}</pre>
             )}
           </>
+        ) : files && route.code?.file ? (
+          <Fault error="Requested file not found in this directory listing." />
         ) : (
           <p>Choose a file to read {revision && "at " + revision.slice(0, 8)}.</p>
         )}

@@ -2,13 +2,22 @@
 
 [Open ght](https://abcdabcd987.github.io/ght/) to start with the offline example. Press **g** (Go to) to enter `owner/repo`, `owner/repo#123`, a GitHub pull request, issue, Actions run or job URL. The file tree and flat list show per-file additions and deletions alongside totals for the loaded comparison. The [check workflow](../.github/workflows/check.yml) publishes only the tested `web/dist` from `master` to GitHub Pages.
 
+## Open a GitHub link in ght
+
+Replace `https://github.com/` with `https://abcdabcd987.github.io/ght/`. For example, [Rust PR #167866 on GitHub](https://github.com/rust-lang/rust/pull/167866) opens at [the same path in ght](https://abcdabcd987.github.io/ght/rust-lang/rust/pull/167866). You can also paste either URL into **Go to**. The address updates as you navigate, so you can bookmark a comparison or use Back and Forward.
+
+- **Reviews:** `/pulls`, `/pull/123`, `/pull/123/files` (diff focus), `/issues` and `/issues/123`. The shortcut `owner/repo` still opens the PR list, while the full repository URL opens Code.
+- **Actions:** `/actions`, `/actions/runs/123`, `/actions/runs/123/attempts/2` and `/actions/runs/123/job/456`. A `?pr=123` hint keeps the return link to a PR.
+- **Code:** `/tree/REF/path` and `/blob/REF/path`. For a branch containing slashes, use a commit permalink or encode the slashes inside REF as `%2F`. Links identify destinations, not search filters, scroll positions, or individual GitHub comment anchors.
+- **Offline:** The built-in example uses `?demo=1` to distinguish it from a real repository. Local snapshots do not put their identities or contents in the URL.
+
 ## GitHub access
 
 Public reading works without signing in. For private repositories or a higher API limit, use **Settings → GitHub token** or **Go to → Add GitHub token**. Use a fine-grained personal access token with read-only access to just the repositories and features you need (pull requests, contents, issues or Actions). The browser checks the account with GitHub and sends the token only to `https://api.github.com` on GET requests. There is no credential proxy, remote terminal or browser publication.
 
 **Save in this browser** keeps the token encrypted in a separate IndexedDB database using a non-exportable AES-GCM key stored alongside it. That avoids plaintext settings or exports, but is not a password lock. Other scripts on the same origin, including other Pages projects on the same host, could use that key. For sensitive work use a dedicated trusted origin, a local build or the offline snapshot flow. Uncheck Save for tab-only access. **Remove token** forgets it locally, not on GitHub, and preserves drafts.
 
-Authenticated reads bypass ght’s public caches. Drafts and viewed marks are separate per GitHub account and contain local plaintext, potentially including source. A token is never included in a draft or export. Back and Forward use in-memory destinations while signed in; reloading starts at the example rather than restoring a private path. Reopen the PR with **g** to resume the draft.
+Authenticated reads bypass ght’s public caches. Drafts and viewed marks are separate per GitHub account and contain local plaintext, potentially including source. Tokens and draft text are never added to links. Like other browser URLs, paths including private repository and file names can appear in browser history and reach the site host on direct loads and refreshes. Use a trusted local build if that metadata must stay local. Sharing a link does not grant access. Reloading with the same saved connection reopens the destination; history from a removed or expired tab-only connection does not automatically retry under another identity.
 
 An opened PR can use temporary GitHub image URLs matched to attachment UUIDs from that PR’s rendered description. Image requests never carry the API token. If GitHub does not provide a matching URL, or a relative image needs private repository access, try the native snapshot flow below.
 
@@ -25,6 +34,8 @@ npx vite preview --host 127.0.0.1 --port 4173 --strictPort
 ```
 
 Visit [the local preview](http://127.0.0.1:4173). For development, run `npm run wasm` after Rust changes and `npm run dev` for Vite. Serve only `dist/` for static deployment. Keep the origin (including port) stable to reuse drafts.
+
+For a subdirectory deployment set `GHT_BASE=/ght/` when building and testing, and serve `index.html` for unknown paths. GitHub Pages uses the same shell as `404.html` so the browser can open a nested URL directly; the initial HTTP response is still a 404. For an embedded preview without a fallback, `npm run build -- --base=./` keeps the route in the URL fragment instead.
 
 ## Read and review
 

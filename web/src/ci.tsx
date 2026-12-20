@@ -29,8 +29,19 @@ const exampleJobs = demoPR.checks!.map((c) => ({
   ...done,
   steps: ["Checkout", "Install Rust", "Run " + c.name].map((name) => ({ name, ...done })),
 }))
-export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
+export function CI({
+  route,
+  go,
+  select,
+}: {
+  route: Route
+  go: (r: Route) => void
+  select: (r: Route) => void
+}) {
   const { get } = useGitHub()
+  // Only direct navigation loads a new run list. Selecting a run or job
+  // within it should not lose the other rows or fetch them again.
+  const [entry] = useState(route)
   const [runs, set] = useState<Run[]>(),
     [selected, pick] = useState<Run>(),
     [jobs, load] = useState<Job[]>(),
@@ -41,19 +52,28 @@ export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
   useEffect(() => {
     const c = new AbortController()
     async function start() {
+      let attempt = entry.attempt
+      if (!demo && entry.job) {
+        const target = job.parse(await get(entry.repo, "actions/jobs/" + entry.job, c.signal))
+        if (target.id !== entry.job || target.run_id !== entry.run)
+          throw Error("Requested job does not belong to this run.")
+        attempt = target.run_attempt
+      }
       const values = demo
         ? examples
-        : route.run
+        : entry.run
           ? [
               run.parse(
                 await get(
-                  route.repo,
-                  "actions/runs/" + route.run + (route.attempt ? "/attempts/" + route.attempt : ""),
+                  entry.repo,
+                  "actions/runs/" + entry.run + (attempt ? "/attempts/" + attempt : ""),
                   c.signal,
                 ),
               ),
             ]
-          : z.array(run).parse((await get(route.repo, "actions/runs?per_page=25", c.signal)).workflow_runs)
+          : z.array(run).parse((await get(entry.repo, "actions/runs?per_page=25", c.signal)).workflow_runs)
+      if (entry.run && (values[0]?.id !== entry.run || (attempt && values[0].run_attempt !== attempt)))
+        throw Error("Requested run or attempt not found.")
       if (!c.signal.aborted) {
         set(values)
         pick(values[0])
@@ -63,7 +83,7 @@ export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
       if (!c.signal.aborted) fail(message(e))
     })
     return () => c.abort()
-  }, [route, demo])
+  }, [entry, demo, get])
   useEffect(() => {
     if (!selected) return
     const c = new AbortController()
@@ -78,7 +98,7 @@ export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
             .parse(
               (
                 await get(
-                  route.repo,
+                  entry.repo,
                   "actions/runs/" +
                     selected!.id +
                     "/attempts/" +
@@ -93,15 +113,15 @@ export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
         (j) => j.run_id === selected!.id && (!j.run_attempt || j.run_attempt === selected!.run_attempt),
       )
       load(valid)
-      const target = route.job ? valid.find((j) => j.id === route.job) : valid[0]
-      if (route.job && !target) notify("Requested job not present in this attempt. No substitute selected.")
+      const target = entry.job ? valid.find((j) => j.id === entry.job) : valid[0]
+      if (entry.job && !target) notify("Requested job not present in this attempt. No substitute selected.")
       view(target)
     }
     start().catch((e) => {
       if (!c.signal.aborted) notify(message(e))
     })
     return () => c.abort()
-  }, [selected, route, demo])
+  }, [selected, entry, demo, get])
   return (
     <div className="browse">
       <aside>
@@ -126,7 +146,16 @@ export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
         ) : (
           runs.map((r) => (
             <div key={r.id}>
-              <button className="item" aria-current={r === selected} onClick={() => pick(r)}>
+              <button
+                className="item"
+                aria-current={r === selected}
+                onClick={() => {
+                  if (r === selected && route.run && !route.job) return
+                  pick(r)
+                  const attempt = route.job && r === selected ? r.run_attempt : undefined
+                  select({ ...route, run: r.id, job: undefined, attempt })
+                }}
+              >
                 <Status value={r.conclusion ?? r.status} />
                 <div>
                   {r.display_title}
@@ -148,6 +177,7 @@ export function CI({ route, go }: { route: Route; go: (r: Route) => void }) {
                       onClick={() => {
                         view(j)
                         notify("")
+                        select({ ...route, run: r.id, job: j.id, attempt: undefined })
                       }}
                     >
                       <Status value={j.conclusion ?? j.status} />
@@ -198,7 +228,7 @@ function Output({ job, route }: { job: Job; route: Route }) {
       if (!ctrl.signal.aborted) say(message(e) + " Full logs may require sign-in on GitHub.")
     })
     return () => ctrl.abort()
-  }, [job, route])
+  }, [job, route.repo, route.origin, response])
   return (
     <>
       <h1>{job.name}</h1>

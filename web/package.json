@@ -5,7 +5,7 @@
   "scripts": {
     "wasm": "cargo build --locked --release --manifest-path core/Cargo.toml --target wasm32-unknown-unknown -j 2 && wasm-bindgen core/target/wasm32-unknown-unknown/release/ght_web.wasm --out-dir pkg --target web",
     "dev": "vite",
-    "build": "npm run wasm && tsc --noEmit && vite build --base=./",
+    "build": "npm run wasm && tsc --noEmit && vite build",
     "test": "playwright test",
     "format": "prettier --write src tests *.ts index.html",
     "format:check": "prettier --check src tests *.ts index.html"

@@ -8,6 +8,8 @@ permissions:
 jobs:
   web:
     runs-on: ubuntu-latest
+    env:
+      GHT_BASE: /ght/
     defaults:
       run:
         working-directory: web
@@ -29,6 +31,8 @@ jobs:
       - run: npm ci
       - run: npm run format:check
       - run: npm run build
+      # Pages serves this shell at deep links without changing the requested URL.
+      - run: cp dist/index.html dist/404.html
       - run: npx playwright install --with-deps chromium
       - run: npm test
       - name: Package the tested static site

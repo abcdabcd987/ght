@@ -2,6 +2,7 @@ import { defineConfig } from "vite"
 import { readFileSync } from "node:fs"
 
 export default defineConfig({
+  base: process.env.GHT_BASE ?? "/",
   build: { license: { fileName: "third-party.md" } },
   plugins: [
     {

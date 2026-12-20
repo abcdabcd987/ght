@@ -34,6 +34,7 @@ import { copySource } from "./copy"
 type Props = {
   route: Route
   go: (r: Route) => void
+  focusFiles: (value: boolean) => void
   lib: Library
   session: Session
   prefs: Prefs
@@ -42,7 +43,7 @@ type Props = {
 }
 type Block = { type: "intro" | "header" | "notice" | "lines"; file: number; start: number; header: number }
 const headerHeight = 30
-export function Workspace({ route, go, lib, session, prefs, say, report }: Props) {
+export function Workspace({ route, go, lib, session, prefs, say, report, focusFiles }: Props) {
   const { pr, reader, files, loading } = session
   const searchId = useRef(0)
   const filesBefore = useRef(files)
@@ -70,8 +71,8 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
   const doc = lib.review(key)
   const { value: d, status } = useRecord(doc)
   const saved = lib.resume.get(key)
-  const [focus, mode] = useState(saved?.focus ?? false),
-    [dialog, modal] = useState(""),
+  const focus = route.filesOnly ?? false
+  const [dialog, modal] = useState(""),
     [folds, fold] = useState<number[]>(saved?.folds ?? [])
   const [query, search] = useState(""),
     [finding, openSearch] = useState(false)
@@ -116,7 +117,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
   }, [files, focus, folds])
   const v = useVirtualizer({
     count: blocks.length,
-    initialOffset: saved?.top ?? 0,
+    initialOffset: saved?.focus === focus ? saved.top : 0,
     getScrollElement: () => main.current,
     overscan: 2,
     // Keep only the owning header mounted, not the intervening source chunks.
@@ -184,7 +185,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
   }, [destination, focus, items, activity, v])
   function intro(index?: number) {
     searchId.current++
-    mode(false)
+    if (focus) focusFiles(false)
     if (mobile) toggle(false)
     choose(undefined)
     setJump(undefined)
@@ -269,7 +270,7 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
   function setFocus() {
     const start = focus ? 0 : (v.getOffsetForIndex(1, "start")?.[0] ?? 0)
     diffOffset.current = Math.max(0, main.current!.scrollTop - start)
-    mode(!focus)
+    focusFiles(!focus)
   }
   useLayoutEffect(() => {
     const offset = diffOffset.current
@@ -781,7 +782,8 @@ export function Workspace({ route, go, lib, session, prefs, say, report }: Props
                 aria-current={pr.number === item.number}
                 onClick={() => {
                   close()
-                  if (pr.number !== item.number) go({ ...route, pr: item.number })
+                  if (pr.number !== item.number)
+                    go({ origin: route.origin, repo: route.repo, view: "pr", pr: item.number })
                 }}
               >
                 <State value={item.state} />

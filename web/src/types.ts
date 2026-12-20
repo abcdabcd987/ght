@@ -5,10 +5,12 @@ export type Route = {
   repo: string
   view: View
   pr?: number
+  filesOnly?: boolean
   issue?: number
   run?: number
   job?: number
   attempt?: number
+  code?: { ref: string; dir: string; file?: string }
   snapshot?: PR
 }
 export type RemoteFile = {
